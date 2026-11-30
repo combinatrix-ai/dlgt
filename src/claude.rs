@@ -847,7 +847,7 @@ fn apply_assistant(store: &Store, session_id: &str, turns: &mut ClaudeTurns, eve
                 if text.trim().is_empty() {
                     continue;
                 }
-                if top_level {
+                if top_level && turns.engaged {
                     turns.last_assistant = Some(text.to_owned());
                 }
                 store.append_message(session_id, MessageBody::assistant(text));
@@ -1320,6 +1320,22 @@ mod tests {
             Some("the real answer")
         );
         assert_eq!(state(&store), SessionState::Idle);
+    }
+
+    #[test]
+    fn text_from_a_turn_dlgt_did_not_start_is_never_recovered_as_the_answer() {
+        let (store, mut turns) = busy_session(ApprovalsMode::Ask);
+        apply(&store, &mut turns, &lifecycle("u-prompt", "queued"));
+        apply(&store, &mut turns, &assistant("someone else's answer"));
+        apply(&store, &mut turns, &result("someone else's answer"));
+
+        apply(&store, &mut turns, &lifecycle("u-prompt", "started"));
+        apply(&store, &mut turns, &replay("u-prompt"));
+        apply(&store, &mut turns, &result(""));
+        let turn = turn(&store);
+        assert_eq!(turn.state, TurnState::Completed);
+        assert_ne!(turn.final_message.as_deref(), Some("someone else's answer"));
+        assert!(!turn.final_text_recovered);
     }
 
     #[test]
