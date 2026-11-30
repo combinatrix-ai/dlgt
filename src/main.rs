@@ -294,15 +294,9 @@ fn command_send(args: &[String]) -> Result<()> {
             .context("missing prompt; use --prompt-file, --stdin, or -- PROMPT")?;
         params["prompt"] = json!(prompt);
     }
-    // Route to the daemon that owns the Session but send the selector as the
-    // caller wrote it: the daemon resolves a rotated ID itself, and the
-    // request ID's payload must stay identical across retries.
-    let route = client::find_live_session(session)?;
-    let result = if let Some(route) = &route {
-        client::call_socket(&route.socket, "session.send", params)?
-    } else {
-        client::call("session.send", params)?
-    };
+    // The request ID's payload must stay identical across retries, so the
+    // selector is sent as the caller wrote it.
+    let result = client::call_for_session(session, "session.send", params)?;
     print_success(result, parsed.flag("--pretty"))
 }
 
@@ -385,7 +379,8 @@ fn command_restart(args: &[String]) -> Result<()> {
     )?;
     let session = parsed.one_positional("Session selector")?;
     let environment = launch_environment(&parsed)?;
-    let result = client::call(
+    let result = client::call_for_session(
+        session,
         "session.restart",
         json!({
             "session": session,
@@ -429,10 +424,7 @@ fn command_fetch(args: &[String]) -> Result<()> {
         "max_bytes": parsed.one("--max-bytes").map(str::parse::<u64>).transpose()
             .context("invalid --max-bytes")?,
     });
-    let result = match client::find_live_session(session)? {
-        Some(route) => client::call_socket(&route.socket, "session.fetch", params)?,
-        None => client::call("session.fetch", params)?,
-    };
+    let result = client::call_for_session(session, "session.fetch", params)?;
     print_success(result, parsed.flag("--pretty"))
 }
 
@@ -500,7 +492,8 @@ fn command_cancel(args: &[String]) -> Result<()> {
         .map(parse_duration)
         .transpose()?
         .unwrap_or(Duration::from_secs(30));
-    let result = client::call(
+    let result = client::call_for_session(
+        session,
         "session.cancel",
         json!({"session":session,"timeout_ms":duration_ms(timeout)}),
     )?;
@@ -523,10 +516,8 @@ fn command_list(args: &[String]) -> Result<()> {
 
 fn command_show(args: &[String]) -> Result<()> {
     let parsed = Args::parse("show", args, &["--pretty"], &[])?;
-    let result = client::call(
-        "session.read",
-        json!({"session":parsed.one_positional("Session selector")?}),
-    )?;
+    let session = parsed.one_positional("Session selector")?;
+    let result = client::call_for_session(session, "session.read", json!({"session":session}))?;
     print_success(result, parsed.flag("--pretty"))
 }
 
@@ -541,11 +532,11 @@ fn command_watch(args: &[String]) -> Result<()> {
 
 fn command_stop(args: &[String]) -> Result<()> {
     let parsed = Args::parse("stop", args, &["--force", "--pretty"], &[])?;
-    let result = client::call(
+    let session = parsed.one_positional("Session selector")?;
+    let result = client::call_for_session(
+        session,
         "session.stop",
-        json!({
-            "session":parsed.one_positional("Session selector")?, "force":parsed.flag("--force")
-        }),
+        json!({"session":session, "force":parsed.flag("--force")}),
     )?;
     print_success(result, parsed.flag("--pretty"))
 }

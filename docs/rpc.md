@@ -88,8 +88,9 @@ it as a `fetch` option.
 `steer` and `resume` are mutually exclusive. Profiles are expanded by the
 client. `profile.list` is implemented by the stdio proxy rather than delegated
 to the daemon, so the daemon does not reread mutable client configuration.
-The CLI scans live versioned daemon sockets before `send`, `fetch`, and
-`answer`. Raw JSONL RPC is scoped to the selected socket; callers using RPC
+The CLI scans live versioned daemon sockets before every command that names
+one Session: `send`, `fetch`, `answer`, `show`, `watch`, `cancel`, `stop`, and
+`restart`. Raw JSONL RPC is scoped to the selected socket; callers using RPC
 directly must select the owning versioned socket themselves.
 
 ### Idempotent acceptance

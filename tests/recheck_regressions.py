@@ -660,6 +660,58 @@ class RecheckRegressions(unittest.TestCase):
             followup = h.rpc("session.send", {"session": session, "request_id": "later", "prompt": "later"})
             self.assertIn("result", followup, (harness, followup))
 
+    def test_a_session_on_an_older_version_daemon_can_be_inspected_and_stopped(self) -> None:
+        h = self.harness
+        old_socket = h.root / "dlgt/run/0.0.1/dlgt.sock"
+        old_socket.parent.mkdir(parents=True)
+        old_log = (h.root / "old-daemon.log").open("w")
+        old_daemon = subprocess.Popen(
+            [str(BIN), "server", "--foreground"],
+            env=dict(h.daemon_env, DLGT_SOCKET=str(old_socket)),
+            stdout=old_log,
+            stderr=old_log,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not h.accepts(old_socket):
+                self.assertLess(time.monotonic(), deadline, "old daemon did not listen")
+                time.sleep(0.01)
+
+            def cli(*args: str) -> dict:
+                done = subprocess.run(
+                    [str(BIN), *args], env=h.environment, capture_output=True, text=True, timeout=30
+                )
+                return json.loads(done.stdout)
+
+            create = {
+                "title": "old",
+                "harness": "claude",
+                "cwd": str(h.root),
+                "environment": h.provider_env(),
+                "request_id": "old-create",
+                "prompt": "first",
+            }
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.connect(str(old_socket))
+                connection.sendall((json.dumps({"id": "old", "method": "session.create", "params": create}) + "\n").encode())
+                session = json.loads(connection.makefile().readline())["result"]["session"]["id"]
+            cli("fetch", session, "--wait", "10s")
+
+            sent = cli("send", session, "--request-id", "old-hold", "--", "hold")
+            self.assertTrue(sent.get("ok"), sent)
+            shown = cli("show", session)
+            self.assertEqual(shown.get("session", {}).get("state"), "busy", shown)
+            canceled = cli("cancel", session)
+            self.assertTrue(canceled.get("ok"), canceled)
+            restarted = cli("restart", session)
+            self.assertTrue(restarted.get("ok"), restarted)
+            stopped = cli("stop", session, "--force")
+            self.assertTrue(stopped.get("ok"), stopped)
+        finally:
+            old_daemon.kill()
+            old_daemon.wait(timeout=3)
+            old_log.close()
+
     def test_a_stale_restart_cannot_strand_a_completed_restart(self) -> None:
         h = self.harness
         session = h.create("claude", "hello")["result"]["session"]["id"]
