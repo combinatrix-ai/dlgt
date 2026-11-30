@@ -158,10 +158,13 @@ other ACP agent return as [ACP Harnesses](#acp-harnesses); Pi needs an ACP
 adapter such as `pi-acp`.
 
 Each release uses its own socket at
-`$DLGT_HOME/run/<version>/dlgt.sock`. Most commands address the daemon for the
-invoking binary's version. `send` first scans all live versioned sockets for an
-exact provider-qualified Session ID and routes to its owning daemon; multiple
-matches fail rather than choosing or launching. `dlgt list
+`$DLGT_HOME/run/<version>/dlgt.sock`. Commands that create Sessions or list
+them address the daemon for the invoking binary's version. Commands that name
+one Session (`send`, `fetch`, `answer`, `show`, `watch`, `cancel`, `stop`, and
+`restart`) first scan all live versioned sockets for an exact
+provider-qualified Session ID and route to its owning daemon, so a Session left
+on an older daemon by `dlgt update` can still be inspected, canceled, and
+stopped; multiple matches fail rather than choosing or launching. `dlgt list
 --all-versions` queries every currently running version and annotates each
 Session with `runtime_version` and `runtime_socket`. Session state, results,
 events, and messages exist only while their owning daemon remains alive.

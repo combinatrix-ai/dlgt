@@ -66,6 +66,17 @@ pub fn call_existing(method: &str, params: Value) -> Result<Value> {
     call_socket(&socket, method, params)
 }
 
+/// Call `method` on the daemon that owns the Session `selector` names, so a
+/// Session left on an older version's daemon by `dlgt update` stays
+/// reachable. The selector is sent as written: the owning daemon resolves a
+/// rotated ID itself.
+pub fn call_for_session(selector: &str, method: &str, params: Value) -> Result<Value> {
+    match find_live_session(selector)? {
+        Some(route) => call_socket(&route.socket, method, params),
+        None => call(method, params),
+    }
+}
+
 pub(crate) fn call_socket(socket: &Path, method: &str, params: Value) -> Result<Value> {
     call_socket_with_timeout(socket, method, params, None)
 }
