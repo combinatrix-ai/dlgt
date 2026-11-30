@@ -712,6 +712,26 @@ class RecheckRegressions(unittest.TestCase):
             old_daemon.wait(timeout=3)
             old_log.close()
 
+    def test_the_replaced_codex_connection_closing_never_fails_the_restart(self) -> None:
+        h = self.harness
+        session = h.create("codex", "hello")["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        for attempt in range(5):
+            restarted = h.rpc(
+                "session.restart",
+                {"session": session, "environment": h.provider_env(), "startup_timeout_ms": 5_000},
+            )
+            self.assertIn("result", restarted, (attempt, restarted))
+            # The old app-server's transport closes after the replacement is up.
+            time.sleep(0.5)
+            self.assertEqual(h.state(session)["session"]["state"], "idle", attempt)
+            sent = h.rpc(
+                "session.send",
+                {"session": session, "request_id": f"after-restart-{attempt}", "prompt": "again"},
+            )
+            self.assertIn("result", sent, (attempt, sent))
+            h.wait_state(session, "idle")
+
     def test_a_stale_restart_cannot_strand_a_completed_restart(self) -> None:
         h = self.harness
         session = h.create("claude", "hello")["result"]["session"]["id"]
