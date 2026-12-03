@@ -7,11 +7,10 @@ This document is the normative command reference. See [RPC](rpc.md) for the
 programmatic interface and [Design](design.md) for the product boundary,
 invariants, lifecycle rationale, security model, and acceptance criteria.
 
-> **Status: implemented on the terminal-less branch, not released.** Released
-> dlgt 0.5.x still implements the PTY-based v1 CLI. [RPC](rpc.md) and
-> [Design](design.md) describe the terminal-less v2 interface. Behavior that
-> has not been measured against a provider is listed under
-> [Open questions](#open-questions).
+> **Status: released in dlgt 0.6.0.** dlgt 0.5.x and earlier implement the
+> PTY-based v1 CLI. [RPC](rpc.md) and [Design](design.md) describe the
+> terminal-less v2 interface. Behavior that has not been measured against a
+> provider is listed under [Open questions](#open-questions).
 
 ## Product definition
 
