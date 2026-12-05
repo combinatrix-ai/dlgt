@@ -724,4 +724,21 @@ mod tests {
         assert!(skill.contains("Prefer a prompt\nfile with `--prompt-file`"));
         assert!(skill.contains("needs no shell pipe, heredoc, or input redirection"));
     }
+
+    #[test]
+    fn embedded_skill_keeps_messages_out_of_waiting_fetches() {
+        let skill = include_str!("../assets/dlgt-skill.md");
+        let commands = skill.lines().filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("dlgt fetch")
+                || line.starts_with("&& dlgt fetch")
+                || line.starts_with("cmd: \"dlgt fetch")
+        });
+        let waits: Vec<&str> = commands.filter(|line| line.contains("--wait")).collect();
+        assert!(waits.len() >= 5, "{waits:?}");
+        for line in waits {
+            assert!(line.contains("--no-messages"), "{line}");
+        }
+        assert!(skill.contains("dlgt fetch '<SESSION_ID>' --messages=20"));
+    }
 }
