@@ -136,7 +136,7 @@ placeholders and run this as one `exec` call:
 // @exec: {"yield_time_ms": 5000, "max_output_tokens": 30000}
 const chunks = [];
 let r = await tools.exec_command({
-  cmd: "dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --max-bytes 24000",
+  cmd: "dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --no-messages --max-bytes 24000",
   workdir: "<WORKDIR>", yield_time_ms: 1000, max_output_tokens: 30000
 });
 
@@ -198,7 +198,7 @@ the process handle with this wrapped cell:
 // @exec: {"yield_time_ms": 1000, "max_output_tokens": 30000}
 const chunks = [];
 let r = await tools.exec_command({
-  cmd: "dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --max-bytes 24000",
+  cmd: "dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --no-messages --max-bytes 24000",
   workdir: "<WORKDIR>", yield_time_ms: 30000, max_output_tokens: 30000
 });
 for (;;) {
@@ -221,8 +221,10 @@ returns the child-process handle. In 3A the child returns quickly so the
 listener can arm before the outer cell yields. In 3B the child gets up to 30
 seconds to finish directly while the outer cell publishes its cell ID early.
 
-`--max-bytes 24000` keeps the document comfortably inside the 30,000-token
-output limits; `has_more` pagination covers anything beyond it.
+`--no-messages` keeps the worker's progress out of your context (see "Keep
+messages out of waits"). `--max-bytes 24000` keeps the document comfortably
+inside the 30,000-token output limits; `has_more` pagination covers anything
+beyond it.
 
 Two possible responses to that cell:
 
@@ -287,7 +289,7 @@ Where Code Mode cells are unavailable, fall back to short forward polls that
 stay UNDER the 30-second nested clamp, repeated:
 
 ```bash
-dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 20s
+dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 20s --no-messages
 ```
 
 Code Mode internals are version-sensitive; if either wrapper misbehaves after
@@ -302,7 +304,7 @@ dlgt new --title "long refactor" --harness codex --cwd /abs/path \
 
 # 2. Observe with ONE long fetch, run through the Bash tool's background
 #    mechanism (run_in_background), substituting the printed values:
-dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m
+dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --no-messages
 ```
 
 The background task exits when the worker finishes and the harness notifies
@@ -315,6 +317,28 @@ the failure the two-phase split removes. Parse responses exactly as in the
 Codex arc: `reason` first, then `results[].status`, and always carry the
 returned cursor. If the background fetch returns `reason: "timeout"`, launch
 another fetch from that returned cursor; do not resend the prompt.
+
+## Keep messages out of waits
+
+A waiting `fetch` exists to learn the outcome. The outcome is
+`results[].status` and `final_text`, and both arrive with `--no-messages`;
+`requests` for a blocked Session arrive too. `messages` replay the worker's
+progress — assistant text and one line per tool call and result — and a long
+execution fills the 32 KiB default budget with them, so pass `--no-messages`
+on every waiting `fetch`.
+
+Read messages only when the outcome needs explaining: a result whose status
+is not `completed`, a `completed` result with non-zero `denied_requests`, a
+`final_text` that does not answer the prompt, or a Session that stays `busy`.
+`--no-messages` advances the cursor past the omitted messages, so read them
+with a cursorless, bounded tail instead of the carried cursor:
+
+```bash
+dlgt fetch '<SESSION_ID>' --messages=20
+```
+
+Raise the count only as far as the question needs, and keep carrying the
+cursor from your waiting fetches.
 
 ## Long prompts
 
@@ -402,7 +426,7 @@ fuse the two phases into one command:
 ```bash
 dlgt new --title "quick check" --harness claude --cwd /abs/path \
   --alias @quick --request-id quick-1 -- "..." \
-  && dlgt fetch @quick --wait 60s
+  && dlgt fetch @quick --wait 60s --no-messages
 ```
 
 The output is two JSON documents, one per line; line 1 is the submission
@@ -460,7 +484,8 @@ anything:
 
 Choose `--cwd` deliberately and constrain the worker in the prompt. A
 `completed` result with a non-zero `denied_requests` is not evidence the work
-was done: read the `approval` messages to see what was denied. The Session
+was done: read the `approval` messages (`fetch --messages=N`, no cursor) to
+see what was denied. The Session
 snapshot's `approvals.effective` says which mode the provider really runs.
 dlgt never refuses a launch because of how a Harness authenticates. The
 receipt and the Session snapshot list in `auth_env` the credential-related
@@ -505,9 +530,10 @@ subscription.
   and messages live in that daemon's memory and die with it, breaking
   every cursor and live Session on the machine. `dlgt stop <session.id>`
   releases one worker; the daemon exits on its own once idle and empty.
-- Use `fetch` for observation. Its `messages` are what the worker reported, in
-  order: assistant text, tool calls and their outcomes, approvals, steers, and
-  notices. Follow `has_more` with the returned cursor to read on.
+- Use `fetch` for observation, with `--no-messages` while waiting. Its
+  `messages` are what the worker reported, in order: assistant text, tool
+  calls and their outcomes, approvals, steers, and notices. Follow `has_more`
+  with the returned cursor to read on.
 - When `fetch` returns `reason: "blocked"`, read `requests` and answer each
   one: `dlgt answer <session.id> <request.id> --allow`, `--deny [--message
   <TEXT>]`, `--text <TEXT>`, `--choice <N>`, or `--json '<OBJECT>'` for an MCP
@@ -535,8 +561,9 @@ subscription.
   the result for its captured execution, even if a later execution starts
   before the response is written. `CANCEL_TIMEOUT` includes provider control
   dispatch; cancellation continues after it expires.
-- If a Session stays `busy` without the expected result, `fetch` it and read
-  `quiet_for_ms`, the latest messages, and any `notice`. There is no terminal
+- If a Session stays `busy` without the expected result, run
+  `fetch <session.id> --messages=20` and read `quiet_for_ms`, the latest
+  messages, and any `notice`. There is no terminal
   to attach to: a human who wants to take the conversation over runs
   `dlgt stop <session.id>` and then the `resume_command` from `dlgt show`.
 - `dlgt watch <session.id>` is the human text view. Agents use `fetch`.
@@ -555,7 +582,7 @@ subscription.
 
 | Error | Required action |
 | --- | --- |
-| `SESSION_BUSY` | Do not resend. `fetch <session.id> --wait <duration>`, add to the running work with `send --steer`, or explicitly `cancel`. |
+| `SESSION_BUSY` | Do not resend. `fetch <session.id> --wait <duration> --no-messages`, add to the running work with `send --steer`, or explicitly `cancel`. |
 | `SESSION_BLOCKED` | A Request is pending. `error.request_ids` names it and `error.action` is the command that answers it. `fetch` shows the Request under `requests`; `answer` it, then `fetch` again. |
 | `SESSION_NOT_RUNNING` | `send <session.id> --resume --request-id <ID> -- "<PROMPT>"`. |
 | `NO_ACTIVE_EXECUTION` | `send --steer` found nothing running. Send the prompt without `--steer`. |
@@ -570,10 +597,9 @@ subscription.
 ## Observation and control reference
 
 ```bash
-dlgt fetch '<SESSION_ID>' --wait 30m
-dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>'
-dlgt fetch '<SESSION_ID>' --no-messages
-dlgt fetch '<SESSION_ID>'
+dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --wait 30m --no-messages
+dlgt fetch '<SESSION_ID>' --cursor '<CURSOR>' --no-messages
+dlgt fetch '<SESSION_ID>' --messages=20
 dlgt answer '<SESSION_ID>' '<REQUEST_ID>' --allow
 dlgt send '<SESSION_ID>' --steer --request-id '<ID>' -- '<PROMPT>'
 dlgt cancel '<SESSION_ID>'
