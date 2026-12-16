@@ -7,9 +7,9 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::cursor;
-use crate::daemon::public_session_locked;
 use crate::error::{Code, WithCode, coded, fail};
 use crate::fetch::render::{Rendered, SCHEMA_VERSION, retention_gap, validate_continuation};
+use crate::ops::public_session_locked;
 use crate::protocol::{SessionState, TurnRecord};
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;

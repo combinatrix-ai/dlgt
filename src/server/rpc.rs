@@ -5,8 +5,9 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::Daemon;
-use crate::daemon::{SessionLaunchFailure, provider_qualified, public_session_locked};
 use crate::error::{Code, WithCode, fail};
+use crate::ops::launch::SessionLaunchFailure;
+use crate::ops::{provider_qualified, public_session_locked};
 use crate::paths;
 use crate::protocol::{Request, Response, SessionRecord};
 use crate::requests::{ProviderRequest, RequestKind, RequestRecord};

@@ -1,0 +1,939 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    apply_home_to_environment, canonical_session_id, harness_spec_param, home_env_for_session,
+    home_param, launch_environment, provider_id_from_session,
+};
+use crate::config;
+use crate::error::{Code, WithCode, coded, fail};
+use crate::protocol::{ApprovalsMode, Response, SessionRecord, SessionState};
+use crate::provider::{Agent, LaunchOptions, prepare_workspace};
+use crate::providers::acp_runtime::check_acp_approvals;
+use crate::providers::{AgentRuntime, acp, promote_session};
+use crate::server::rpc::{params_string, validate_alias, validate_session_metadata};
+use crate::server::{Daemon, test_pause};
+use crate::state::{NewSession, Store};
+
+struct ProviderReservation {
+    store: Arc<Mutex<Store>>,
+    provider_ref: String,
+    session_id: String,
+}
+
+impl Drop for ProviderReservation {
+    fn drop(&mut self) {
+        if let Ok(store) = self.store.lock() {
+            store.release_provider_session(&self.provider_ref, &self.session_id);
+        }
+    }
+}
+
+impl Daemon {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn create_session(&self, params: &Value) -> Result<Value> {
+        let title = params_string(params, "title")?;
+        validate_session_metadata(params)?;
+        let generated_alias = generate_alias(title);
+        let alias = params
+            .get("alias")
+            .and_then(Value::as_str)
+            .unwrap_or(&generated_alias);
+        validate_alias(alias)?;
+        let agent = Agent::parse(params_string(params, "harness")?)?;
+        let initial_prompt = params_string(params, "prompt")?;
+        if initial_prompt.is_empty() {
+            fail!(InvalidArgument, "initial prompt must not be empty");
+        }
+        let resume_provider_id = params.get("resume_provider_id").and_then(Value::as_str);
+        if let Some(id) = resume_provider_id
+            && (id.is_empty()
+                || id.len() > 128
+                || !id.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || "-_.".contains(character)
+                }))
+        {
+            fail!(
+                InvalidArgument,
+                "invalid Session ID: a provider conversation ID is at most 128 letters, digits, '-', '_', or '.'"
+            );
+        }
+        let provider_ref = resume_provider_id.map(|id| format!("{}:{id}", agent.as_str()));
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map_or_else(std::env::current_dir, |value| Ok(PathBuf::from(value)))?
+            .canonicalize()
+            .context("session cwd does not exist")
+            .code(Code::InvalidArgument)?;
+        if !cwd.is_dir() {
+            fail!(
+                InvalidArgument,
+                "session cwd is not a directory: {}",
+                cwd.display()
+            );
+        }
+        let model = params.get("model").and_then(Value::as_str);
+        let effort = params.get("effort").and_then(Value::as_str);
+        if agent == Agent::Claude {
+            crate::claude_models::validate_model_effort(model, effort)?;
+        }
+        let harness_options = match params.get("harness_options") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(options)) => options
+                .iter()
+                .map(|option| {
+                    option
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("harness option must be a string")
+                        .code(Code::InvalidArgument)
+                })
+                .collect::<Result<Vec<_>>>()
+                .context("invalid harness_options")
+                .code(Code::InvalidArgument)?,
+            Some(_) => fail!(InvalidArgument, "harness_options must be an array"),
+        };
+        crate::provider::validate_harness_options(&agent, &harness_options)?;
+        let harness_spec = harness_spec_param(&agent, params)?;
+        let requested_approvals = params
+            .get("approvals")
+            .and_then(Value::as_str)
+            .map(ApprovalsMode::parse)
+            .transpose()?;
+        if let Some(spec) = &harness_spec {
+            check_acp_approvals(agent.as_str(), spec, requested_approvals)?;
+        }
+        let approvals = requested_approvals.unwrap_or(ApprovalsMode::Auto);
+        let home_setting = home_param(params, &agent, harness_spec.as_ref())?;
+        let mut environment = launch_environment(params)?;
+        let home = apply_home_to_environment(
+            home_setting.as_ref(),
+            home_env_for_session(&agent, harness_spec.as_ref()),
+            &mut environment,
+            &cwd,
+        )?;
+        let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
+        let startup_deadline = Instant::now() + startup_timeout(params);
+        let mut id = generate_internal_id();
+        let new_provider_id = (agent == Agent::Claude && resume_provider_id.is_none())
+            .then(|| Uuid::new_v4().to_string());
+
+        let options = LaunchOptions {
+            agent: agent.clone(),
+            title,
+            cwd: &cwd,
+            model,
+            effort,
+            harness_options: &harness_options,
+            new_provider_id: new_provider_id.as_deref(),
+            resume_provider_id,
+            environment: &environment,
+            approvals,
+            harness_spec: harness_spec.as_ref(),
+        };
+
+        prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
+        for attempt in 0..16 {
+            let inserted = self.lock_store()?.insert_session(&NewSession {
+                id: &id,
+                alias,
+                title,
+                agent: agent.as_str(),
+                cwd: &cwd.to_string_lossy(),
+                model,
+                effort,
+                harness_options: &harness_options,
+                approvals,
+            });
+            match inserted {
+                Ok(()) => {
+                    let store = self.lock_store()?;
+                    store.set_auth_env(&id, auth_env.clone());
+                    store.set_home(&id, home.clone());
+                    store.set_harness_spec(&id, harness_spec.clone());
+                    break;
+                }
+                Err(error) if error.to_string().contains("session id already") && attempt < 15 => {
+                    id = generate_internal_id();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The generation this create launches. Cleanup acts only on it, so a
+        // restart that replaced the Session meanwhile is never failed by it.
+        let generation = self
+            .lock_store()?
+            .runtime_generation(&id)
+            .context("Session runtime generation is missing")?;
+        let _provider_reservation = if let Some(provider_ref) = provider_ref.as_deref() {
+            let reserved = self
+                .lock_store()?
+                .reserve_provider_session(provider_ref, &id);
+            if !reserved {
+                self.fail_unpublished(&id, generation, "provider conversation is already reserved");
+                fail!(
+                    SessionBusy,
+                    "provider conversation is already reserved: {provider_ref}"
+                );
+            }
+            let reservation = ProviderReservation {
+                store: Arc::clone(&self.store),
+                provider_ref: provider_ref.to_owned(),
+                session_id: id.clone(),
+            };
+            Some(reservation)
+        } else {
+            None
+        };
+        self.lock_store()?
+            .record_event(Some(&id), None, "session.created");
+        let runtime_session_id = Arc::new(RwLock::new(id.clone()));
+        let runtime = self.launch_runtime(&id, &runtime_session_id, &options, startup_deadline)?;
+        let provider_id = match runtime.as_ref() {
+            AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
+            AgentRuntime::Claude { .. } => resume_provider_id
+                .or(new_provider_id.as_deref())
+                .context("Claude launch had no provider session ID")?
+                .to_owned(),
+            AgentRuntime::Acp { session_id, .. } => session_id.clone(),
+        };
+        let canonical_id = canonical_session_id(agent.as_str(), &provider_id);
+        if let Err(error) = promote_session(
+            &self.store,
+            &self.sessions,
+            &id,
+            &canonical_id,
+            &runtime_session_id,
+            generation,
+        ) {
+            runtime.force_stop();
+            self.fail_unpublished(&id, generation, "failed to publish provider Session ID");
+            return Err(self.session_launch_failure(
+                generation,
+                &id,
+                &error.context("failed to publish provider Session ID"),
+                None,
+            ));
+        }
+        id = canonical_id;
+        // The launch recorded its lifecycle against an internal ID that is
+        // never published. Now that the Session has a public identity, record
+        // the canonical timeline a caller can actually observe.
+        {
+            let store = self.lock_store()?;
+            store.record_event(Some(&id), None, "session.created");
+            store.record_event(Some(&id), None, "session.ready");
+            if !auth_env.is_empty() {
+                store.append_message(
+                    &id,
+                    crate::messages::MessageBody::notice(&auth_env_notice(&auth_env)),
+                );
+            }
+        }
+        let correlation_id = params
+            .get("correlation_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        test_pause("DLGT_TEST_PAUSE_BEFORE_INITIAL_SUBMIT_MS");
+        let mut response = match self.submit_turn_to(
+            &json!({
+                "session": id,
+                "prompt": initial_prompt,
+                "correlation_id": correlation_id,
+            }),
+            Some(generation),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                runtime.force_stop();
+                self.fail_unpublished(&id, generation, "initial prompt acceptance failed");
+                return Err(self.session_launch_failure(
+                    generation,
+                    &id,
+                    &error.context("initial prompt acceptance failed"),
+                    Some(runtime.stderr_tail()),
+                ));
+            }
+        };
+        if !correlation_id.is_empty() {
+            response["correlation_id"] = json!(correlation_id);
+        }
+        if !auth_env.is_empty() {
+            response["warning"] = json!(auth_env_notice(&auth_env));
+        }
+        Ok(response)
+    }
+
+    /// Start the provider process for a `starting` Session and bring the
+    /// Session to `idle`. Every failure is recorded on the Session.
+    fn launch_runtime(
+        &self,
+        id: &str,
+        runtime_session_id: &Arc<RwLock<String>>,
+        options: &LaunchOptions<'_>,
+        startup_deadline: Instant,
+    ) -> Result<Arc<AgentRuntime>> {
+        let generation = self
+            .lock_store()?
+            .runtime_generation(id)
+            .context("Session runtime generation is missing")?;
+        let timeout = startup_deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            let error = coded(
+                Code::LaunchFailed,
+                "launch failed: provider startup deadline expired",
+            );
+            self.lock_store()?.fail_session(
+                id,
+                generation,
+                "launch_failed",
+                "provider startup deadline expired",
+            );
+            return Err(self.session_launch_failure(generation, id, &error, None));
+        }
+        let spawned = match &options.agent {
+            Agent::Claude => {
+                self.spawn_claude_runtime(runtime_session_id, options, timeout, generation)
+            }
+            Agent::Codex => {
+                self.spawn_codex_runtime(runtime_session_id, options, timeout, generation)
+            }
+            Agent::Acp(_) => {
+                self.spawn_acp_runtime(runtime_session_id, options, timeout, generation)
+            }
+        };
+        let runtime = match spawned {
+            Ok(runtime) => runtime,
+            Err(failure) => {
+                let session_id = runtime_session_id
+                    .read()
+                    .map_or_else(|_| id.to_owned(), |id| id.clone());
+                let store = self.lock_store()?;
+                store.fail_session(
+                    &session_id,
+                    generation,
+                    "launch_failed",
+                    "the provider did not start",
+                );
+                drop(store);
+                return Err(self.session_launch_failure(
+                    generation,
+                    &session_id,
+                    &failure.error,
+                    failure.detail,
+                ));
+            }
+        };
+        // Publish the runtime only while its generation owns the Session, as
+        // one step under the store lock (store, then runtime map), so a
+        // launch that a restart replaced never displaces the replacement.
+        let store = self.lock_store()?;
+        if !store.spawned(id, generation, Some(runtime.pid())) {
+            store.fail_session(
+                id,
+                generation,
+                "launch_failed",
+                "the provider process exited before the Session became ready",
+            );
+            drop(store);
+            runtime.force_stop();
+            return Err(self.session_launch_failure(
+                generation,
+                id,
+                &anyhow!(
+                    "launch failed: the provider process exited before the Session became ready"
+                ),
+                Some(runtime.stderr_tail()),
+            ));
+        }
+        self.sessions
+            .write()
+            .map_err(|_| anyhow!("session map lock poisoned"))?
+            .insert(id.to_owned(), Arc::clone(&runtime));
+        store.ready(id, generation);
+        Ok(runtime)
+    }
+
+    /// Fail the generation a create launched, if it still owns the Session.
+    fn fail_unpublished(&self, id: &str, generation: u64, message: &str) {
+        if let Ok(store) = self.lock_store() {
+            store.fail_session(id, generation, "launch_failed", message);
+        }
+    }
+
+    /// Describe a launch that never became ready. The provider's stderr tail
+    /// is its own explanation, so it travels with the error and stays on the
+    /// failed Session for `show`.
+    fn session_launch_failure(
+        &self,
+        generation: u64,
+        session_id: &str,
+        error: &anyhow::Error,
+        detail: Option<String>,
+    ) -> anyhow::Error {
+        let session = self
+            .lock_store()
+            .ok()
+            .and_then(|store| store.get_session(session_id));
+        let agent = session
+            .as_ref()
+            .and_then(|session| Agent::parse(&session.agent).ok());
+        let spec = session
+            .as_ref()
+            .and_then(|session| session.harness_spec.as_ref());
+        let command = spec
+            .map(|spec| spec.command.join(" "))
+            .or_else(|| agent.as_ref().map(|agent| agent.as_str().to_owned()));
+        let login = spec.and_then(|spec| spec.login.clone());
+        let failure = SessionLaunchFailure::new(session_id, agent, command, login, error, detail);
+        if let Ok(store) = self.lock_store() {
+            store.set_launch_failure(session_id, generation, failure.to_json());
+        }
+        failure.into()
+    }
+
+    /// Resume a provider conversation without mutating an existing live
+    /// Session. The provider-qualified Session ID is durable; aliases first
+    /// resolve to a live runtime when present.
+    pub(crate) fn resume_session(&self, params: &Value) -> Result<Value> {
+        let selector = params_string(params, "session")?;
+        let prompt = params_string(params, "prompt")?;
+        if prompt.is_empty() {
+            fail!(InvalidArgument, "prompt must not be empty");
+        }
+        let correlation_id = params
+            .get("correlation_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if let Ok(existing) = self.resolve_session(selector) {
+            let live = self
+                .sessions
+                .read()
+                .map_err(|_| anyhow!("session map lock poisoned"))?
+                .contains_key(&existing.id);
+            if live {
+                if existing.state == SessionState::Blocked {
+                    fail!(SessionBlocked, "session blocked on input");
+                }
+                if existing.state != SessionState::Idle || existing.active_turn_id.is_some() {
+                    fail!(SessionBusy, "session already has an active turn");
+                }
+                let mut result = self.submit_turn(params)?;
+                if !correlation_id.is_empty() {
+                    result["correlation_id"] = json!(correlation_id);
+                }
+                return Ok(result);
+            }
+            let provider_id = provider_id_from_session(&existing)
+                .context("Session has no provider conversation")
+                .code(Code::SessionNotRunning)?;
+            return self.launch_resumed_session(
+                params,
+                &existing.agent,
+                provider_id,
+                Some(&existing),
+            );
+        }
+
+        let (agent, provider_id) = selector
+            .split_once(':')
+            // Not provider_qualified: the launch validates the ID's shape and
+            // reports a malformed one as INVALID_ARGUMENT, not SESSION_NOT_RUNNING.
+            .filter(|(agent, id)| config::validate_harness_name(agent).is_ok() && !id.is_empty())
+            .context(
+                "no live Session matches selector; use codex:<id> or claude:<id> with --resume",
+            )
+            .code(Code::SessionNotRunning)?;
+        self.launch_resumed_session(params, agent, provider_id, None)
+    }
+
+    fn launch_resumed_session(
+        &self,
+        params: &Value,
+        agent: &str,
+        provider_id: &str,
+        retained: Option<&SessionRecord>,
+    ) -> Result<Value> {
+        let mut create = params.clone();
+        let object = create
+            .as_object_mut()
+            .context("resume parameters must be an object")
+            .code(Code::InvalidArgument)?;
+        object.insert("harness".to_owned(), json!(agent));
+        object.insert("resume_provider_id".to_owned(), json!(provider_id));
+        object.insert(
+            "title".to_owned(),
+            json!(retained.map_or("resumed provider conversation", |session| &session.title)),
+        );
+        if let Some(retained) = retained {
+            object.insert("alias".to_owned(), json!(retained.alias));
+            if object.get("cwd").is_none_or(Value::is_null) {
+                object.insert("cwd".to_owned(), json!(retained.cwd));
+            }
+            if object.get("model").is_none_or(Value::is_null) {
+                object.insert("model".to_owned(), json!(retained.model));
+            }
+            if object.get("effort").is_none_or(Value::is_null) {
+                object.insert("effort".to_owned(), json!(retained.effort));
+            }
+            if object.get("harness_options").is_none_or(Value::is_null) {
+                object.insert(
+                    "harness_options".to_owned(),
+                    json!(retained.harness_options),
+                );
+            }
+            if object.get("home").is_none_or(Value::is_null)
+                && let Some(retained_home) = &retained.home
+            {
+                object.insert("home".to_owned(), json!(retained_home));
+            }
+            // The approvals mode is stored with the Session and reused
+            // unless this command supplies a new one. A Harness without an
+            // approvals mapping has none to reuse.
+            let takes_approvals = retained
+                .harness_spec
+                .as_ref()
+                .is_none_or(|spec| !spec.approvals.is_empty());
+            if takes_approvals && object.get("approvals").is_none_or(Value::is_null) {
+                object.insert(
+                    "approvals".to_owned(),
+                    json!(retained.approvals.requested.as_str()),
+                );
+            }
+        } else {
+            object.remove("alias");
+        }
+        object.remove("resume");
+        self.create_session(&create)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn restart_session(&self, params: &Value) -> Result<Value> {
+        let session = self.resolve_session(params_string(params, "session")?)?;
+        if matches!(
+            session.state,
+            SessionState::Starting | SessionState::Stopping | SessionState::Restarting
+        ) {
+            fail!(
+                SessionUnavailable,
+                "session is unavailable in state {}",
+                session.state
+            );
+        }
+        let expected_generation = self
+            .lock_store()?
+            .runtime_generation(&session.id)
+            .context("Session runtime generation is missing")?;
+        let previous_runtime = self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session map lock poisoned"))?
+            .get(&session.id)
+            .cloned();
+        if let Some(runtime) = &previous_runtime {
+            self.answer_pending_acp_permissions(&session.id, runtime)?;
+        }
+        let provider_id = provider_id_from_session(&session)
+            .context("session is unavailable because it has no provider conversation to resume")
+            .code(Code::SessionUnavailable)?
+            .to_owned();
+        let agent = Agent::parse(&session.agent)?;
+        crate::provider::validate_harness_options(&agent, &session.harness_options)?;
+        let cwd = PathBuf::from(&session.cwd)
+            .canonicalize()
+            .context("session cwd does not exist")
+            .code(Code::InvalidArgument)?;
+        if !cwd.is_dir() {
+            fail!(
+                InvalidArgument,
+                "session cwd is not a directory: {}",
+                cwd.display()
+            );
+        }
+        let startup_deadline = Instant::now() + startup_timeout(params);
+        let requested_home = home_param(params, &agent, session.harness_spec.as_ref())?;
+        let mut environment = launch_environment(params)?;
+        let effective_home_setting =
+            requested_home.or_else(|| session.home.clone().map(config::HomeSetting::Path));
+        let next_home = apply_home_to_environment(
+            effective_home_setting.as_ref(),
+            home_env_for_session(&agent, session.harness_spec.as_ref()),
+            &mut environment,
+            &cwd,
+        )?;
+        let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
+        let options = LaunchOptions {
+            agent: agent.clone(),
+            title: &session.title,
+            cwd: &cwd,
+            model: session.model.as_deref(),
+            effort: session.effort.as_deref(),
+            harness_options: &session.harness_options,
+            new_provider_id: None,
+            resume_provider_id: Some(&provider_id),
+            environment: &environment,
+            approvals: session.approvals.requested,
+            harness_spec: session.harness_spec.as_ref(),
+        };
+        prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
+        // Read from this request's launch environment, not the daemon's, so a
+        // test can stall one of two racing restarts.
+        if cfg!(debug_assertions)
+            && let Some(milliseconds) = environment
+                .get("DLGT_TEST_PAUSE_BEFORE_RESTART_CLAIM_MS")
+                .and_then(|value| value.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(milliseconds));
+        }
+        if !self
+            .lock_store()?
+            .begin_session_restart(&session.id, expected_generation)?
+        {
+            fail!(
+                SessionUnavailable,
+                "Session {} changed state or was restarted by another request; check it before retrying",
+                session.id
+            );
+        }
+        if let Some(runtime) = previous_runtime {
+            runtime.force_stop();
+            loop {
+                let active = self
+                    .sessions
+                    .read()
+                    .map_err(|_| anyhow!("session map lock poisoned"))?
+                    .contains_key(&session.id);
+                if !active {
+                    break;
+                }
+                if Instant::now() >= startup_deadline {
+                    // Fail rather than stay `restarting`: a failed Session
+                    // can be resumed, a stuck one cannot.
+                    self.lock_store()?
+                        .abandon_restart(&session.id, expected_generation);
+                    fail!(
+                        LaunchFailed,
+                        "restart launch timed out while stopping the previous process"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            // No process of this generation is running.
+            self.lock_store()?.exited(
+                &session.id,
+                expected_generation,
+                "no provider process was running",
+            );
+        }
+        if !self
+            .lock_store()?
+            .start_restarted_session(&session.id, expected_generation)
+        {
+            fail!(LaunchFailed, "session left restarting state before launch");
+        }
+        if Instant::now() >= startup_deadline {
+            let generation = self
+                .lock_store()?
+                .runtime_generation(&session.id)
+                .context("Session runtime generation is missing")?;
+            self.lock_store()?.fail_session(
+                &session.id,
+                generation,
+                "launch_failed",
+                "restart launch timed out before starting the replacement process",
+            );
+            fail!(
+                LaunchFailed,
+                "restart launch timed out before starting the replacement process"
+            );
+        }
+        {
+            let store = self.lock_store()?;
+            // The replacement process reports its own effective mode.
+            store.set_requested_approvals(&session.id, session.approvals.requested);
+            store.set_auth_env(&session.id, auth_env.clone());
+            store.set_home(&session.id, next_home);
+        }
+        let runtime_session_id = Arc::new(RwLock::new(session.id.clone()));
+        self.launch_runtime(&session.id, &runtime_session_id, &options, startup_deadline)
+            .map_err(|error| {
+                crate::error::with_code(
+                    error.context("session restart launch failed"),
+                    Code::LaunchFailed,
+                )
+            })?;
+        let current = self.resolve_session(&session.id)?;
+        let mut response = json!({"session": self.public_session(&current)?});
+        if !auth_env.is_empty() {
+            self.lock_store()?.append_message(
+                &session.id,
+                crate::messages::MessageBody::notice(&auth_env_notice(&auth_env)),
+            );
+            response["warning"] = json!(auth_env_notice(&auth_env));
+        }
+        Ok(response)
+    }
+}
+
+fn auth_env_notice(names: &[String]) -> String {
+    format!(
+        "The Harness received credential-related environment variables: {}",
+        names.join(", ")
+    )
+}
+
+fn startup_timeout(params: &Value) -> Duration {
+    Duration::from_millis(
+        params
+            .get("startup_timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(60_000)
+            .min(300_000),
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionLaunchFailure {
+    session_id: String,
+    code: &'static str,
+    message: String,
+    hint: String,
+    action: Option<String>,
+    auth_methods: Option<Vec<String>>,
+    detail: Option<String>,
+}
+
+impl SessionLaunchFailure {
+    fn new(
+        session_id: &str,
+        agent: Option<Agent>,
+        command: Option<String>,
+        login: Option<String>,
+        error: &anyhow::Error,
+        detail: Option<String>,
+    ) -> Self {
+        // Without a terminal there is no startup screen for a human to
+        // answer, so a provider that needs interaction to start is a failed
+        // launch that names the command to run once by hand.
+        let code = match crate::error::code_of(error) {
+            Some(Code::AuthRequired) => "AUTH_REQUIRED",
+            None | Some(Code::NotFound | Code::SessionUnavailable) => "LAUNCH_FAILED",
+            Some(code) => code.as_str(),
+        };
+        let auth_methods = error
+            .downcast_ref::<acp::AcpAuthRequired>()
+            .map(|required| required.auth_methods.clone());
+        let action = if code == "AUTH_REQUIRED" {
+            login
+        } else {
+            command.or_else(|| agent.map(|agent| agent.as_str().to_owned()))
+        };
+        let hint = if code == "AUTH_REQUIRED" {
+            "run the Harness login command and retry".to_owned()
+        } else if format!("{error:#}").contains("OpenCode") {
+            "upgrade OpenCode to version 2 or later".to_owned()
+        } else {
+            "detail carries the provider's own stderr tail; if the provider needs a login, \
+               a trust decision, or first-run setup, run it once by hand in the Session's \
+               working directory and retry"
+                .to_owned()
+        };
+        Self {
+            session_id: session_id.to_owned(),
+            code,
+            message: if code == "AUTH_REQUIRED" {
+                error.to_string()
+            } else {
+                format!("{error:#}")
+            },
+            hint,
+            action,
+            auth_methods,
+            detail: detail.filter(|detail| !detail.is_empty()),
+        }
+    }
+
+    pub(crate) fn response(&self, request_id: String) -> Response {
+        let (session_id, launch_id) = if self.session_id.starts_with("internal:") {
+            (None, Some(self.session_id.clone()))
+        } else {
+            (Some(self.session_id.clone()), None)
+        };
+        let mut response = Response::session_error(
+            request_id,
+            self.code,
+            self.message.clone(),
+            session_id,
+            launch_id,
+        );
+        if let Some(error) = response.error.as_mut() {
+            error.hint = Some(self.hint.clone());
+            error.action.clone_from(&self.action);
+            error.auth_methods.clone_from(&self.auth_methods);
+            error.detail.clone_from(&self.detail);
+        }
+        response
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "message": self.message,
+            "hint": self.hint,
+            "action": self.action,
+            "auth_methods": self.auth_methods,
+            "detail": self.detail,
+        })
+    }
+}
+
+impl std::fmt::Display for SessionLaunchFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SessionLaunchFailure {}
+
+fn generate_internal_id() -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let bytes = *Uuid::new_v4().as_bytes();
+    let mut value = u64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+    let mut suffix = [b'0'; 8];
+    for byte in suffix.iter_mut().rev() {
+        *byte = ALPHABET[(value & 31) as usize];
+        value >>= 5;
+    }
+    format!("internal:{}", String::from_utf8_lossy(&suffix))
+}
+
+fn generate_alias(title: &str) -> String {
+    let slug = title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let slug = slug
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() { "session" } else { &slug };
+    let id = generate_internal_id();
+    let suffix = id.strip_prefix("internal:").unwrap_or(&id);
+    format!(
+        "@{}-{}",
+        slug.chars().take(32).collect::<String>(),
+        &suffix[..6]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{ProviderReservation, SessionLaunchFailure, generate_alias, generate_internal_id};
+    use crate::provider::Agent;
+    use crate::state::Store;
+
+    #[test]
+    fn a_launch_failure_names_the_provider_command_and_carries_its_stderr() {
+        let failure = SessionLaunchFailure::new(
+            "internal:ABC12345",
+            Some(Agent::Claude),
+            Some("claude".to_owned()),
+            None,
+            &anyhow::anyhow!("Claude did not answer the initialize control request"),
+            Some("Invalid API key · Please run /login".to_owned()),
+        );
+        assert_eq!(
+            failure.code, "LAUNCH_FAILED",
+            "a provider that cannot start is never an internal error or a blocked launch"
+        );
+        assert_eq!(failure.action.as_deref(), Some("claude"));
+        let response = failure.response("req_1".to_owned());
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("launch failure had no error"));
+        assert_eq!(error.launch_id.as_deref(), Some("internal:ABC12345"));
+        assert_eq!(error.session_id, None);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("Invalid API key · Please run /login")
+        );
+        assert_eq!(
+            failure.to_json()["detail"],
+            error.detail.as_deref().unwrap_or("")
+        );
+
+        let quiet = SessionLaunchFailure::new(
+            "codex:thread-1",
+            Some(Agent::Codex),
+            Some("codex".to_owned()),
+            None,
+            &crate::error::coded(
+                crate::error::Code::AliasInUse,
+                "active session alias already exists",
+            ),
+            Some(String::new()),
+        );
+        assert_eq!(quiet.code, "ALIAS_IN_USE");
+        assert_eq!(quiet.detail, None);
+    }
+
+    #[test]
+    fn provider_reservation_guard_releases_after_failure_scope() {
+        let store = Arc::new(Mutex::new(Store::new()));
+        assert!(
+            store
+                .lock()
+                .unwrap_or_else(|error| panic!("store lock failed: {error}"))
+                .reserve_provider_session("claude:provider", "internal:failed")
+        );
+        drop(ProviderReservation {
+            store: Arc::clone(&store),
+            provider_ref: "claude:provider".to_owned(),
+            session_id: "internal:failed".to_owned(),
+        });
+        assert!(
+            store
+                .lock()
+                .unwrap_or_else(|error| panic!("store lock failed: {error}"))
+                .reserve_provider_session("claude:provider", "internal:retry")
+        );
+    }
+
+    #[test]
+    fn internal_ids_and_generated_aliases_are_short_and_unambiguous() {
+        let id = generate_internal_id();
+        assert_eq!(id.len(), 17);
+        assert!(id.starts_with("internal:"));
+        assert!(
+            id[9..]
+                .chars()
+                .all(|character| { "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(character) })
+        );
+        let alias = generate_alias("Run Review");
+        assert!(alias.starts_with("@run-review-"));
+        assert_eq!(alias.rsplit('-').next().map(str::len), Some(6));
+        assert!(alias.rsplit('-').next().is_some_and(|suffix| {
+            suffix
+                .chars()
+                .all(|character| "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(character))
+        }));
+    }
+}

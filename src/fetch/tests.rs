@@ -6,8 +6,8 @@ use super::{
     BucketSource, Cut, FETCH_DEFAULT_MAX_BYTES, FETCH_EVENT_PAGE, FETCH_HARD_MAX_BYTES,
     FETCH_MESSAGE_PAGE, FetchOptions,
 };
-use crate::daemon::public_session;
 use crate::fetch::render::{cli_wrapper_overhead, retention_gap, validate_continuation};
+use crate::ops::public_session;
 use crate::protocol::{ApprovalsMode, SessionState, TurnState};
 use crate::server::rpc::{SESSION_METADATA_LIMITS, classify_error, validate_session_metadata};
 use crate::state::{NewSession, Store};

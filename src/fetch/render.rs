@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::{BucketSource, Cut, FETCH_HARD_MAX_BYTES, FetchOptions};
 use crate::cursor;
-use crate::daemon::public_result;
 use crate::error::fail;
+use crate::ops::public_result;
 use crate::protocol::{SessionState, TurnRecord};
 
 /// One Session bucket as committed so far.

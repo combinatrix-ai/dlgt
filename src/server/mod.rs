@@ -18,9 +18,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::daemon::AgentRuntime;
 use crate::error::{Code, WithCode};
 use crate::protocol::{SessionRecord, TurnRecord};
+use crate::providers::AgentRuntime;
 use crate::reaper::Reaper;
 use crate::server::receipts::ReceiptLedger;
 use crate::state::Store;
@@ -429,7 +429,7 @@ pub(crate) mod tests {
         DaemonLock, is_stale_socket_error, ownership_lock_path, prepare_socket_path,
         remove_owned_socket, signal_shutdown, socket_identity, wait_for_update_check,
     };
-    use crate::daemon::canonical_session_id;
+    use crate::ops::canonical_session_id;
     use crate::protocol::{ApprovalsMode, SessionState};
     use crate::state::{NewSession, Store};
 
