@@ -198,15 +198,15 @@ impl Daemon {
         let runtime = self.launch_runtime(key, &options, startup_deadline)?;
         let provider_id = match runtime.as_ref() {
             AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
-            AgentRuntime::Claude { turns, .. } => turns
-                .lock()
-                .ok()
-                .and_then(|turns| turns.reported_session_id().map(str::to_owned))
+            AgentRuntime::Claude { turns, .. } => resume_provider_id
+                .map(str::to_owned)
                 .or_else(|| {
-                    resume_provider_id
-                        .or(new_provider_id.as_deref())
-                        .map(str::to_owned)
+                    turns
+                        .lock()
+                        .ok()
+                        .and_then(|turns| turns.reported_session_id().map(str::to_owned))
                 })
+                .or_else(|| new_provider_id.clone())
                 .context("Claude launch had no provider session ID")?,
             AgentRuntime::Acp { session_id, .. } => session_id.clone(),
         };

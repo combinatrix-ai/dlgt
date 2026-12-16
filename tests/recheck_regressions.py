@@ -1264,6 +1264,42 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", resumed, resumed)
         h.wait_state(target, "idle", timeout=10)
 
+    def test_a_resume_that_rotates_before_publishing_keeps_the_retained_history(self) -> None:
+        h = self.harness
+        created = h.create("claude", "first")["result"]
+        original = created["session"]["id"]
+        cursor = created["cursor"]
+        h.wait_state(original, "idle")
+        h.rpc("session.stop", {"session": original})
+        h.wait_state(original, "stopped")
+
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": original,
+                "resume": True,
+                "request_id": "resume-pre-publish-rotate",
+                "prompt": "second",
+                "environment": h.provider_env(
+                    {
+                        "DLGT_FAKE_INIT_ON_START": "1",
+                        "DLGT_FAKE_INIT_ONCE": "1",
+                        "DLGT_FAKE_ROTATE_AT_START": "1",
+                    }
+                ),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        rotated = f"{original}-rotated"
+        h.wait_state(rotated, "idle", timeout=10)
+        by_old = h.state(original)
+        by_new = h.state(rotated)
+        self.assertEqual((by_old["session"]["state"], by_old["execution_seq"]), ("idle", 2), by_old)
+        self.assertEqual((by_new["session"]["state"], by_new["execution_seq"]), ("idle", 2), by_new)
+        fetched = h.rpc("session.fetch", {"session": rotated, "cursor": cursor})
+        seqs = [item["execution_seq"] for item in fetched["result"]["sessions"][0]["results"]]
+        self.assertEqual(seqs, [1, 2], fetched)
+
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
         pid_file = h.root / "claude.pid"

@@ -137,6 +137,7 @@ impl Daemon {
             .then(|| store.launch_failure(key))
             .flatten();
         let requests = store.pending_requests(key);
+        let published = store.is_published(key);
         let public = public_session_locked(&store, key, &session);
         drop(store);
         let mut value = json!({
@@ -149,7 +150,7 @@ impl Daemon {
             "result": result.as_ref().map(public_result),
             "execution_seq": latest.as_ref().map(|turn| turn.execution_seq),
         });
-        if provider_id_from_session(&session).is_some() {
+        if published && provider_id_from_session(&session).is_some() {
             value["resume_command"] = json!(resume_command(&session));
         }
         if let Some(launch_failure) = launch_failure {
