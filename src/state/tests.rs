@@ -423,6 +423,8 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
         store.bind_session_id(key, second, "claude:third").ok(),
         Some(key)
     );
+    assert_eq!(id(&store).as_deref(), Some("claude:third"));
+    assert_eq!(store.resolve("claude:third"), Some(key));
 }
 
 #[test]
