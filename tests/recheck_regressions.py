@@ -18,6 +18,22 @@ REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "target/debug/dlgt"
 
 
+def group_stopped(pgid: int, timeout: float = 5) -> bool:
+    """Wait until no process of the group `pgid` is still running."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # Darwin refuses to signal a group whose members have all exited
+            # but are not reaped yet.
+            return True
+        time.sleep(0.05)
+    return False
+
+
 class Harness:
     def __init__(self, daemon_env: dict | None = None) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="dlgt-recheck-"))
@@ -1416,15 +1432,7 @@ class RecheckRegressions(unittest.TestCase):
             status = h.server.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.fail(f"the daemon kept serving after a panic inside the Hub: {in_flight}")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(provider_group, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            self.fail(f"the provider's process group {provider_group} outlived the daemon")
+        self.assertTrue(group_stopped(provider_group), f"the provider's process group {provider_group} outlived the daemon")
         # `answer` never starts a daemon: it calls the socket the aborted one left.
         later = cli("answer", session, "r1", "--allow")
 
