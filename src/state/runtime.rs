@@ -11,7 +11,10 @@ pub struct Runtime {
     /// Set once the provider is ready for prompts. Events can arrive before
     /// that, so the projection exists from the start of the launch.
     handle: Option<Arc<AgentRuntime>>,
-    projection: ProviderProjection,
+    /// Lent out while `with_projection` runs. The handle never leaves with
+    /// it: a panic there must reach the Hub's abort with the process still
+    /// owned by the Session, not drop it while unwinding.
+    projection: Option<ProviderProjection>,
 }
 
 /// A ready generation's provider process, as a caller holds it outside the
@@ -40,7 +43,7 @@ impl State {
         let previous = slot.runtime.replace(Runtime {
             generation,
             handle: None,
-            projection,
+            projection: Some(projection),
         });
         self.retired.extend(previous);
     }
@@ -138,8 +141,9 @@ impl State {
         self.slot(key)?
             .runtime
             .as_ref()
-            .filter(|runtime| runtime.generation == generation)
-            .map(|runtime| &runtime.projection)
+            .filter(|runtime| runtime.generation == generation)?
+            .projection
+            .as_ref()
     }
 
     pub fn projection_mut(
@@ -147,20 +151,13 @@ impl State {
         key: SessionKey,
         generation: Generation,
     ) -> Option<&mut ProviderProjection> {
-        if !self.runtime_generation_is_current(key, generation) {
-            return None;
-        }
-        self.slot_mut(key)?
-            .runtime
-            .as_mut()
-            .filter(|runtime| runtime.generation == generation)
-            .map(|runtime| &mut runtime.projection)
+        self.runtime_mut(key, generation)?.projection.as_mut()
     }
 
     /// Run `f` on the Session together with the part of `generation`'s
     /// projection that `pick` selects. `f` changes the Session through
-    /// `State` while it holds the projection, so the runtime leaves its slot
-    /// for the duration; `f` never attaches, publishes, or retires a runtime.
+    /// `State` while it holds the projection, so the projection leaves its
+    /// runtime for the duration; the process handle stays in the slot.
     pub fn with_projection<P, R>(
         &mut self,
         key: SessionKey,
@@ -168,18 +165,25 @@ impl State {
         pick: fn(&mut ProviderProjection) -> Option<&mut P>,
         f: impl FnOnce(&mut Self, &mut P) -> R,
     ) -> Option<R> {
+        let mut projection = self.runtime_mut(key, generation)?.projection.take()?;
+        let result = pick(&mut projection).map(|part| f(self, part));
+        // A runtime `f` retired or replaced takes no projection back.
+        if let Some(runtime) = self.runtime_mut(key, generation)
+            && runtime.projection.is_none()
+        {
+            runtime.projection = Some(projection);
+        }
+        result
+    }
+
+    /// The runtime of `generation`, while that generation owns the Session.
+    fn runtime_mut(&mut self, key: SessionKey, generation: Generation) -> Option<&mut Runtime> {
         if !self.runtime_generation_is_current(key, generation) {
             return None;
         }
-        let mut runtime = self
-            .slot_mut(key)?
+        self.slot_mut(key)?
             .runtime
-            .take_if(|runtime| runtime.generation == generation)?;
-        let result = pick(&mut runtime.projection).map(|projection| f(self, projection));
-        match self.slot_mut(key) {
-            Some(slot) if slot.runtime.is_none() => slot.runtime = Some(runtime),
-            _ => self.retired.push(runtime),
-        }
-        result
+            .as_mut()
+            .filter(|runtime| runtime.generation == generation)
     }
 }

@@ -152,6 +152,28 @@ impl Daemon {
             self.hub
                 .with(|_| panic!("injected panic inside the Hub while serving {method}"));
         }
+        // The same, while the Session's provider projection is lent out.
+        #[cfg(debug_assertions)]
+        if std::env::var("DLGT_TEST_PANIC_IN_PROJECTION").is_ok_and(|target| target == method) {
+            let selector = params
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            self.hub.with(|state| -> Option<()> {
+                let key = state.resolve(selector)?;
+                let generation = state.runtime_generation(key)?;
+                state.with_projection(
+                    key,
+                    generation,
+                    |whole| Some(whole),
+                    |_, _| {
+                        panic!(
+                            "injected panic inside a provider projection while serving {method}"
+                        );
+                    },
+                )
+            });
+        }
         match method {
             "server.ping" => Ok(json!({
                 "ok": true,

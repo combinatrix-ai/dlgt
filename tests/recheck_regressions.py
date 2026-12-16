@@ -1440,6 +1440,35 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(in_flight.get("error", {}).get("code"), "RPC_UNAVAILABLE", in_flight)
         self.assertEqual(later.get("error", {}).get("code"), "RPC_UNAVAILABLE", later)
 
+    def test_a_panic_inside_a_provider_projection_leaves_the_provider_to_the_reaper(self) -> None:
+        self.harness.close()
+        with tempfile.TemporaryDirectory(prefix="dlgt-reaper-") as scratch:
+            reaper_log = Path(scratch) / "commands"
+            h = self.harness = Harness(
+                {"DLGT_TEST_PANIC_IN_PROJECTION": "session.cancel", "DLGT_TEST_REAPER_LOG": str(reaper_log)}
+            )
+            member_file = h.root / "group-member.pid"
+            session = h.create("claude", "hold", {"DLGT_FAKE_GROUP_MEMBER_PID_FILE": str(member_file)})["result"]["session"]["id"]
+            h.wait_state(session, "busy")
+            provider_group = os.getpgid(int(member_file.read_text()))
+
+            in_flight = h.pending("session.cancel", {"session": session})
+            try:
+                status = h.server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fail("the daemon kept serving after a panic inside a provider projection")
+            finally:
+                in_flight.close()
+            self.assertTrue(group_stopped(provider_group), f"the provider's process group {provider_group} outlived the daemon")
+            commands = reaper_log.read_text().split()
+
+        self.assertEqual(status, -signal.SIGABRT, (h.root / "daemon.log").read_text())
+        self.assertIn(f"+{provider_group}", commands)
+        # Dropping the process handle while unwinding would deregister the
+        # group before the abort, leaving the provider to the daemon's own
+        # kill instead of the Reaper's.
+        self.assertNotIn(f"-{provider_group}", commands)
+
     def test_a_create_never_submits_to_the_restart_that_replaced_it(self) -> None:
         for harness in ("claude", "codex"):
             self.harness.close()
