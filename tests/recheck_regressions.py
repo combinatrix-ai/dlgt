@@ -1073,6 +1073,57 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(state["session"]["state"], "busy", state)
         self.assertNotIn("OLD_PROCESS_RESULT", json.dumps(state), state)
 
+    def resume_stopped(self, harness: str, extra: dict) -> tuple[str, dict]:
+        """Stop a Session after one execution, then resume it with `extra` set for the provider."""
+        h = self.harness
+        session = h.create(harness, "first")["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        h.rpc("session.stop", {"session": session})
+        self.assertEqual(h.wait_state(session, "stopped")["execution_seq"], 1)
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": session,
+                "resume": True,
+                "request_id": f"resume-{harness}",
+                "prompt": "again",
+                "cwd": str(h.root),
+                "environment": h.provider_env(extra),
+            },
+        )
+        return session, resumed
+
+    def test_a_resume_that_fails_before_binding_leaves_the_retained_session_alone(self) -> None:
+        h = self.harness
+        session, resumed = self.resume_stopped("claude", {"DLGT_FAKE_NO_INIT": "1"})
+        error = resumed.get("error", {})
+        self.assertEqual(
+            (
+                error.get("code"),
+                error.get("launch_id", "").startswith("internal:"),
+                error.get("session_id"),
+                error.get("session_state"),
+            ),
+            ("LAUNCH_FAILED", True, session, "stopped"),
+            resumed,
+        )
+        retained = h.state(session)
+        self.assertEqual((retained["session"]["state"], retained["execution_seq"]), ("stopped", 1), retained)
+        launch = h.state(error["launch_id"])
+        self.assertEqual(launch["session"]["state"], "failed", launch)
+
+    def test_a_resume_that_fails_after_binding_fails_the_retained_session(self) -> None:
+        h = self.harness
+        session, resumed = self.resume_stopped("codex", {"DLGT_FAKE_REJECT_TURN_START": "1"})
+        error = resumed.get("error", {})
+        self.assertEqual(
+            (error.get("code"), error.get("session_id"), "launch_id" in error),
+            ("LAUNCH_FAILED", session, False),
+            resumed,
+        )
+        continued = h.state(session)
+        self.assertEqual((continued["session"]["state"], continued["execution_seq"]), ("failed", 2), continued)
+
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
         pid_file = h.root / "claude.pid"
