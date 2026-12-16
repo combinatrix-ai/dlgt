@@ -4925,6 +4925,16 @@ impl ReceiptLedger {
         digest: u128,
         run: impl FnOnce() -> Result<Value>,
     ) -> Result<Value> {
+        self.accept_once_with_wait_hook(request_id, digest, || {}, run)
+    }
+
+    fn accept_once_with_wait_hook(
+        &self,
+        request_id: &str,
+        digest: u128,
+        mut on_wait: impl FnMut(),
+        run: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
         let mut state = self
             .state
             .lock()
@@ -4953,6 +4963,7 @@ impl ReceiptLedger {
                     );
                 }
                 Some(_) => {
+                    on_wait();
                     state = self
                         .settled
                         .wait(state)
@@ -7378,15 +7389,27 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| panic!("the first acceptance never ran"));
 
+        let (waiting, duplicate_waiting) = mpsc::channel();
         let (settled, duplicate_settled) = mpsc::channel();
         {
             let ledger = Arc::clone(&ledger);
             std::thread::spawn(move || {
-                let _ = settled.send(ledger.accept_once("retry-3", 9, || Ok(json!({"ok": true}))));
+                let _ = settled.send(ledger.accept_once_with_wait_hook(
+                    "retry-3",
+                    9,
+                    || {
+                        let _ = waiting.send(());
+                    },
+                    || Ok(json!({"ok": true})),
+                ));
             });
         }
-        // Give the duplicate time to find the reservation and wait on it.
-        std::thread::sleep(Duration::from_millis(50));
+        // `on_wait` fires under the ledger lock right before `settled.wait`,
+        // so `ReceiptReservation::drop` cannot lock the ledger and notify
+        // until the duplicate has atomically entered the condvar wait.
+        duplicate_waiting
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("the duplicate never waited on the in-flight reservation"));
         assert!(
             duplicate_settled.try_recv().is_err(),
             "the duplicate ran while the first acceptance was in flight"
@@ -7506,8 +7529,8 @@ mod tests {
         generation: u64,
         request: &Value,
     ) -> (String, Value) {
-        let (written, write) = mpsc::channel();
         std::thread::scope(|scope| {
+            let (written, write) = mpsc::channel();
             let agent_reader = scope.spawn(move || {
                 handle_acp_request(
                     store,
@@ -7517,14 +7540,19 @@ mod tests {
                     request,
                     |id, response| {
                         let (release, released) = mpsc::channel::<()>();
-                        let _ = written.send((id.to_owned(), response.clone(), release));
-                        let _ = released.recv();
+                        if written
+                            .send((id.to_owned(), response.clone(), release))
+                            .is_ok()
+                        {
+                            let _ = released.recv();
+                        }
                     },
                 )
             });
-            let (id, response, release) = write
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("no reply was written to the agent"));
+            let received = write.recv_timeout(Duration::from_secs(5));
+            drop(write);
+            let (id, response, release) =
+                received.unwrap_or_else(|_| panic!("no reply was written to the agent"));
             let store_free = store.try_lock().is_ok();
             let turn_free = turn.try_lock().is_ok();
             drop(release);
