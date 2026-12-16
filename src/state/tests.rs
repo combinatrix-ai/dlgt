@@ -333,6 +333,58 @@ fn retained_events_are_never_rewritten_by_a_rekey() {
 }
 
 #[test]
+fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "claude:first",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "claude:first");
+    // What a provider callback captures when its process starts.
+    let key = store.key("claude:first");
+    let first = store.runtime_generation(key).unwrap_or_default();
+    let id = |store: &Store| store.session(key).map(|session| session.id);
+
+    let rotated = store
+        .bind_session_id(key, first, "claude:second")
+        .unwrap_or_else(|error| panic!("the owning generation could not rotate: {error}"));
+    assert_eq!(rotated, key, "a rotation moved the Session");
+    assert_eq!(id(&store).as_deref(), Some("claude:second"));
+    assert_eq!(store.resolve("claude:first"), Some(key));
+    assert_eq!(store.resolve("claude:second"), Some(key));
+
+    assert!(
+        store
+            .begin_session_restart(key, first)
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    store.exited(key, first, "restarted");
+    assert!(store.start_restarted_session(key, first));
+    let second = store.runtime_generation(key).unwrap_or_default();
+    assert_ne!(second, first);
+
+    assert!(
+        store.bind_session_id(key, first, "claude:stale").is_err(),
+        "a replaced process renamed its replacement"
+    );
+    assert_eq!(id(&store).as_deref(), Some("claude:second"));
+    assert_eq!(store.resolve("claude:stale"), None);
+    assert_eq!(
+        store.bind_session_id(key, second, "claude:third").ok(),
+        Some(key)
+    );
+}
+
+#[test]
 fn retained_events_survive_result_eviction_and_rekey_unchanged() {
     let store = ready_store();
     store
