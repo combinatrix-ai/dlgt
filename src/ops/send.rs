@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::error::{Code, WithCode, fail};
 use crate::protocol::{SessionRecord, SessionState, TurnRecord};
 use crate::providers::acp_runtime::AcpPrompt;
-use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
+use crate::providers::claude::ClaudeProcess;
 use crate::providers::codex::CodexConnection;
 use crate::providers::codex_runtime::CodexStart;
 use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
@@ -363,7 +363,7 @@ impl Daemon {
             let claimed = state
                 .projection(delivery.key, delivery.runtime_generation)
                 .and_then(ProviderProjection::as_claude)
-                .is_some_and(ClaudeTurns::cancel_claimed);
+                .is_some_and(|turns| turns.cancel_claimed(delivery.turn.execution_seq));
             if claimed {
                 return Err(delivery.ended());
             }

@@ -450,10 +450,23 @@ pub struct ClaudeTurns {
     /// Provider session ID observed in `system/init` before the launch was
     /// published, so initial publication binds what Claude actually reported.
     reported_session_id: Option<String>,
-    /// A cancel took its snapshot of the unread messages and has not been
-    /// recorded yet.
-    cancel_claimed: bool,
+    /// The cancel that took its snapshot of the unread messages and has not
+    /// been recorded yet.
+    cancel_claim: Option<CancelClaim>,
 }
+
+/// One cancel attempt's hold on the steers of one execution. Only the
+/// attempt that took it can release it: an attempt that wakes after its
+/// execution ended must not release the claim of a cancel of the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelClaim {
+    execution_seq: i64,
+    attempt: u64,
+}
+
+/// Numbers cancel attempts process-wide: a counter in `ClaudeTurns` would
+/// restart whenever the projection resets between executions.
+static CANCEL_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Something only the process owner can do in response to an event.
 #[derive(Debug, PartialEq, Eq)]
@@ -504,20 +517,30 @@ impl ClaudeTurns {
         self.unread.clone()
     }
 
-    /// Snapshot the unread messages a cancel must withdraw, and hold off
-    /// steers until the cancel is recorded: a steer accepted in between would
-    /// miss the snapshot and run after the interrupt.
-    pub fn claim_cancel(&mut self) -> Vec<Unread> {
-        self.cancel_claimed = true;
-        self.unread()
+    /// Snapshot the unread messages a cancel of `execution_seq` must
+    /// withdraw, and hold off steers to that execution until the cancel is
+    /// recorded: a steer accepted in between would miss the snapshot and run
+    /// after the interrupt.
+    pub fn claim_cancel(&mut self, execution_seq: i64) -> (CancelClaim, Vec<Unread>) {
+        let claim = CancelClaim {
+            execution_seq,
+            attempt: CANCEL_ATTEMPTS.fetch_add(1, Ordering::Relaxed),
+        };
+        self.cancel_claim = Some(claim);
+        (claim, self.unread())
     }
 
-    pub const fn release_cancel(&mut self) {
-        self.cancel_claimed = false;
+    /// Release `claim`, unless a later cancel attempt has claimed since.
+    pub fn release_cancel(&mut self, claim: CancelClaim) {
+        if self.cancel_claim == Some(claim) {
+            self.cancel_claim = None;
+        }
     }
 
-    pub const fn cancel_claimed(&self) -> bool {
-        self.cancel_claimed
+    /// Whether a cancel of `execution_seq` holds off steers to it.
+    pub fn cancel_claimed(&self, execution_seq: i64) -> bool {
+        self.cancel_claim
+            .is_some_and(|claim| claim.execution_seq == execution_seq)
     }
 
     /// Drop a message the provider confirmed it will never read.
@@ -1273,6 +1296,24 @@ mod tests {
         assert_eq!(messages[0]["delivered"], false);
         assert_eq!(messages[1]["delivered"], false);
         assert_eq!(messages[1]["expired"], true);
+    }
+
+    #[test]
+    fn a_cancel_that_wakes_after_its_execution_ended_keeps_the_next_cancels_claim() {
+        let mut turns = ClaudeTurns::default();
+        turns.begin("u-first");
+        let (late, _) = turns.claim_cancel(1);
+        turns.begin("u-second");
+        let (current, _) = turns.claim_cancel(2);
+
+        turns.release_cancel(late);
+        assert!(
+            turns.cancel_claimed(2),
+            "a cancel of execution 1 released the claim of execution 2"
+        );
+        assert!(!turns.cancel_claimed(1));
+        turns.release_cancel(current);
+        assert!(!turns.cancel_claimed(2));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::public_result;
 use crate::error::{Code, fail};
 use crate::protocol::{SessionRecord, SessionState, TurnRecord, TurnState};
 use crate::providers::acp::AcpConnection;
-use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
+use crate::providers::claude::ClaudeProcess;
 use crate::providers::codex::CodexConnection;
 use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
 use crate::requests::ProviderRequest;
@@ -185,16 +185,16 @@ impl Daemon {
         }
         // Steers are refused from the snapshot until the cancel is recorded,
         // so each one is either withdrawn with the snapshot or never written.
-        let unread = self.hub.with(|state| {
+        let snapshot = self.hub.with(|state| {
             if !state.execution_can_cancel(key, runtime_generation, turn_id, turn.execution_seq) {
                 return None;
             }
             state
                 .projection_mut(key, runtime_generation)
                 .and_then(ProviderProjection::as_claude_mut)
-                .map(ClaudeTurns::claim_cancel)
+                .map(|turns| turns.claim_cancel(turn.execution_seq))
         });
-        let Some(unread) = unread else {
+        let Some((claim, unread)) = snapshot else {
             fail!(
                 NoActiveExecution,
                 "turn is already terminal or no longer active"
@@ -207,7 +207,7 @@ impl Daemon {
                 .projection_mut(key, runtime_generation)
                 .and_then(ProviderProjection::as_claude_mut)
             {
-                turns.release_cancel();
+                turns.release_cancel(claim);
             }
             claimed
         })?;

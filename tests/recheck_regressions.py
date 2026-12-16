@@ -437,6 +437,37 @@ class RecheckRegressions(unittest.TestCase):
         else:
             self.assertEqual(steer["error"]["code"], "NO_ACTIVE_EXECUTION", steer)
 
+    def test_a_late_claude_cancel_never_releases_the_next_executions_cancel(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_AFTER_CANCEL_SNAPSHOT_MS": "1500"})
+        h = self.harness
+        session = h.create("claude", "ask-first", approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        late = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.2)
+        # Execution 1 ends while its cancel sleeps on its snapshot, and the
+        # cancel of execution 2 takes its own snapshot before the first wakes.
+        h.rpc("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        h.wait_state(session, "idle")
+        h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "hold-second"})
+        h.wait_state(session, "busy")
+        current = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.2)
+        late = h.receive(late)
+        # The second cancel is still asleep on its snapshot: a steer accepted
+        # now would never be withdrawn.
+        steer = h.rpc(
+            "session.send",
+            {"session": session, "request_id": "racing", "prompt": "queued-racing", "steer": True},
+        )
+        current = h.receive(current)
+
+        self.assertEqual(late.get("result", {}).get("result", {}).get("execution_seq"), 1, late)
+        self.assertEqual(steer.get("error", {}).get("code"), "NO_ACTIVE_EXECUTION", steer)
+        self.assertEqual(current.get("result", {}).get("result", {}).get("execution_seq"), 2, current)
+        self.assertEqual(current["result"]["result"]["status"], "canceled", current)
+        h.wait_state(session, "idle")
+
     def test_a_claude_prompt_canceled_at_submission_never_runs(self) -> None:
         self.harness.close()
         self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_CLAUDE_RESERVATION_MS": "400"})
