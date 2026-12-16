@@ -1161,6 +1161,13 @@ class RecheckRegressions(unittest.TestCase):
         continued = h.state(session)
         self.assertEqual((continued["session"]["state"], continued["execution_seq"]), ("failed", 2), continued)
 
+    def test_an_error_never_reports_a_launch_id_as_the_session_id(self) -> None:
+        h = self.harness
+        sent = h.rpc("session.send", {"session": "internal:ABCDEFGH", "request_id": "launch-id", "prompt": "hi"})
+        error = sent.get("error", {})
+        self.assertEqual(error.get("code"), "SESSION_NOT_RUNNING", sent)
+        self.assertNotIn("session_id", error, sent)
+
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
         pid_file = h.root / "claude.pid"

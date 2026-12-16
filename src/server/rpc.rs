@@ -124,9 +124,10 @@ impl Daemon {
                     if error.code == "SESSION_BLOCKED" && error.session_id.is_some() {
                         self.describe_blocked(key, &session, error);
                     }
-                } else if selector
-                    .split_once(':')
-                    .is_some_and(|(agent, id)| provider_qualified(agent, id))
+                } else if !selector.starts_with("internal:")
+                    && selector
+                        .split_once(':')
+                        .is_some_and(|(agent, id)| provider_qualified(agent, id))
                 {
                     error.session_id = Some(selector.to_owned());
                 }

@@ -172,6 +172,7 @@ impl Store {
     /// The Session a public ID, launch ID, or alias names. An ID the Session
     /// had before Claude rotated it still names it; a launch ID names it only
     /// until it binds a public ID, because launch IDs are never published.
+    /// An alias names a launch only once it has bound its public ID.
     pub fn resolve(&self, selector: &str) -> Option<SessionKey> {
         let state = self.state.borrow();
         if let Some(key) = state.ids.get(selector)
@@ -185,7 +186,9 @@ impl Store {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.record.alias == selector && !session.record.state.is_terminal()
+                session.record.alias == selector
+                    && !session.record.state.is_terminal()
+                    && !session.record.id.starts_with("internal:")
             })
             .max_by_key(|(_, session)| session.record.created_at_ms)
             .map(|(&key, _)| key)

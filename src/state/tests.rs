@@ -1279,6 +1279,25 @@ fn an_ended_session_never_binds_a_late_rotation() {
     assert_eq!(store.resolve("internal:LAUNCH01"), Some(launch));
 }
 
+#[test]
+fn an_alias_names_a_launch_only_once_it_is_published() {
+    let store = Store::new();
+    let retained = insert(&store, "claude:A", "@worker");
+    mark_ready(&store, "claude:A");
+    store.set_session_stopped(retained);
+    let launch = insert(&store, "internal:LAUNCH01", "@worker");
+    mark_ready(&store, "internal:LAUNCH01");
+
+    assert_eq!(
+        store.resolve("@worker"),
+        None,
+        "an alias named a launch that has no public ID"
+    );
+    assert_eq!(store.resolve("internal:LAUNCH01"), Some(launch));
+    assert_eq!(bind(&store, "internal:LAUNCH01", "claude:A"), retained);
+    assert_eq!(store.resolve("@worker"), Some(retained));
+}
+
 fn approval_draft(provider_key: &str) -> RequestDraft {
     RequestDraft {
         kind: RequestKind::Approval,
