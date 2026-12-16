@@ -1182,6 +1182,103 @@ fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position(
     );
 }
 
+#[test]
+fn an_id_a_session_rotated_away_from_never_names_another_session() {
+    let store = Store::new();
+    let first = insert(&store, "claude:A", "@first");
+    mark_ready(&store, "claude:A");
+    bind(&store, "claude:A", "claude:B");
+    let other = insert(&store, "claude:C", "@other");
+    mark_ready(&store, "claude:C");
+    let generation = store.runtime_generation(other).unwrap_or_default();
+
+    assert!(
+        store
+            .bind_session_id(other, generation, "claude:A")
+            .is_err(),
+        "another Session rotated to an ID the daemon already published"
+    );
+    assert!(
+        store
+            .insert_session(&NewSession {
+                id: "claude:A",
+                alias: "@new",
+                title: "new",
+                agent: "claude",
+                cwd: "/tmp",
+                model: None,
+                effort: None,
+                harness_options: &[],
+                approvals: ApprovalsMode::Auto,
+            })
+            .is_err(),
+        "a new Session started out with an ID the daemon already published"
+    );
+    assert_eq!(store.resolve("claude:A"), Some(first));
+    assert_eq!(
+        store.session(other).map(|session| session.id).as_deref(),
+        Some("claude:C")
+    );
+    assert_eq!(
+        bind(&store, "claude:B", "claude:A"),
+        first,
+        "the Session an ID names can rotate back to it"
+    );
+}
+
+#[test]
+fn a_published_session_never_merges_into_a_stopped_one() {
+    let store = Store::new();
+    let stopped = insert(&store, "claude:A", "@stopped");
+    mark_ready(&store, "claude:A");
+    complete(&store, stopped, "turn_a");
+    store.set_session_stopped(stopped);
+    let live = insert(&store, "claude:B", "@live");
+    mark_ready(&store, "claude:B");
+    complete(&store, live, "turn_b");
+    let generation = store.runtime_generation(live).unwrap_or_default();
+
+    assert!(
+        store.bind_session_id(live, generation, "claude:A").is_err(),
+        "a published Session merged into a stopped one"
+    );
+    assert_eq!(execution_seqs(&store, stopped, 0), [1]);
+    assert_eq!(execution_seqs(&store, live, 0), [1]);
+    assert_eq!(store.resolve("claude:B"), Some(live));
+}
+
+#[test]
+fn an_ended_session_never_binds_a_late_rotation() {
+    let store = Store::new();
+    let retained = insert(&store, "claude:A", "@worker");
+    mark_ready(&store, "claude:A");
+    let generation = store.runtime_generation(retained).unwrap_or_default();
+    store.set_session_stopped(retained);
+    assert!(
+        store
+            .bind_session_id(retained, generation, "claude:B")
+            .is_err(),
+        "a stopped Session took a rotation from its ended generation"
+    );
+    assert_eq!(
+        store.session(retained).map(|session| session.id).as_deref(),
+        Some("claude:A")
+    );
+    assert_eq!(store.resolve("claude:B"), None);
+
+    let launch = insert(&store, "internal:LAUNCH01", "@worker");
+    let launch_generation = store.runtime_generation(launch).unwrap_or_default();
+    store.set_session_failed(launch);
+    assert!(
+        store
+            .bind_session_id(launch, launch_generation, "claude:A")
+            .is_err(),
+        "a failed launch resumed the retained Session"
+    );
+    assert_eq!(store.resolve("claude:A"), Some(retained));
+    assert_eq!(store.resolve("internal:LAUNCH01"), Some(launch));
+}
+
 fn approval_draft(provider_key: &str) -> RequestDraft {
     RequestDraft {
         kind: RequestKind::Approval,

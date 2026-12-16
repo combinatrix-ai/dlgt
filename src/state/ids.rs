@@ -17,8 +17,9 @@ pub struct SessionKey(u64);
 /// Every public Session ID this daemon has published, including launch IDs
 /// and IDs a Session rotated away from, to the Session it names.
 ///
-/// Nothing is ever removed: an ID moves only when another Session binds that
-/// exact ID after its holder left it.
+/// Nothing is ever removed, and no ID moves to another Session: a launch
+/// that resumes the retained Session holding an ID continues under that
+/// Session's key instead.
 #[derive(Default)]
 pub(super) struct IdIndex {
     ids: HashMap<String, SessionKey>,
@@ -62,7 +63,7 @@ impl MemoryState {
 
     /// A new key for a Session that starts out named `id`.
     pub(super) fn issue_key(&mut self, id: &str) -> Result<SessionKey> {
-        if self.holder(id).is_some() {
+        if self.ids.get(id).is_some() {
             bail!("session id already exists");
         }
         Ok(self.ids.issue(id))
@@ -71,8 +72,10 @@ impl MemoryState {
 
 impl Store {
     /// Publish `id` for the Session `key` names while `generation` still owns
-    /// it: a late rotation from a replaced process must not rename its
-    /// replacement. Binding the ID of a retained Session resumes it, so the
+    /// it and the Session has not ended: a late rotation from a replaced or
+    /// exited process must not rename the Session. An ID the daemon already
+    /// published keeps naming its Session. Only an unpublished launch may
+    /// bind the ID a retained terminal Session holds, which resumes it: the
     /// launch continues under the retained key with its cursors, messages,
     /// results, and creation time. Returns the key the Session continues
     /// under.
@@ -87,20 +90,24 @@ impl Store {
         let Some(session) = state.sessions.get(&key) else {
             fail!(NotFound, "session not found");
         };
-        if session.lifecycle.generation() != generation {
+        if session.lifecycle.generation() != generation || session.record.state.is_terminal() {
             bail!(
-                "Session {} was replaced before its provider ID rotated",
+                "Session {} was replaced or ended before its provider ID rotated",
                 session.record.id
             );
         }
         if session.record.id == id {
             return Ok(key);
         }
-        let retained = match state.holder(id) {
-            Some((_, holder)) if !holder.record.state.is_terminal() => {
-                bail!("active session id already exists: {id}")
-            }
-            holder => holder.map(|(retained, _)| retained),
+        let unpublished = session.record.id.starts_with("internal:");
+        let retained = match state.ids.get(id) {
+            Some(named) if named != key => match state.holder(id) {
+                Some((retained, holder)) if unpublished && holder.record.state.is_terminal() => {
+                    Some(retained)
+                }
+                _ => bail!("session id already names another Session: {id}"),
+            },
+            _ => None,
         };
         let Some(retained) = retained else {
             state.ids.ids.insert(id.to_owned(), key);
