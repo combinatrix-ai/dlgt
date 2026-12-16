@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "transport internals: pending requests and the write queue"
+)]
+
 //! ACP transport: one agent process per Session, driven by JSON-RPC over stdio.
 
 use std::collections::HashMap;

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "a receipt reservation spans a whole RPC, provider I/O included, so it cannot live in the Hub"
+)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 

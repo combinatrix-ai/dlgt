@@ -73,12 +73,7 @@ impl Daemon {
             );
         }
         let response = match self.dispatch(&request.method, &request.params) {
-            Ok(result) => Response::ok(request.id, result).with_info(
-                self.update_notice
-                    .read()
-                    .ok()
-                    .and_then(|notice| notice.clone()),
-            ),
+            Ok(result) => Response::ok(request.id, result).with_info(self.update_notice()),
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<SessionLaunchFailure>() {
                     failure.response(request.id)

@@ -94,10 +94,18 @@ impl Hub {
     /// Whether no thread holds the lock: provider writes must happen outside
     /// every critical section.
     #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the Hub is the one owner of Session state"
+    )]
     pub fn is_free(&self) -> bool {
         self.state.try_lock().is_ok()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the Hub is the one owner of Session state"
+    )]
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic inside a critical section aborts before the guard unlocks,
         // so a poisoned lock means the process is already going down.

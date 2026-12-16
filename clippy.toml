@@ -1,0 +1,10 @@
+# Session state has one owner, the Hub. Any other lock guards state the Hub
+# does not own, and says which with a targeted `expect`.
+disallowed-methods = [
+    { path = "std::sync::Mutex::lock", reason = "Session state lives in the Hub: use Hub::with" },
+    { path = "std::sync::Mutex::try_lock", reason = "Session state lives in the Hub: use Hub::with" },
+    { path = "std::sync::RwLock::read", reason = "Session state lives in the Hub: use Hub::with" },
+    { path = "std::sync::RwLock::try_read", reason = "Session state lives in the Hub: use Hub::with" },
+    { path = "std::sync::RwLock::write", reason = "Session state lives in the Hub: use Hub::with" },
+    { path = "std::sync::RwLock::try_write", reason = "Session state lives in the Hub: use Hub::with" },
+]

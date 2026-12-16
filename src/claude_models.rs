@@ -56,6 +56,10 @@ pub fn validate_model_effort(model: Option<&str>, effort: Option<&str>) -> Resul
     validate_against_snapshot(&snapshot, model, effort)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a daemon-wide cache of the published Claude model list"
+)]
 fn load_snapshot() -> Result<Snapshot> {
     let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()

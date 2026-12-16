@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "transport internals: pending requests, terminal turns, and the write queue"
+)]
+
 //! Codex transport: one `codex app-server` process per Session, driven with
 //! JSON-RPC over its stdio. There is no terminal and no remote TUI.
 

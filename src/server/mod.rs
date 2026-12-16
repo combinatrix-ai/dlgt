@@ -338,6 +338,17 @@ impl Daemon {
         signal_shutdown(&self.hub, &self.update_shutdown);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the update notice is daemon-wide, not Session state"
+    )]
+    pub(crate) fn update_notice(&self) -> Option<Value> {
+        self.update_notice
+            .read()
+            .ok()
+            .and_then(|notice| notice.clone())
+    }
+
     pub(crate) fn resolve_session(&self, selector: &str) -> Result<(SessionKey, SessionRecord)> {
         self.hub
             .with(|state| {

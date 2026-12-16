@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "transport internals: control waiters, stderr tail, and the write queue"
+)]
+
 //! Claude transport: one long-lived `claude -p` process per Session, driven
 //! over stream-json on stdin and stdout.
 //!
