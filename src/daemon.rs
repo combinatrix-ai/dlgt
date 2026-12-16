@@ -1593,14 +1593,21 @@ impl Daemon {
                 "session/update" => {
                     handle_acp_update(&event_store, &session_id, generation, &event_turn, &message)
                 }
-                "session/request_permission" | "elicitation/create" => handle_acp_request(
-                    &event_store,
-                    &session_id,
-                    generation,
-                    &event_turn,
-                    event_connection.get().and_then(Weak::upgrade).as_deref(),
-                    &message,
-                ),
+                "session/request_permission" | "elicitation/create" => event_connection
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|connection| {
+                        handle_acp_request(
+                            &event_store,
+                            &session_id,
+                            generation,
+                            &event_turn,
+                            &message,
+                            |id, response| {
+                                let _ = connection.respond_server_request(id, response);
+                            },
+                        )
+                    }),
                 _ => message.get("id").is_none(),
             };
             event_changed.notify_all();
@@ -4090,17 +4097,18 @@ fn acp_permission_draft(id: &str, params: &Value, cwd: Option<String>) -> Reques
     }
 }
 
+/// Open an agent's permission or elicitation request as a Request, or refuse
+/// it through `respond`. The reply write can stall for the ACP write timeout,
+/// so `respond` runs only after the store and turn locks are released: a
+/// stalled agent must not freeze every other Session.
 fn handle_acp_request(
     store: &Mutex<Store>,
     session_id: &str,
     generation: u64,
     turn: &Mutex<AcpTurnState>,
-    connection: Option<&AcpConnection>,
     message: &Value,
+    respond: impl FnOnce(&str, &Value),
 ) -> bool {
-    let Some(connection) = connection else {
-        return false;
-    };
     let Some(id) = message.get("id") else {
         return false;
     };
@@ -4134,12 +4142,14 @@ fn handle_acp_request(
                 .and_then(|mode| mode.get("form").or(Some(mode)))
                 .is_some_and(|mode| mode.as_str() == Some("form") || mode.get("schema").is_some());
             if !form {
-                let _ = connection.respond_server_request(&id, &json!({"action":"decline"}));
                 store.append_execution_message(
                     session_id,
                     turn.execution_seq,
                     MessageBody::notice("ACP URL-mode elicitation was declined"),
                 );
+                drop(store);
+                drop(turn);
+                respond(&id, &json!({"action":"decline"}));
                 return true;
             }
             let schema = params
@@ -4170,12 +4180,14 @@ fn handle_acp_request(
         _ => return false,
     };
     if store.open_request(session_id, draft).is_none() {
+        drop(store);
+        drop(turn);
         let canceled = if method == "session/request_permission" {
             json!({"outcome":{"outcome":"cancelled"}})
         } else {
             json!({"action":"decline"})
         };
-        let _ = connection.respond_server_request(&id, &canceled);
+        respond(&id, &canceled);
     }
     true
 }
@@ -5894,7 +5906,9 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{AcpTurnState, check_acp_approvals, handle_acp_update, resume_command};
+    use super::{
+        AcpTurnState, check_acp_approvals, handle_acp_request, handle_acp_update, resume_command,
+    };
     use super::{
         Agent, BucketSource, BusyMetrics, Cut, DaemonLock, FETCH_DEFAULT_MAX_BYTES,
         FETCH_EVENT_PAGE, FETCH_HARD_MAX_BYTES, FETCH_MESSAGE_PAGE, FetchOptions,
@@ -7481,6 +7495,110 @@ mod tests {
             .get_turn("turn_1")
             .unwrap_or_else(|| panic!("turn missing"))
             .state
+    }
+
+    /// Handle an agent request on another thread while its reply write stalls,
+    /// as it does when the agent's stdin pipe is full, and return the reply.
+    /// Fails when the store or turn lock is still held during that write.
+    fn reply_with_a_stalled_write(
+        store: &Mutex<Store>,
+        turn: &Mutex<AcpTurnState>,
+        generation: u64,
+        request: &Value,
+    ) -> (String, Value) {
+        let (written, write) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let agent_reader = scope.spawn(move || {
+                handle_acp_request(
+                    store,
+                    AGY_SESSION,
+                    generation,
+                    turn,
+                    request,
+                    |id, response| {
+                        let (release, released) = mpsc::channel::<()>();
+                        let _ = written.send((id.to_owned(), response.clone(), release));
+                        let _ = released.recv();
+                    },
+                )
+            });
+            let (id, response, release) = write
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no reply was written to the agent"));
+            let store_free = store.try_lock().is_ok();
+            let turn_free = turn.try_lock().is_ok();
+            drop(release);
+            let handled = agent_reader
+                .join()
+                .unwrap_or_else(|_| panic!("the request handler panicked"));
+            assert!(store_free, "the store lock was held during the reply write");
+            assert!(turn_free, "the turn lock was held during the reply write");
+            assert!(handled, "the agent request was left unhandled");
+            (id, response)
+        })
+    }
+
+    #[test]
+    fn a_declined_url_elicitation_is_written_after_the_locks_are_released() {
+        let (store, turn, generation) = prompted_agy();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "elicitation/create",
+            "params": {"mode": "url", "url": "https://example.com/sign-in", "message": "Sign in"},
+        });
+        let (id, response) = reply_with_a_stalled_write(&store, &turn, generation, &request);
+        assert_eq!(id, "7");
+        assert_eq!(response, json!({"action": "decline"}));
+
+        let store = store
+            .lock()
+            .unwrap_or_else(|_| panic!("store lock poisoned"));
+        let uid = store
+            .session_uid(AGY_SESSION)
+            .unwrap_or_else(|| panic!("session uid missing"));
+        let notices = store
+            .messages_after(&uid, 0, 16)
+            .messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap_or_default())
+            .filter(|message| message["kind"] == "notice")
+            .map(|message| message["text"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(notices, [json!("ACP URL-mode elicitation was declined")]);
+        assert!(store.pending_requests(&uid).is_empty());
+    }
+
+    #[test]
+    fn a_permission_request_refused_during_cancel_is_written_after_the_locks_are_released() {
+        let (store, turn, generation) = prompted_agy();
+        assert!(
+            store
+                .lock()
+                .unwrap_or_else(|_| panic!("store lock poisoned"))
+                .cancel_turn("turn_1")
+                .unwrap_or_else(|error| panic!("cancel failed: {error}"))
+        );
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"toolCallId": "call_1", "kind": "execute", "title": "touch probe"},
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+            },
+        });
+        let (id, response) = reply_with_a_stalled_write(&store, &turn, generation, &request);
+        assert_eq!(id, "8");
+        assert_eq!(response, json!({"outcome": {"outcome": "cancelled"}}));
+
+        let store = store
+            .lock()
+            .unwrap_or_else(|_| panic!("store lock poisoned"));
+        let uid = store
+            .session_uid(AGY_SESSION)
+            .unwrap_or_else(|| panic!("session uid missing"));
+        assert!(store.pending_requests(&uid).is_empty());
     }
 
     #[test]
