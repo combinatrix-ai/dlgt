@@ -12,7 +12,7 @@ use crate::codex::final_agent_message_text;
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{SessionRecord, SessionState, TurnState};
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::store::Store;
+use crate::state::Store;
 
 /// What dlgt remembers about thread items, so a later approval request or
 /// completion can say which tool it is about.
@@ -603,7 +603,7 @@ mod tests {
 
     use super::{CodexItems, apply_notification};
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
-    use crate::store::{NewSession, Store};
+    use crate::state::{NewSession, Store};
 
     fn ready_store(_agent: &str) -> Store {
         let store = Store::new();

@@ -17,7 +17,7 @@ mod provider;
 mod reaper;
 mod requests;
 mod skill;
-mod store;
+mod state;
 mod update;
 mod watch;
 

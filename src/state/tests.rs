@@ -1,0 +1,1168 @@
+use super::{NewSession, Store};
+use crate::messages::{Decider, Decision, MessageBody};
+use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
+use crate::requests::{Answer, Outcome, ProviderRequest, RequestDraft, RequestKind};
+
+fn ready_store() -> Store {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    assert!(store.set_session_running("codex:thread-1", Some(42)));
+    assert!(store.set_session_state("codex:thread-1", SessionState::Idle));
+    store
+}
+
+fn mark_ready(store: &Store, session_id: &str) {
+    assert!(store.set_session_running(session_id, Some(42)));
+    assert!(store.set_session_state(session_id, SessionState::Idle));
+}
+
+#[test]
+fn retains_the_requested_approvals_mode() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "claude:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Ask,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    let session = store
+        .get_session("claude:thread-1")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(session.approvals.requested, ApprovalsMode::Ask);
+    assert_eq!(session.approvals.effective, ApprovalsMode::Ask);
+    assert!(session.approvals.reason.is_none());
+}
+
+#[test]
+fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
+    let store = ready_store();
+    let first = store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
+    let generation = store
+        .runtime_generation("codex:thread-1")
+        .unwrap_or_else(|| panic!("runtime generation missing"));
+    assert!(store.mark_turn_started("turn_1", Some("provider-1")));
+    assert!(
+        store
+            .complete_turn_if_matching("turn_1", Some("provider-1"), Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
+    );
+    assert!(
+        store
+            .begin_session_restart(
+                "codex:thread-1",
+                store
+                    .runtime_generation("codex:thread-1")
+                    .unwrap_or_default()
+            )
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    let old_generation = store
+        .runtime_generation("codex:thread-1")
+        .unwrap_or_default();
+    store.exited("codex:thread-1", old_generation, "replaced");
+    assert!(store.start_restarted_session("codex:thread-1", old_generation));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_2", "codex:thread-1", "second")
+        .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
+    assert!(store.mark_turn_started("turn_2", Some("provider-2")));
+    assert!(store.set_session_state("codex:thread-1", SessionState::Busy));
+
+    // A stale delivery callback may mutate only while its generation and
+    // execution still own the Session.
+    if store.execution_is_current("codex:thread-1", generation, &first.id, first.execution_seq) {
+        store.set_session_failed("codex:thread-1");
+    }
+
+    let current_generation = store
+        .runtime_generation("codex:thread-1")
+        .unwrap_or_else(|| panic!("runtime generation missing after restart"));
+    assert!(
+        store.execution_is_current(
+            "codex:thread-1",
+            current_generation,
+            "turn_2",
+            store
+                .get_turn("turn_2")
+                .unwrap_or_else(|| panic!("second turn missing"))
+                .execution_seq,
+        )
+    );
+
+    assert_eq!(
+        store
+            .get_session("codex:thread-1")
+            .map(|session| session.state),
+        Some(SessionState::Busy),
+        "a stale callback changed the newer execution"
+    );
+    assert_eq!(
+        store.get_turn("turn_2").map(|turn| turn.state),
+        Some(TurnState::Running)
+    );
+}
+
+#[test]
+fn retains_session_turn_and_event() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@test",
+            title: "test",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    let turn = store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert_eq!(turn.state, TurnState::Submitted);
+    let next_seq = store.latest_event_seq() + 1;
+    assert_eq!(
+        store.record_event(Some("codex:thread-1"), Some("turn_1"), "turn.submitted"),
+        next_seq
+    );
+}
+
+#[test]
+fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "agy:conversation-1",
+            alias: "@test",
+            title: "test",
+            agent: "agy",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "agy:conversation-1");
+    store
+        .insert_turn("turn_1", "agy:conversation-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", None));
+
+    let finished = store
+        .finish_turn_if_matching("turn_1", None, TurnState::Canceled, None, None)
+        .unwrap_or_else(|error| panic!("canceled provider finish was refused: {error}"));
+    assert!(finished);
+    assert_eq!(
+        store
+            .get_turn("turn_1")
+            .unwrap_or_else(|| panic!("turn missing"))
+            .state,
+        TurnState::Canceled
+    );
+    assert_eq!(
+        store
+            .get_session("agy:conversation-1")
+            .unwrap_or_else(|| panic!("session missing"))
+            .state,
+        SessionState::Idle
+    );
+}
+
+#[test]
+fn an_active_state_is_not_a_provider_finish_state() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@test",
+            title: "test",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+
+    let error = store
+        .finish_turn_if_matching(
+            "turn_1",
+            Some("provider-turn"),
+            TurnState::Running,
+            None,
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("an active state was accepted as a finish"));
+    assert_eq!(error.to_string(), "invalid terminal turn state \"running\"");
+    assert_eq!(
+        store
+            .get_turn("turn_1")
+            .unwrap_or_else(|| panic!("turn missing"))
+            .state,
+        TurnState::Running
+    );
+}
+
+#[test]
+fn unscoped_event_reads_include_session_events() {
+    let store = ready_store();
+    let uid = store
+        .session_uid("codex:thread-1")
+        .unwrap_or_else(|| panic!("session uid missing"));
+    let (all_before, session_before) = (
+        store.read_events(None, 0).len(),
+        store.read_events(Some(&uid), 0).len(),
+    );
+    store.record_event(Some("codex:thread-1"), None, "session.started");
+    store.record_event(None, None, "runtime.started");
+
+    assert_eq!(store.read_events(None, 0).len(), all_before + 2);
+    assert_eq!(store.read_events(Some(&uid), 0).len(), session_before + 1);
+}
+
+#[test]
+fn a_running_execution_never_hides_the_previous_result() {
+    let store = ready_store();
+    store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", Some("p1")));
+    assert!(
+        store
+            .complete_turn_if_matching("turn_1", Some("p1"), Some("first-answer"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
+    );
+    store
+        .insert_turn("turn_2", "codex:thread-1", "second")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_2", Some("p2")));
+
+    assert_eq!(
+        store
+            .latest_turn("codex:thread-1")
+            .map(|turn| turn.execution_seq),
+        Some(2)
+    );
+    let retained = store
+        .latest_terminal_turn("codex:thread-1")
+        .unwrap_or_else(|| panic!("the previous result was hidden by the active turn"));
+    assert_eq!(retained.execution_seq, 1);
+    assert_eq!(retained.final_message.as_deref(), Some("first-answer"));
+}
+
+#[test]
+fn retained_events_are_never_rewritten_by_a_rekey() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "internal:LAUNCH01",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    store.record_event(Some("internal:LAUNCH01"), None, "session.created");
+    let launch_uid = store
+        .session_uid("internal:LAUNCH01")
+        .unwrap_or_else(|| panic!("launch uid missing"));
+    let before = store.read_events(None, 0);
+
+    store
+        .rekey_session("internal:LAUNCH01", "claude:provider-1")
+        .unwrap_or_else(|error| panic!("failed to promote: {error}"));
+    store.record_event(Some("claude:provider-1"), None, "session.created");
+
+    let after = store.read_events(None, 0);
+    assert_eq!(
+        after[0].session_id, before[0].session_id,
+        "a retained event was rewritten"
+    );
+    assert_eq!(after[0].session_uid.as_deref(), Some(launch_uid.as_str()));
+    assert_eq!(after[1].session_id.as_deref(), Some("claude:provider-1"));
+    assert_eq!(after.len(), 2);
+}
+
+#[test]
+fn retained_events_survive_result_eviction_and_rekey_unchanged() {
+    let store = ready_store();
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+    assert!(
+        store
+            .complete_turn_if_matching("turn_1", Some("provider-turn"), Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
+    );
+    let uid = store
+        .session_uid("codex:thread-1")
+        .unwrap_or_else(|| panic!("session uid missing"));
+    let before = store
+        .read_events(Some(&uid), 0)
+        .into_iter()
+        .filter(|event| event.kind == "turn.completed")
+        .collect::<Vec<_>>();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].execution_seq, Some(1));
+    assert_eq!(before[0].result_status, Some(TurnState::Completed));
+
+    // The turn the event described is gone, and the public ID rotated.
+    store.evict_turn_for_test("turn_1");
+    store
+        .rekey_session("codex:thread-1", "codex:thread-2")
+        .unwrap_or_else(|error| panic!("failed to rekey: {error}"));
+
+    let after = store
+        .read_events(Some(&uid), 0)
+        .into_iter()
+        .filter(|event| event.kind == "turn.completed")
+        .collect::<Vec<_>>();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].execution_seq, Some(1));
+    assert_eq!(after[0].result_status, Some(TurnState::Completed));
+    assert_eq!(after[0].session_id.as_deref(), Some("codex:thread-1"));
+    assert_eq!(
+        store.session_uid("codex:thread-1").as_deref(),
+        Some(uid.as_str()),
+        "the pre-rekey ID must keep addressing the same logical Session"
+    );
+}
+
+#[test]
+fn provider_retry_events_keep_only_the_attempt_number() {
+    let store = Store::new();
+    store.record_provider_retry_event(Some("codex:thread-1"), None, 3);
+
+    let event = store
+        .read_events(None, 0)
+        .pop()
+        .unwrap_or_else(|| panic!("retry event missing"));
+    assert_eq!(event.retry_attempt, Some(3));
+    assert_eq!(event.kind, "provider.error.retrying");
+}
+
+#[test]
+fn stopped_session_releases_its_alias() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:old-session",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:old-session");
+    store.set_session_stopped("codex:old-session");
+    store
+        .insert_session(&NewSession {
+            id: "codex:new-session",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to reuse alias: {error}"));
+    let archived = store
+        .get_session("codex:old-session")
+        .unwrap_or_else(|| panic!("old session missing"));
+    assert_eq!(archived.alias, "@worker");
+    assert_eq!(
+        store
+            .get_session("@worker")
+            .unwrap_or_else(|| panic!("new session missing"))
+            .id,
+        "codex:new-session"
+    );
+}
+
+#[test]
+fn terminal_session_can_restart_without_losing_identity() {
+    let store = Store::new();
+    let harness_options = vec!["permission-mode=auto".to_owned()];
+    store
+        .insert_session(&NewSession {
+            id: "claude:provider-thread",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: Some("gpt-test"),
+            effort: Some("high"),
+            harness_options: &harness_options,
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "claude:provider-thread");
+    store.set_session_stopped("claude:provider-thread");
+
+    assert!(
+        store
+            .begin_session_restart(
+                "claude:provider-thread",
+                store
+                    .runtime_generation("claude:provider-thread")
+                    .unwrap_or_default()
+            )
+            .unwrap_or_else(|error| panic!("failed to restart session: {error}"))
+    );
+    let session = store
+        .get_session("claude:provider-thread")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(session.state, SessionState::Restarting);
+    assert_eq!(session.id, "claude:provider-thread");
+    assert_eq!(session.alias, "@worker");
+    assert_eq!(session.harness_options, harness_options);
+    assert!(
+        !store
+            .begin_session_restart(
+                "claude:provider-thread",
+                store
+                    .runtime_generation("claude:provider-thread")
+                    .unwrap_or_default()
+            )
+            .unwrap_or(false)
+    );
+    assert!(
+        store.start_restarted_session(
+            "claude:provider-thread",
+            store
+                .runtime_generation("claude:provider-thread")
+                .unwrap_or_default()
+        )
+    );
+    assert_eq!(
+        store
+            .get_session("claude:provider-thread")
+            .unwrap_or_else(|| panic!("restarted session missing"))
+            .state,
+        SessionState::Starting
+    );
+}
+
+#[test]
+fn terminal_session_cannot_restart_after_its_alias_is_reused() {
+    let store = Store::new();
+    for id in ["codex:old-session", "codex:new-session"] {
+        store
+            .insert_session(&NewSession {
+                id,
+                alias: "@worker",
+                title: "worker",
+                agent: "claude",
+                cwd: "/tmp",
+                model: None,
+                effort: None,
+                harness_options: &[],
+                approvals: ApprovalsMode::Auto,
+            })
+            .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"));
+        mark_ready(&store, id);
+        if id == "codex:old-session" {
+            store.set_session_stopped(id);
+        }
+    }
+    let error = store
+        .begin_session_restart(
+            "codex:old-session",
+            store
+                .runtime_generation("codex:old-session")
+                .unwrap_or_default(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("alias-conflicting restart unexpectedly succeeded"));
+    assert!(
+        error
+            .to_string()
+            .contains("active session alias already exists")
+    );
+}
+
+#[test]
+fn active_session_can_enter_restart_without_releasing_its_alias() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+
+    assert!(
+        store
+            .begin_session_restart(
+                "codex:thread-1",
+                store
+                    .runtime_generation("codex:thread-1")
+                    .unwrap_or_default()
+            )
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    assert_eq!(
+        store
+            .get_session("@worker")
+            .unwrap_or_else(|| panic!("reserved alias missing"))
+            .state,
+        SessionState::Restarting
+    );
+    assert!(!store.set_session_state("codex:thread-1", SessionState::Idle));
+    assert_eq!(
+        store
+            .get_session("codex:thread-1")
+            .unwrap_or_else(|| panic!("restarting session missing"))
+            .state,
+        SessionState::Restarting
+    );
+    assert!(
+        store
+            .insert_session(&NewSession {
+                id: "codex:session-2",
+                alias: "@worker",
+                title: "other",
+                agent: "codex",
+                cwd: "/tmp",
+                model: None,
+                effort: None,
+                harness_options: &[],
+                approvals: ApprovalsMode::Auto,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn process_exit_interrupts_active_turn() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    let generation = store
+        .runtime_generation("codex:thread-1")
+        .unwrap_or_default();
+    store.exited("codex:thread-1", generation, "agent exited");
+    let turn = store
+        .get_turn("turn_1")
+        .unwrap_or_else(|| panic!("turn missing"));
+    assert_eq!(turn.state, TurnState::Failed);
+    assert_eq!(
+        turn.error.as_ref().map(|error| error["message"].as_str()),
+        Some(Some("agent exited"))
+    );
+}
+
+#[test]
+fn a_terminal_result_ignores_every_late_report() {
+    let mut store = ready_store();
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    let generation = store
+        .runtime_generation("codex:thread-1")
+        .unwrap_or_default();
+    assert!(
+        store
+            .cancel_turn_with_controls("turn_1", generation, 1)
+            .unwrap_or(false)
+    );
+    let published = store.get_turn("turn_1").map(|turn| format!("{turn:?}"));
+
+    store.set_turn_usage("turn_1", serde_json::json!({"output_tokens": 9}));
+    store.raise_denied_requests("turn_1", 3);
+    store.mark_turn_started("turn_1", Some("provider-late"));
+    store.append_execution_message(
+        "codex:thread-1",
+        Some(1),
+        MessageBody::approval(
+            Decision::Denied,
+            Decider::Caller,
+            None,
+            Some("r1"),
+            "Bash",
+            "x",
+        ),
+    );
+    store.exited("codex:thread-1", generation, "late exit");
+
+    let mut after = store
+        .get_turn("turn_1")
+        .unwrap_or_else(|| panic!("turn missing"));
+    // The provider's own turn ID is routing data, not part of the result.
+    after.provider_turn_id = None;
+    assert_eq!(Some(format!("{after:?}")), published);
+}
+
+#[test]
+fn an_answer_started_before_a_rotation_commits_after_it() {
+    let store = ready_store();
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    let request = store
+        .open_request("codex:thread-1", approval_draft("provider-1"))
+        .unwrap_or_else(|| panic!("request was not opened"));
+    let Some(crate::requests::AnswerClaim::Started(attempt)) =
+        store.begin_request_answer("codex:thread-1", &request.id, &Answer::Allow)
+    else {
+        panic!("answer was not started");
+    };
+    store
+        .rekey_session("codex:thread-1", "codex:thread-2")
+        .unwrap_or_else(|error| panic!("failed to rekey: {error}"));
+    assert!(store.finish_request_answer(
+        "codex:thread-1",
+        &request.id,
+        attempt,
+        &Answer::Allow,
+        Outcome::Allowed,
+        serde_json::json!({}),
+    ));
+    assert!(
+        store
+            .pending_requests(&store.session_uid("codex:thread-2").unwrap_or_default())
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_one_turn_can_claim_a_session() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
+    assert!(
+        store
+            .insert_turn("turn_2", "codex:thread-1", "second")
+            .is_err()
+    );
+}
+
+#[test]
+fn claude_cannot_claim_a_turn_before_session_start() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "claude:session",
+            alias: "@claude",
+            title: "claude",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    assert!(store.set_session_running("claude:session", Some(42)));
+
+    assert!(
+        store
+            .insert_turn("turn_1", "claude:session", "first")
+            .is_err()
+    );
+}
+
+#[test]
+fn stop_must_match_a_running_provider_turn() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", Some("provider-1")));
+    assert!(
+        !store
+            .complete_turn_if_matching("turn_1", Some("provider-2"), Some("wrong"), false)
+            .unwrap_or_else(|error| panic!("failed to reject stop: {error}"))
+    );
+    assert!(
+        store
+            .complete_turn_if_matching("turn_1", Some("provider-1"), Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
+    );
+}
+
+#[test]
+fn late_cancel_cannot_clear_a_newer_active_turn() {
+    let mut store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", None));
+    assert!(
+        store
+            .complete_turn_if_matching("turn_1", None, Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
+    );
+    store
+        .insert_turn("turn_2", "codex:thread-1", "second")
+        .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
+    assert!(
+        !store
+            .cancel_turn("turn_1")
+            .unwrap_or_else(|error| panic!("failed to reject late cancel: {error}"))
+    );
+    let session = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(session.active_turn_id.as_deref(), Some("turn_2"));
+}
+
+#[test]
+fn active_cancel_waits_for_provider_quiescence() {
+    let mut store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store
+        .insert_turn("turn_1", "codex:thread-1", "first")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+    store.set_session_state("codex:thread-1", SessionState::Busy);
+    assert!(
+        store
+            .cancel_turn("turn_1")
+            .unwrap_or_else(|error| panic!("failed to cancel turn: {error}"))
+    );
+    let session = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(session.state, SessionState::Quiescing);
+    assert_eq!(session.active_turn_id.as_deref(), Some("turn_1"));
+    assert!(
+        store
+            .settle_canceled_turn("turn_1", Some("provider-turn"))
+            .unwrap_or_else(|error| panic!("failed to settle canceled turn: {error}"))
+    );
+    let session = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("settled session missing"));
+    assert_eq!(session.state, SessionState::Idle);
+    assert!(session.active_turn_id.is_none());
+}
+
+#[test]
+fn terminal_session_cannot_be_resurrected() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "worker",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    store.set_session_stopped("codex:thread-1");
+    assert!(!store.set_session_state("codex:thread-1", SessionState::Idle));
+    let session = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(session.state, SessionState::Stopped);
+}
+
+#[test]
+fn provider_qualified_lookup_and_reservation_are_agent_scoped() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:shared-id",
+            alias: "@codex",
+            title: "codex",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+    assert_eq!(
+        store
+            .get_session("codex:shared-id")
+            .map(|session| session.id),
+        Some("codex:shared-id".to_owned())
+    );
+    assert!(!store.reserve_provider_session("codex:shared-id", "codex:new-session"));
+    assert!(store.reserve_provider_session("claude:shared-id", "claude:session"));
+    store.release_provider_session("claude:shared-id", "claude:session");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn launch_id_rekeys_every_retained_session_record() {
+    let store = Store::new();
+    store
+        .insert_session(&NewSession {
+            id: "codex:thread-1",
+            alias: "@worker",
+            title: "old generation",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert old Session: {error}"));
+    mark_ready(&store, "codex:thread-1");
+    store.append_message("codex:thread-1", MessageBody::notice("old"));
+    store.set_session_stopped("codex:thread-1");
+
+    store
+        .insert_session(&NewSession {
+            id: "internal:ABC12345",
+            alias: "@worker",
+            title: "new generation",
+            agent: "codex",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert launch Session: {error}"));
+    mark_ready(&store, "internal:ABC12345");
+    let turn = store
+        .insert_turn("turn_rekey", "internal:ABC12345", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    store.record_event(Some("internal:ABC12345"), Some(&turn.id), "turn.submitted");
+    store.append_message("internal:ABC12345", MessageBody::notice("new"));
+
+    store
+        .rekey_session("internal:ABC12345", "codex:thread-1")
+        .unwrap_or_else(|error| panic!("failed to promote Session: {error}"));
+
+    assert!(store.get_session("internal:ABC12345").is_none());
+    assert_eq!(store.list_sessions().len(), 1);
+    assert_eq!(
+        store
+            .get_turn("turn_rekey")
+            .unwrap_or_else(|| panic!("turn missing"))
+            .session_id,
+        "codex:thread-1"
+    );
+    let uid = store
+        .session_uid("codex:thread-1")
+        .unwrap_or_else(|| panic!("session uid missing"));
+    // The launch event keeps the identity it was written with; the
+    // canonical timeline is recorded after binding.
+    let launch_events = store.read_events(Some(&uid), 0).len();
+    store.record_event(Some("codex:thread-1"), None, "session.created");
+    assert_eq!(store.read_events(Some(&uid), 0).len(), launch_events + 1);
+    let messages = store.messages_after(&uid, 0, 64).messages;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| (message.seq, message.execution_seq, message.body.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (1, None, MessageBody::notice("old")),
+            (2, Some(1), MessageBody::notice("new")),
+        ],
+        "the resumed Session continues one message history"
+    );
+}
+
+fn approval_draft(provider_key: &str) -> RequestDraft {
+    RequestDraft {
+        kind: RequestKind::Approval,
+        provider_key: provider_key.to_owned(),
+        provider: ProviderRequest::CodexCommand,
+        tool: "exec".to_owned(),
+        summary: "touch a".to_owned(),
+        input: serde_json::json!({"command": "touch a"}),
+        cwd: None,
+        reason: None,
+        text: None,
+        choices: Vec::new(),
+    }
+}
+
+fn busy_store() -> Store {
+    let store = ready_store();
+    store
+        .insert_turn("turn_1", "codex:thread-1", "hello")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.set_session_state("codex:thread-1", SessionState::Busy));
+    store
+}
+
+fn state(store: &Store) -> SessionState {
+    store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"))
+        .state
+}
+
+#[test]
+fn a_session_is_blocked_exactly_while_a_request_is_pending() {
+    let store = busy_store();
+    let first = store
+        .open_request("codex:thread-1", approval_draft("p1"))
+        .unwrap_or_else(|| panic!("request was not opened"));
+    let second = store
+        .open_request("codex:thread-1", approval_draft("p2"))
+        .unwrap_or_else(|| panic!("request was not opened"));
+    assert_eq!((first.id.as_str(), second.id.as_str()), ("r1", "r2"));
+    assert_eq!(first.execution_seq, Some(1));
+    assert_eq!(state(&store), SessionState::Blocked);
+
+    let allowed = Answer::Allow;
+    let Some(crate::requests::AnswerClaim::Started(first_attempt)) =
+        store.begin_request_answer("codex:thread-1", "r1", &allowed)
+    else {
+        panic!("first answer attempt did not start");
+    };
+    assert!(store.finish_request_answer(
+        "codex:thread-1",
+        "r1",
+        first_attempt,
+        &allowed,
+        Outcome::Allowed,
+        serde_json::json!({"resolution": "allowed"}),
+    ));
+    assert_eq!(state(&store), SessionState::Blocked, "r2 is still pending");
+    assert!(
+        !store.finish_request_answer(
+            "codex:thread-1",
+            "r1",
+            first_attempt,
+            &allowed,
+            Outcome::Allowed,
+            serde_json::json!({"resolution": "allowed"}),
+        ),
+        "a Request is resolved once"
+    );
+    let Some(crate::requests::AnswerClaim::Started(second_attempt)) =
+        store.begin_request_answer("codex:thread-1", "r2", &allowed)
+    else {
+        panic!("second answer attempt did not start");
+    };
+    assert!(store.finish_request_answer(
+        "codex:thread-1",
+        "r2",
+        second_attempt,
+        &allowed,
+        Outcome::Allowed,
+        serde_json::json!({"resolution": "allowed"}),
+    ));
+    assert_eq!(state(&store), SessionState::Busy);
+
+    let uid = store
+        .session_uid("codex:thread-1")
+        .unwrap_or_else(|| panic!("session uid missing"));
+    let kinds = store
+        .read_events(Some(&uid), 0)
+        .into_iter()
+        .map(|event| event.kind)
+        .filter(|kind| matches!(kind.as_str(), "session.blocked" | "session.resumed"))
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["session.blocked", "session.resumed"]);
+}
+
+#[test]
+fn an_idle_session_cannot_be_blocked() {
+    let store = ready_store();
+    assert!(
+        store
+            .open_request("codex:thread-1", approval_draft("p1"))
+            .is_none()
+    );
+    assert_eq!(state(&store), SessionState::Idle);
+}
+
+#[test]
+fn ending_the_execution_closes_its_pending_requests_as_canceled() {
+    let mut store = busy_store();
+    store.open_request("codex:thread-1", approval_draft("p1"));
+    assert!(
+        store
+            .cancel_turn("turn_1")
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"))
+    );
+    let uid = store
+        .session_uid("codex:thread-1")
+        .unwrap_or_else(|| panic!("session uid missing"));
+    assert!(store.pending_requests(&uid).is_empty());
+    assert_eq!(
+        store
+            .request("codex:thread-1", "r1")
+            .and_then(|request| request.resolution)
+            .map(|resolution| resolution.outcome),
+        Some(Outcome::Canceled)
+    );
+    assert_eq!(state(&store), SessionState::Quiescing);
+}
+
+#[test]
+fn a_refused_approval_is_counted_on_the_running_execution() {
+    let store = busy_store();
+    for decision in [Decision::Approved, Decision::Denied, Decision::TimedOut] {
+        store.append_message(
+            "codex:thread-1",
+            MessageBody::approval(decision, Decider::ProviderReviewer, None, None, "exec", "x"),
+        );
+    }
+    assert_eq!(
+        store.get_turn("turn_1").map(|turn| turn.denied_requests),
+        Some(2)
+    );
+    store.raise_denied_requests("turn_1", 1);
+    assert_eq!(
+        store.get_turn("turn_1").map(|turn| turn.denied_requests),
+        Some(2),
+        "the provider's own count never lowers what dlgt observed"
+    );
+}
+
+#[test]
+fn the_effective_approvals_mode_reports_why_it_differs() {
+    let store = ready_store();
+    assert!(store.set_effective_approvals(
+        "codex:thread-1",
+        ApprovalsMode::Ask,
+        "provider reported permission mode default"
+    ));
+    let approvals = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"))
+        .approvals;
+    assert_eq!(approvals.requested, ApprovalsMode::Auto);
+    assert_eq!(approvals.effective, ApprovalsMode::Ask);
+    assert_eq!(
+        approvals.reason.as_deref(),
+        Some("provider reported permission mode default")
+    );
+    assert!(store.set_effective_approvals("codex:thread-1", ApprovalsMode::Auto, "back"));
+    assert!(
+        store
+            .get_session("codex:thread-1")
+            .is_some_and(|session| session.approvals.reason.is_none())
+    );
+    assert!(store.set_auth("codex:thread-1", Auth::Subscription));
+    assert!(!store.set_auth("codex:thread-1", Auth::Subscription));
+}

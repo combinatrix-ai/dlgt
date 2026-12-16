@@ -40,7 +40,7 @@ use crate::requests::{
     Answer, AnswerClaim, Outcome, PUBLISHED_REQUEST_LIMIT, ProviderRequest, RequestDraft,
     RequestKind, RequestRecord,
 };
-use crate::store::{NewSession, Store, now_ms};
+use crate::state::{NewSession, Store, now_ms};
 use crate::update;
 
 /// A short confirmation window covers the normal provider acknowledgement
@@ -5932,7 +5932,7 @@ mod tests {
         wait_for_update_check,
     };
     use crate::protocol::{ApprovalsMode, HarnessSpec, SessionState, TurnState};
-    use crate::store::{NewSession, Store};
+    use crate::state::{NewSession, Store};
 
     fn ready_store(agent: &str) -> Store {
         let store = Store::new();

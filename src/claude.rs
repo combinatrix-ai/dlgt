@@ -23,7 +23,7 @@ use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::provider::CommandSpec;
 use crate::reaper::{Reaper, Registration};
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::store::Store;
+use crate::state::Store;
 
 const STDERR_TAIL_LIMIT: usize = 4096;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1011,7 +1011,7 @@ mod tests {
 
     use super::{Action, ClaudeTurns, apply_event};
     use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnRecord, TurnState};
-    use crate::store::{NewSession, Store};
+    use crate::state::{NewSession, Store};
 
     const SESSION: &str = "claude:s1";
 
