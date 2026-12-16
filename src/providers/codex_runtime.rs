@@ -26,36 +26,39 @@ impl Daemon {
         let event_hub = Arc::clone(&self.hub);
         let event_generation = generation;
         let handler = Arc::new(move |message: Value| {
-            let request =
-                message.get("method").and_then(Value::as_str) == Some("dlgt/server/request");
-            let mut accepted = true;
-            if message.get("method").and_then(Value::as_str) == Some("dlgt/transport/closed") {
-                let reason = message
-                    .pointer("/params/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex app-server connection closed");
-                record_session_exit(&event_hub, key, event_generation, reason, None);
-            } else {
-                let applied = event_hub.with(|state| {
-                    state.with_projection(
+            match message.get("method").and_then(Value::as_str) {
+                Some("dlgt/server/request") => {
+                    return codex_events::open_server_request(
+                        &event_hub,
                         key,
                         event_generation,
-                        ProviderProjection::as_codex_mut,
-                        |state, items| {
-                            codex_events::apply_notification(state, key, items, &message)
-                        },
-                    )
-                });
-                match applied {
-                    None => return !request,
-                    Some(Ok(result)) => accepted = result,
-                    Some(Err(error)) => {
+                        &message,
+                    );
+                }
+                Some("dlgt/transport/closed") => {
+                    let reason = message
+                        .pointer("/params/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex app-server connection closed");
+                    record_session_exit(&event_hub, key, event_generation, reason, None);
+                }
+                _ => {
+                    let applied = event_hub.with(|state| {
+                        state.with_projection(
+                            key,
+                            event_generation,
+                            ProviderProjection::as_codex_mut,
+                            |state, items| {
+                                codex_events::apply_notification(state, key, items, &message)
+                            },
+                        )
+                    });
+                    if let Some(Err(error)) = applied {
                         eprintln!("dlgt failed to apply Codex notification: {error:#}");
-                        accepted = !request;
                     }
                 }
             }
-            accepted
+            true
         });
         let control = CodexConnection::connect(
             handler,

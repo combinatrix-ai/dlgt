@@ -9,10 +9,11 @@ use uuid::Uuid;
 
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{SessionRecord, SessionState, TurnState};
+use crate::providers::ProviderProjection;
 use crate::providers::claude::{brief, input_summary};
 use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::{SessionKey, State};
+use crate::state::{Hub, SessionKey, State};
 
 /// What dlgt remembers about thread items, so a later approval request or
 /// completion can say which tool it is about.
@@ -91,14 +92,25 @@ impl CodexItems {
         Some(MessageBody::tool_result(&tool, ok, &outcome))
     }
 
-    /// The Request one server request stands for.
+    /// What dlgt remembers about the thread item a server request is about.
+    fn item_of(&self, request: &Value) -> Option<(String, String)> {
+        let id = request.pointer("/params/itemId").and_then(Value::as_str)?;
+        self.summaries.get(id).cloned()
+    }
+
+    /// The Request one server request stands for. `item` is what dlgt
+    /// remembers about the thread item it is about: drafting reads nothing
+    /// else of the projection, so it can run outside the Hub.
     #[allow(clippy::too_many_lines)]
-    fn request(&self, session_cwd: &str, request: &Value) -> Option<RequestDraft> {
+    fn request(
+        session_cwd: &str,
+        item: Option<&(String, String)>,
+        request: &Value,
+    ) -> Option<RequestDraft> {
         let method = request.get("method").and_then(Value::as_str)?;
         let provider_key = request.get("id")?.to_string();
         let params = request.get("params").unwrap_or(&Value::Null);
         let text = |name: &str| params.get(name).and_then(Value::as_str);
-        let item = text("itemId").and_then(|id| self.summaries.get(id));
         let approval = |provider, tool: &str, summary: String, input: Value| RequestDraft {
             kind: RequestKind::Approval,
             provider_key: provider_key.clone(),
@@ -251,7 +263,7 @@ pub fn apply_notification(
     key: SessionKey,
     items: &mut CodexItems,
     message: &Value,
-) -> Result<bool> {
+) -> Result<()> {
     let method = message
         .get("method")
         .and_then(Value::as_str)
@@ -271,7 +283,7 @@ pub fn apply_notification(
         }
         "turn/started" => {
             if !codex_thread_matches(&session, params)? {
-                return Ok(true);
+                return Ok(());
             }
             let provider_turn_id = params
                 .pointer("/turn/id")
@@ -296,7 +308,7 @@ pub fn apply_notification(
                         "provider.turn_started_unmatched",
                     );
                 }
-                return Ok(true);
+                return Ok(());
             }
             let turn_id = {
                 // Codex started a turn dlgt did not submit: it becomes a new
@@ -313,7 +325,7 @@ pub fn apply_notification(
         }
         "error" => {
             if !codex_thread_matches(&session, params)? {
-                return Ok(true);
+                return Ok(());
             }
             let provider_turn_id = params.get("turnId").and_then(Value::as_str);
             let turn_id = local_turn_for_provider(state, key, provider_turn_id)?;
@@ -331,7 +343,7 @@ pub fn apply_notification(
         }
         "turn/completed" => {
             if !codex_thread_matches(&session, params)? {
-                return Ok(true);
+                return Ok(());
             }
             let provider_turn_id = params
                 .pointer("/turn/id")
@@ -349,7 +361,7 @@ pub fn apply_notification(
             };
             let Some(turn_id) = local_turn_for_provider(state, key, Some(provider_turn_id))? else {
                 state.record_event(Some(key), None, "provider.completion_unmatched");
-                return Ok(true);
+                return Ok(());
             };
             let final_message = codex_final_message(params);
             let error = (turn_state != TurnState::Completed)
@@ -390,19 +402,19 @@ pub fn apply_notification(
         }
         "item/autoApprovalReview/completed" => {
             if !codex_thread_matches(&session, params)? {
-                return Ok(true);
+                return Ok(());
             }
             let decision = match params.pointer("/review/status").and_then(Value::as_str) {
                 Some("approved") => Decision::Approved,
                 Some("denied") => Decision::Denied,
                 Some("timedOut") => Decision::TimedOut,
                 Some("aborted") => Decision::Aborted,
-                _ => return Ok(true),
+                _ => return Ok(()),
             };
             let execution = match owning_execution(state, key, params) {
                 Owner::Session => None,
                 Owner::Execution(seq) => Some(seq),
-                Owner::Unbound => return Ok(true),
+                Owner::Unbound => return Ok(()),
             };
             let action = params.get("action").unwrap_or(&Value::Null);
             let (tool, summary) = review_action(action);
@@ -418,24 +430,6 @@ pub fn apply_notification(
                     &summary,
                 ),
             );
-        }
-        "dlgt/server/request" => {
-            let Some(draft) = items.request(&session.cwd, params) else {
-                return Ok(false);
-            };
-            if !codex_server_request_matches(state, &session, params) {
-                return Ok(false);
-            }
-            if !draft.fits_minimum_request_budget() {
-                state.append_message(
-                    key,
-                    MessageBody::notice(
-                        "Codex form was declined because its exact schema exceeds dlgt's Request size limit",
-                    ),
-                );
-                return Ok(false);
-            }
-            return Ok(state.open_request(key, draft).is_some());
         }
         "serverRequest/resolved" => {
             if let Some(id) = params.get("requestId") {
@@ -467,32 +461,99 @@ pub fn apply_notification(
         }
         _ => {}
     }
-    Ok(true)
+    Ok(())
 }
 
-fn codex_server_request_matches(state: &State, session: &SessionRecord, params: &Value) -> bool {
-    let Some(provider_turn_id) = params
-        .get("params")
-        .and_then(|params| params.get("turnId"))
-        .and_then(Value::as_str)
-    else {
+/// Open the Request a Codex server request stands for, and say whether dlgt
+/// took it; Codex gets an error reply for one it refused.
+pub fn open_server_request(hub: &Hub, key: SessionKey, generation: u64, message: &Value) -> bool {
+    open_measured_server_request(
+        hub,
+        key,
+        generation,
+        message,
+        RequestDraft::fits_minimum_request_budget,
+    )
+}
+
+/// Drafting a Request copies provider JSON and measuring it renders the
+/// draft, so both happen between two critical sections: the first finds the
+/// execution the server request names, the second opens the Request only
+/// while that generation still owns the Session and that execution still
+/// runs the provider turn.
+fn open_measured_server_request(
+    hub: &Hub,
+    key: SessionKey,
+    generation: u64,
+    message: &Value,
+    fits: impl FnOnce(&RequestDraft) -> bool,
+) -> bool {
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let found = hub.with(|state| {
+        state
+            .with_projection(
+                key,
+                generation,
+                ProviderProjection::as_codex_mut,
+                |state, items| {
+                    state.touch_provider(key);
+                    let session = state.session(key)?;
+                    let execution = server_request_execution(state, &session, params)?;
+                    Some((session.cwd.clone(), items.item_of(params), execution))
+                },
+            )
+            .flatten()
+    });
+    let Some((cwd, item, execution)) = found else {
         return false;
     };
-    let Some(inner) = params.get("params") else {
+    let Some(draft) = CodexItems::request(&cwd, item.as_ref(), params) else {
         return false;
     };
+    let fits = fits(&draft);
+    hub.with(|state| {
+        let waiting = state.runtime_generation_is_current(key, generation)
+            && state.session(key).is_some_and(|session| {
+                server_request_execution(state, &session, params).as_ref() == Some(&execution)
+            });
+        if !waiting {
+            return false;
+        }
+        if !fits {
+            state.append_message(
+                key,
+                MessageBody::notice(
+                    "Codex form was declined because its exact schema exceeds dlgt's Request size limit",
+                ),
+            );
+            return false;
+        }
+        state.open_request(key, draft).is_some()
+    })
+}
+
+/// The execution a server request may block: the active one, while it still
+/// runs the provider turn the request names.
+fn server_request_execution(
+    state: &State,
+    session: &SessionRecord,
+    params: &Value,
+) -> Option<String> {
+    let inner = params.get("params")?;
+    let provider_turn_id = inner.get("turnId").and_then(Value::as_str)?;
     if !codex_thread_matches(session, inner).is_ok_and(|matches| matches)
         || !matches!(session.state, SessionState::Busy | SessionState::Blocked)
     {
-        return false;
+        return None;
     }
-    let Some(turn_id) = session.active_turn_id.as_deref() else {
-        return false;
-    };
-    state.get_turn(turn_id).is_some_and(|turn| {
-        turn.state == TurnState::Running
-            && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
-    })
+    let turn_id = session.active_turn_id.as_deref()?;
+    state
+        .get_turn(turn_id)
+        .is_some_and(|turn| {
+            turn.state == TurnState::Running
+                && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
+        })
+        .then(|| turn_id.to_owned())
 }
 
 fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool> {
@@ -593,9 +654,12 @@ fn sanitize_message(message: &str) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{CodexItems, apply_notification};
+    use super::{
+        CodexItems, apply_notification, open_measured_server_request, open_server_request,
+    };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
-    use crate::state::{NewSession, State};
+    use crate::providers::ProviderProjection;
+    use crate::state::{Hub, NewSession, SessionKey, State};
 
     fn ready_store(_agent: &str) -> State {
         let mut store = State::default();
@@ -623,16 +687,50 @@ mod tests {
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let key = store.key(selector);
-        apply_notification(store, key, &mut CodexItems::default(), message).map(|_| ())
+        apply_notification(store, key, &mut CodexItems::default(), message)
     }
 
     fn apply(
         store: &mut State,
         items: &mut CodexItems,
         message: &serde_json::Value,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         let key = store.key("codex:thread-1");
         apply_notification(store, key, items, message)
+    }
+
+    /// The store behind a Hub, its Session holding the projection a Codex
+    /// runtime attaches, so a server request takes the runtime's path.
+    fn serve(mut store: State) -> Hub {
+        let key = store.key("codex:thread-1");
+        let generation = store.runtime_generation(key).unwrap_or_default();
+        store.attach_projection(
+            key,
+            generation,
+            ProviderProjection::Codex(CodexItems::default()),
+        );
+        Hub::new(store)
+    }
+
+    fn runtime(hub: &Hub) -> (SessionKey, u64) {
+        hub.with(|store| {
+            let key = store.key("codex:thread-1");
+            (key, store.runtime_generation(key).unwrap_or_default())
+        })
+    }
+
+    /// Hand Codex's server request to the Session, as its runtime does.
+    fn server_request(hub: &Hub, request: &serde_json::Value) -> bool {
+        let (key, generation) = runtime(hub);
+        open_server_request(hub, key, generation, request)
+    }
+
+    fn approval_request() -> serde_json::Value {
+        json!({
+            "method": "dlgt/server/request",
+            "params": {"method": "item/commandExecution/requestApproval", "id": 1,
+                "params": {"threadId": "thread-1", "turnId": "provider-turn", "command": "echo x"}}
+        })
     }
 
     fn busy_store() -> (State, CodexItems) {
@@ -704,10 +802,10 @@ mod tests {
 
     #[test]
     fn an_approval_request_blocks_the_session_until_the_provider_resolves_it() {
-        let (mut store, mut items) = busy_store();
-        apply(
-            &mut store,
-            &mut items,
+        let (store, mut items) = busy_store();
+        let hub = serve(store);
+        assert!(server_request(
+            &hub,
             &json!({
                 "method": "dlgt/server/request",
                 "params": {
@@ -718,10 +816,9 @@ mod tests {
                                "reason": "writes outside the workspace"},
                 },
             }),
-        )
-        .unwrap_or_else(|error| panic!("failed to apply server request: {error}"));
-        let uid = store.key("codex:thread-1");
-        let pending = store.pending_requests(uid);
+        ));
+        let (uid, _) = runtime(&hub);
+        let pending = hub.with(|store| store.pending_requests(uid));
         assert_eq!(pending.len(), 1);
         let public = pending[0].public();
         assert_eq!(public["id"], "r1");
@@ -730,18 +827,20 @@ mod tests {
         assert_eq!(public["summary"], "touch outside/probe.txt");
         assert_eq!(public["cwd"], "/work");
         assert_eq!(public["reason"], "writes outside the workspace");
-        assert_eq!(state(&store), Some(SessionState::Blocked));
+        assert_eq!(hub.with(|store| state(store)), Some(SessionState::Blocked));
 
-        apply(
-            &mut store,
-            &mut items,
-            &json!({"method": "serverRequest/resolved",
-                    "params": {"threadId": "thread-1", "requestId": 7}}),
-        )
+        hub.with(|store| {
+            apply(
+                store,
+                &mut items,
+                &json!({"method": "serverRequest/resolved",
+                        "params": {"threadId": "thread-1", "requestId": 7}}),
+            )
+        })
         .unwrap_or_else(|error| panic!("failed to apply resolution: {error}"));
-        assert!(store.pending_requests(uid).is_empty());
+        assert!(hub.with(|store| store.pending_requests(uid)).is_empty());
         assert_eq!(
-            state(&store),
+            hub.with(|store| state(store)),
             Some(SessionState::Busy),
             "a withdrawn Request unblocks the Session without an answer"
         );
@@ -749,38 +848,134 @@ mod tests {
 
     #[test]
     fn idle_canceling_and_stale_codex_requests_are_refused() {
-        let mut idle = ready_store("codex");
-        let mut items = CodexItems::default();
-        let request = json!({
-            "method": "dlgt/server/request",
-            "params": {"method": "item/commandExecution/requestApproval", "id": 1,
-                "params": {"threadId": "thread-1", "turnId": "provider-turn", "command": "echo x"}}
-        });
-        assert!(
-            !apply(&mut idle, &mut items, &request)
-                .unwrap_or_else(|error| panic!("failed to apply idle request: {error}"))
-        );
+        let request = approval_request();
+        assert!(!server_request(&serve(ready_store("codex")), &request));
 
-        let (mut busy, mut items) = busy_store();
+        let busy = serve(busy_store().0);
         let mut stale = request.clone();
         stale["params"]["params"]["turnId"] = json!("other-turn");
+        assert!(!server_request(&busy, &stale));
         assert!(
-            !apply(&mut busy, &mut items, &stale)
-                .unwrap_or_else(|error| panic!("failed to apply stale request: {error}"))
+            busy.with(|store| store.cancel_turn("turn_1"))
+                .unwrap_or(false)
         );
-        assert!(busy.cancel_turn("turn_1").unwrap_or(false));
+        assert!(!server_request(&busy, &request));
+    }
+
+    #[test]
+    fn an_approval_names_the_files_its_item_started_with() {
+        let hub = serve(busy_store().0);
+        let (key, generation) = runtime(&hub);
+        let started = json!({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "provider-turn",
+            "item": {"type": "fileChange", "id": "i4",
+                     "changes": [{"path": "src/a.rs"}, {"path": "src/b.rs"}]}}});
+        hub.with(|store| {
+            store.with_projection(
+                key,
+                generation,
+                ProviderProjection::as_codex_mut,
+                |store, items| apply_notification(store, key, items, &started),
+            )
+        })
+        .transpose()
+        .unwrap_or_else(|error| panic!("failed to apply item: {error}"));
+
+        assert!(server_request(
+            &hub,
+            &json!({"method": "dlgt/server/request", "params": {
+                "method": "item/fileChange/requestApproval", "id": 9,
+                "params": {"threadId": "thread-1", "turnId": "provider-turn", "itemId": "i4"}}}),
+        ));
+        let public = hub.with(|store| store.pending_requests(key))[0].public();
+        assert_eq!(public["tool"], "apply_patch");
+        assert_eq!(public["summary"], "src/a.rs src/b.rs");
+    }
+
+    #[test]
+    fn a_server_request_is_measured_outside_the_hub() {
+        let hub = serve(busy_store().0);
+        let (key, generation) = runtime(&hub);
+        let mut measured_outside = None;
+        let opened =
+            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
+                measured_outside = Some(hub.is_free());
+                draft.fits_minimum_request_budget()
+            });
+        assert!(opened);
+        assert_eq!(
+            measured_outside,
+            Some(true),
+            "the draft was measured inside the Hub"
+        );
+        assert_eq!(hub.with(|store| store.pending_requests(key)).len(), 1);
+    }
+
+    #[test]
+    fn a_request_whose_execution_ended_while_it_was_measured_is_refused() {
+        let hub = serve(busy_store().0);
+        let (key, generation) = runtime(&hub);
+        let opened =
+            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
+                let replaced = hub.with(|store| {
+                    store
+                        .complete_turn_if_matching("turn_1", Some("provider-turn"), None, false)
+                        .unwrap_or(false)
+                        && store.insert_turn("turn_2", key, "second").is_ok()
+                        && store.mark_turn_started("turn_2", Some("provider-turn-2"))
+                });
+                assert!(replaced, "the next execution did not start");
+                draft.fits_minimum_request_budget()
+            });
         assert!(
-            !apply(&mut busy, &mut items, &request)
-                .unwrap_or_else(|error| panic!("failed to apply canceling request: {error}"))
+            !opened,
+            "dlgt took a Request for an execution that had ended"
         );
+        assert!(hub.with(|store| store.pending_requests(key)).is_empty());
+        assert_eq!(hub.with(|store| state(store)), Some(SessionState::Busy));
+    }
+
+    #[test]
+    fn a_request_whose_runtime_was_replaced_while_it_was_measured_is_refused() {
+        let hub = serve(busy_store().0);
+        let (key, generation) = runtime(&hub);
+        let opened =
+            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
+                let replaced = hub.with(|store| {
+                    let restarting = store
+                        .complete_turn_if_matching("turn_1", Some("provider-turn"), None, false)
+                        .unwrap_or(false)
+                        && store
+                            .begin_session_restart(key, generation, "codex:thread-1")
+                            .unwrap_or(false);
+                    if !restarting {
+                        return false;
+                    }
+                    store.exited(key, generation, "replaced");
+                    store.start_restarted_session(key, generation)
+                        && store.set_session_running(key)
+                        && store.set_session_state(key, SessionState::Idle)
+                        && store.insert_turn("turn_2", key, "second").is_ok()
+                        && store.mark_turn_started("turn_2", Some("provider-turn"))
+                });
+                assert!(
+                    replaced,
+                    "the replacement runtime did not start an execution"
+                );
+                draft.fits_minimum_request_budget()
+            });
+        assert!(
+            !opened,
+            "dlgt took a Request for a runtime that was replaced"
+        );
+        assert!(hub.with(|store| store.pending_requests(key)).is_empty());
     }
 
     #[test]
     fn a_user_input_request_is_a_question_with_choices() {
-        let (mut store, mut items) = busy_store();
-        apply(
-            &mut store,
-            &mut items,
+        let hub = serve(busy_store().0);
+        assert!(server_request(
+            &hub,
             &json!({
                 "method": "dlgt/server/request",
                 "params": {
@@ -794,10 +989,9 @@ mod tests {
                                                           {"label": "Blue", "description": ""}]}]},
                 },
             }),
-        )
-        .unwrap_or_else(|error| panic!("failed to apply server request: {error}"));
-        let uid = store.key("codex:thread-1");
-        let public = store.pending_requests(uid)[0].public();
+        ));
+        let (uid, _) = runtime(&hub);
+        let public = hub.with(|store| store.pending_requests(uid))[0].public();
         assert_eq!(public["kind"], "question");
         assert_eq!(public["summary"], "Red or blue?");
         assert_eq!(public["tool"], "request_user_input");
@@ -812,10 +1006,9 @@ mod tests {
 
     #[test]
     fn mcp_elicitation_publishes_the_providers_schema_unchanged() {
-        let (mut store, mut items) = busy_store();
-        apply(
-            &mut store,
-            &mut items,
+        let hub = serve(busy_store().0);
+        assert!(server_request(
+            &hub,
             &json!({
                 "method": "dlgt/server/request",
                 "params": {
@@ -834,10 +1027,9 @@ mod tests {
                     }
                 }
             }),
-        )
-        .unwrap_or_else(|error| panic!("failed to apply form request: {error}"));
-        let uid = store.key("codex:thread-1");
-        let public = store.pending_requests(uid)[0].public();
+        ));
+        let (uid, _) = runtime(&hub);
+        let public = hub.with(|store| store.pending_requests(uid))[0].public();
         assert_eq!(
             public["schema"],
             json!({
@@ -852,7 +1044,7 @@ mod tests {
 
     #[test]
     fn an_unpublishable_form_is_declined_with_a_notice_instead_of_changed_schema() {
-        let (mut store, mut items) = busy_store();
+        let hub = serve(busy_store().0);
         let field_name = "required_field_".to_owned() + &"x".repeat(300_000);
         let mut properties = serde_json::Map::new();
         properties.insert(field_name.clone(), json!({"type": "string"}));
@@ -871,13 +1063,12 @@ mod tests {
             }
         });
 
-        let accepted = apply(&mut store, &mut items, &notification)
-            .unwrap_or_else(|error| panic!("failed to handle oversized form: {error}"));
-        let uid = store.key("codex:thread-1");
+        let accepted = server_request(&hub, &notification);
+        let (uid, _) = runtime(&hub);
 
         assert!(!accepted, "provider was told dlgt accepted a changed form");
-        assert!(store.pending_requests(uid).is_empty());
-        assert!(messages(&store).iter().any(|message| {
+        assert!(hub.with(|store| store.pending_requests(uid)).is_empty());
+        assert!(hub.with(|store| messages(store)).iter().any(|message| {
             message["kind"] == "notice" && message.to_string().contains("form")
         }));
     }
