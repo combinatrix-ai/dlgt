@@ -10,11 +10,11 @@ use crate::fetch::render::{cli_wrapper_overhead, retention_gap, validate_continu
 use crate::ops::public_session;
 use crate::protocol::{ApprovalsMode, SessionState, TurnState};
 use crate::server::rpc::{SESSION_METADATA_LIMITS, classify_error, validate_session_metadata};
-use crate::state::{NewSession, SessionKey, Store};
+use crate::state::{NewSession, SessionKey, State};
 
 /// A Session key for fixtures the renderer never looks up.
 fn fixture_key() -> SessionKey {
-    Store::new()
+    State::default()
         .insert_session(&NewSession {
             id: "claude:x",
             alias: "@x",
@@ -645,7 +645,7 @@ fn a_maximal_session_and_request_fit_one_hard_limit_fetch() {
         .is_ok()
     );
     assert!(validate_session_metadata(&json!({"title": "t".repeat(300_000)})).is_err());
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "claude:thread-1",

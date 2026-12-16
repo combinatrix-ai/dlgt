@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::{FinishTurn, SessionKey, SteerAttempt, Store, now_ms};
+use super::{FinishTurn, SessionKey, State, SteerAttempt, now_ms};
 use crate::error::{Code, WithCode, fail};
 use crate::lifecycle::{CancelProgress, Event, Generation, Outcome as RunOutcome};
 use crate::messages::MessageBody;
 use crate::protocol::{SessionState, TurnRecord, TurnState};
 
-impl Store {
+impl State {
     #[cfg(test)]
-    pub fn insert_turn(&self, id: &str, key: SessionKey, prompt: &str) -> Result<TurnRecord> {
+    pub fn insert_turn(&mut self, id: &str, key: SessionKey, prompt: &str) -> Result<TurnRecord> {
         let generation = self.runtime_generation(key).unwrap_or_default();
         self.submit_turn(id, key, generation, prompt, false)
     }
@@ -18,60 +18,54 @@ impl Store {
     /// as one step. `acknowledged` is true when the provider itself started
     /// the execution.
     pub fn submit_turn(
-        &self,
+        &mut self,
         id: &str,
         key: SessionKey,
         generation: Generation,
         prompt: &str,
         acknowledged: bool,
     ) -> Result<TurnRecord> {
-        let (turn, session_id) = {
-            let state = self.state.borrow();
-            if state.turns.contains_key(id) {
-                bail!("turn id already exists");
-            }
-            let key = state.ids.current(key);
-            let Some(session) = state.sessions.get(&key) else {
-                fail!(NotFound, "session not found");
-            };
-            let execution_seq = state
-                .turns
-                .values()
-                .filter(|turn| state.owns(key, turn))
-                .map(|turn| turn.execution_seq)
-                .max()
-                .unwrap_or(0)
-                + 1;
-            let now = now_ms();
-            let turn = TurnRecord {
-                id: id.to_owned(),
-                session: key,
-                execution_seq,
-                prompt: prompt.to_owned(),
-                state: if acknowledged {
-                    TurnState::Running
-                } else {
-                    TurnState::Submitted
-                },
-                provider_turn_id: None,
-                final_message: None,
-                final_text_recovered: false,
-                denied_requests: 0,
-                recorded_denials: 0,
-                provider_denials: 0,
-                error: None,
-                created_at_ms: now,
-                started_at_ms: acknowledged.then_some(now),
-                completed_at_ms: None,
-                usage: None,
-            };
-            (turn, session.meta.id.clone())
+        if self.turns.contains_key(id) {
+            bail!("turn id already exists");
+        }
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
+            fail!(NotFound, "session not found");
+        };
+        let session_id = slot.meta.id.clone();
+        let execution_seq = self
+            .turns
+            .values()
+            .filter(|turn| self.owns(key, turn))
+            .map(|turn| turn.execution_seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let now = now_ms();
+        let turn = TurnRecord {
+            id: id.to_owned(),
+            session: key,
+            execution_seq,
+            prompt: prompt.to_owned(),
+            state: if acknowledged {
+                TurnState::Running
+            } else {
+                TurnState::Submitted
+            },
+            provider_turn_id: None,
+            final_message: None,
+            final_text_recovered: false,
+            denied_requests: 0,
+            recorded_denials: 0,
+            provider_denials: 0,
+            error: None,
+            created_at_ms: now,
+            started_at_ms: acknowledged.then_some(now),
+            completed_at_ms: None,
+            usage: None,
         };
         // The turn must exist before the transition records its events.
-        self.state
-            .borrow_mut()
-            .turns
-            .insert(id.to_owned(), turn.clone());
+        self.turns.insert(id.to_owned(), turn.clone());
         let submitted = self.transition(
             key,
             generation,
@@ -83,14 +77,14 @@ impl Store {
             None,
         );
         if let Err(refusal) = submitted {
-            self.state.borrow_mut().turns.remove(id);
+            self.turns.remove(id);
             return Err(refusal.into_error(&session_id));
         }
         Ok(turn)
     }
 
-    pub fn get_turn(&self, id: &str) -> Option<TurnRecord> {
-        self.state.borrow().turns.get(id).cloned()
+    pub fn get_turn(&self, id: &str) -> Option<&TurnRecord> {
+        self.turns.get(id)
     }
 
     /// The execution bound to `provider_turn_id` in this Session, if any.
@@ -99,72 +93,60 @@ impl Store {
         key: SessionKey,
         provider_turn_id: &str,
     ) -> Option<i64> {
-        let state = self.state.borrow();
-        state
-            .turns
+        self.turns
             .values()
             .find(|turn| {
-                state.owns(key, turn) && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
+                self.owns(key, turn) && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
             })
             .map(|turn| turn.execution_seq)
     }
 
-    pub fn turn_for_execution(&self, key: SessionKey, execution_seq: i64) -> Option<TurnRecord> {
-        let state = self.state.borrow();
-        state
-            .turns
+    pub fn turn_for_execution(&self, key: SessionKey, execution_seq: i64) -> Option<&TurnRecord> {
+        self.turns
             .values()
-            .find(|turn| state.owns(key, turn) && turn.execution_seq == execution_seq)
-            .cloned()
+            .find(|turn| self.owns(key, turn) && turn.execution_seq == execution_seq)
     }
 
     /// Newest retained *terminal* result. An execution that is still running
     /// must not hide the answer the caller has not read yet.
-    pub fn latest_terminal_turn(&self, key: SessionKey) -> Option<TurnRecord> {
-        let state = self.state.borrow();
-        state
-            .turns
+    pub fn latest_terminal_turn(&self, key: SessionKey) -> Option<&TurnRecord> {
+        self.turns
             .values()
-            .filter(|turn| state.owns(key, turn) && turn.state.is_terminal())
+            .filter(|turn| self.owns(key, turn) && turn.state.is_terminal())
             .max_by_key(|turn| turn.execution_seq)
-            .cloned()
     }
 
-    pub fn latest_turn(&self, key: SessionKey) -> Option<TurnRecord> {
-        let state = self.state.borrow();
-        state
-            .turns
+    pub fn latest_turn(&self, key: SessionKey) -> Option<&TurnRecord> {
+        self.turns
             .values()
-            .filter(|turn| state.owns(key, turn))
+            .filter(|turn| self.owns(key, turn))
             .max_by_key(|turn| turn.execution_seq)
-            .cloned()
     }
 
-    pub fn mark_turn_started(&self, id: &str, provider_turn_id: Option<&str>) -> bool {
-        {
-            let mut state = self.state.borrow_mut();
-            let Some(turn) = state.turns.get_mut(id) else {
-                return false;
-            };
-            if !matches!(turn.state, TurnState::Submitted | TurnState::Canceled) {
-                return false;
-            }
-            if turn.state == TurnState::Submitted {
-                turn.state = TurnState::Running;
-            }
-            if turn.provider_turn_id.is_none() {
-                turn.provider_turn_id = provider_turn_id.map(str::to_owned);
-            }
-            if !turn.state.is_terminal() {
-                turn.started_at_ms.get_or_insert_with(now_ms);
-            }
+    pub fn mark_turn_started(&mut self, id: &str, provider_turn_id: Option<&str>) -> bool {
+        let Some(turn) = self.turns.get_mut(id) else {
+            return false;
+        };
+        if !matches!(turn.state, TurnState::Submitted | TurnState::Canceled) {
+            return false;
         }
+        if turn.state == TurnState::Submitted {
+            turn.state = TurnState::Running;
+        }
+        if turn.provider_turn_id.is_none() {
+            turn.provider_turn_id = provider_turn_id.map(str::to_owned);
+        }
+        if !turn.state.is_terminal() {
+            turn.started_at_ms.get_or_insert_with(now_ms);
+        }
+        let key = turn.session;
+        self.changed(key);
         let _ = self.transition_turn(id, |seq| Event::Started { seq }, None);
         true
     }
 
     pub fn complete_turn_if_matching(
-        &self,
+        &mut self,
         id: &str,
         provider_turn_id: Option<&str>,
         final_message: Option<&str>,
@@ -181,7 +163,7 @@ impl Store {
     }
 
     pub fn finish_turn_if_matching(
-        &self,
+        &mut self,
         id: &str,
         provider_turn_id: Option<&str>,
         state: TurnState,
@@ -199,7 +181,7 @@ impl Store {
     }
 
     pub fn finish_provider_turn_if_matching(
-        &self,
+        &mut self,
         id: &str,
         provider_turn_id: Option<&str>,
         state: TurnState,
@@ -220,7 +202,7 @@ impl Store {
     /// Record the provider's terminal result for `finish.id`. A canceled
     /// execution keeps its canceled result; the provider's report only
     /// tells the lifecycle that the provider side has settled.
-    fn finish_turn(&self, finish: &FinishTurn<'_>) -> Result<bool> {
+    fn finish_turn(&mut self, finish: &FinishTurn<'_>) -> Result<bool> {
         let FinishTurn {
             id,
             provider_turn_id,
@@ -241,34 +223,33 @@ impl Store {
             TurnState::Failed => RunOutcome::Failed,
             _ => RunOutcome::Interrupted,
         };
-        let canceled = {
-            let mut memory = self.state.borrow_mut();
-            let turn = memory
-                .turns
-                .get_mut(id)
-                .context("turn not found")
-                .code(Code::NotFound)?;
-            if provider_turn_id.is_some()
-                && turn.provider_turn_id.is_some()
-                && turn.provider_turn_id.as_deref() != provider_turn_id
-            {
-                return Ok(false);
+        let turn = self
+            .turns
+            .get_mut(id)
+            .context("turn not found")
+            .code(Code::NotFound)?;
+        if provider_turn_id.is_some()
+            && turn.provider_turn_id.is_some()
+            && turn.provider_turn_id.as_deref() != provider_turn_id
+        {
+            return Ok(false);
+        }
+        let canceled = if turn.state == TurnState::Canceled {
+            true
+        } else if turn.state.is_active() {
+            turn.state = state;
+            if turn.provider_turn_id.is_none() {
+                turn.provider_turn_id = provider_turn_id.map(str::to_owned);
             }
-            if turn.state == TurnState::Canceled {
-                true
-            } else if turn.state.is_active() {
-                turn.state = state;
-                if turn.provider_turn_id.is_none() {
-                    turn.provider_turn_id = provider_turn_id.map(str::to_owned);
-                }
-                turn.final_message = final_message.map(str::to_owned);
-                turn.final_text_recovered = recovered;
-                turn.error = error.cloned();
-                turn.completed_at_ms = Some(now_ms());
-                false
-            } else {
-                return Ok(false);
-            }
+            turn.final_message = final_message.map(str::to_owned);
+            turn.final_text_recovered = recovered;
+            turn.error = error.cloned();
+            turn.completed_at_ms = Some(now_ms());
+            let key = turn.session;
+            self.changed(key);
+            false
+        } else {
+            return Ok(false);
         };
         let settled = self
             .transition_turn(id, |seq| Event::Finished { seq, outcome }, None)
@@ -290,16 +271,13 @@ impl Store {
         runtime_generation: u64,
         controls: usize,
     ) -> Result<bool> {
-        let (key, seq) = {
-            let state = self.state.borrow();
-            let Some(turn) = state.turns.get(id) else {
-                fail!(NotFound, "turn not found");
-            };
-            if !turn.state.is_active() {
-                return Ok(false);
-            }
-            (turn.session, turn.execution_seq)
+        let Some(turn) = self.turns.get(id) else {
+            fail!(NotFound, "turn not found");
         };
+        if !turn.state.is_active() {
+            return Ok(false);
+        }
+        let (key, seq) = (turn.session, turn.execution_seq);
         if self
             .transition(
                 key,
@@ -311,21 +289,21 @@ impl Store {
         {
             return Ok(false);
         }
-        if let Some(turn) = self.state.borrow_mut().turns.get_mut(id) {
+        if let Some(turn) = self.turns.get_mut(id) {
             turn.state = TurnState::Canceled;
             turn.completed_at_ms = Some(now_ms());
         }
         Ok(true)
     }
 
-    pub fn reserve_cancel_control(&self, id: &str) -> bool {
+    pub fn reserve_cancel_control(&mut self, id: &str) -> bool {
         self.transition_turn(id, |seq| Event::ControlReserved { seq }, None)
             .is_ok()
     }
 
     /// Settle one dispatched cancel control and report whether that settled
     /// the cancel.
-    pub fn finish_cancel_control(&self, id: &str) -> bool {
+    pub fn finish_cancel_control(&mut self, id: &str) -> bool {
         self.transition_turn(id, |seq| Event::ControlDone { seq }, None)
             .is_ok()
             && self.cancel_execution_complete(id)
@@ -337,9 +315,8 @@ impl Store {
     }
 
     fn canceling_execution(&self, id: &str) -> Option<CancelProgress> {
-        let state = self.state.borrow();
-        let turn = state.turns.get(id)?;
-        let execution = state.session(turn.session)?.lifecycle.active()?;
+        let turn = self.turns.get(id)?;
+        let execution = self.slot(turn.session)?.lifecycle.active()?;
         (execution.seq == turn.execution_seq)
             .then_some(execution.cancel)
             .flatten()
@@ -347,29 +324,26 @@ impl Store {
 
     /// The execution `id` names is terminal and no longer owns its Session.
     pub fn cancel_execution_complete(&self, id: &str) -> bool {
-        let state = self.state.borrow();
-        let Some(turn) = state.turns.get(id) else {
+        let Some(turn) = self.turns.get(id) else {
             return false;
         };
         turn.state.is_terminal()
-            && state
-                .session(turn.session)
-                .and_then(|session| session.lifecycle.active())
+            && self
+                .slot(turn.session)
+                .and_then(|slot| slot.lifecycle.active())
                 .is_none_or(|execution| execution.seq != turn.execution_seq)
     }
 
     /// The provider failed while `id` was active, in any state including
     /// canceling: the Session fails and the execution gets a failed result.
     pub fn fail_execution(
-        &self,
+        &mut self,
         id: &str,
         runtime_generation: u64,
         code: &str,
         message: &str,
     ) -> bool {
         let Some((key, seq)) = self
-            .state
-            .borrow()
             .turns
             .get(id)
             .map(|turn| (turn.session, turn.execution_seq))
@@ -386,21 +360,22 @@ impl Store {
     }
 
     /// The provider reported the canceled execution's own result.
-    pub fn settle_canceled_turn(&self, id: &str, provider_turn_id: Option<&str>) -> Result<bool> {
+    pub fn settle_canceled_turn(
+        &mut self,
+        id: &str,
+        provider_turn_id: Option<&str>,
+    ) -> Result<bool> {
+        let turn = self
+            .turns
+            .get(id)
+            .context("turn not found")
+            .code(Code::NotFound)?;
+        if turn.state != TurnState::Canceled
+            || provider_turn_id.is_some()
+                && turn.provider_turn_id.is_some()
+                && turn.provider_turn_id.as_deref() != provider_turn_id
         {
-            let state = self.state.borrow();
-            let turn = state
-                .turns
-                .get(id)
-                .context("turn not found")
-                .code(Code::NotFound)?;
-            if turn.state != TurnState::Canceled
-                || provider_turn_id.is_some()
-                    && turn.provider_turn_id.is_some()
-                    && turn.provider_turn_id.as_deref() != provider_turn_id
-            {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         let _ = self.transition_turn(
             id,
@@ -415,15 +390,13 @@ impl Store {
 
     #[cfg(test)]
     fn runtime_generation_for_turn(&self, id: &str) -> Option<u64> {
-        let state = self.state.borrow();
-        let turn = state.turns.get(id)?;
-        state
-            .session(turn.session)
-            .map(|session| session.lifecycle.generation())
+        let turn = self.turns.get(id)?;
+        self.slot(turn.session)
+            .map(|slot| slot.lifecycle.generation())
     }
 
     pub fn begin_steer_attempt(
-        &self,
+        &mut self,
         key: SessionKey,
         runtime_generation: u64,
         turn_id: &str,
@@ -431,23 +404,22 @@ impl Store {
         attempt_id: &str,
         text: &str,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        let Some(session) = state.sessions.get(&key) else {
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
             return false;
         };
-        if session.lifecycle.generation() != runtime_generation
-            || session.state() != SessionState::Busy
-            || session.active_turn_id() != Some(turn_id)
-            || !state
+        if slot.lifecycle.generation() != runtime_generation
+            || slot.state() != SessionState::Busy
+            || slot.active_turn_id() != Some(turn_id)
+            || !self
                 .turns
                 .get(turn_id)
                 .is_some_and(|turn| turn.state.is_active() && turn.execution_seq == execution_seq)
-            || state.steer_attempts.contains_key(attempt_id)
+            || self.steer_attempts.contains_key(attempt_id)
         {
             return false;
         }
-        state.steer_attempts.insert(
+        self.steer_attempts.insert(
             attempt_id.to_owned(),
             SteerAttempt {
                 session: key,
@@ -456,87 +428,79 @@ impl Store {
                 execution_seq,
             },
         );
-        state
-            .messages
+        self.messages
             .entry(key)
             .or_default()
             .push(Some(execution_seq), MessageBody::steer(text, false, false));
+        self.changed(key);
         true
     }
 
     pub fn finish_steer_attempt(
-        &self,
+        &mut self,
         key: SessionKey,
         runtime_generation: u64,
         attempt_id: &str,
         text: &str,
         delivered: bool,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let Some(attempt) = state.steer_attempts.get(attempt_id).cloned() else {
+        let Some(attempt) = self.steer_attempts.remove(attempt_id) else {
             return false;
         };
-        let key = state.ids.current(key);
-        let Some(session) = state.sessions.get(&key) else {
-            state.steer_attempts.remove(attempt_id);
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
             return false;
         };
-        let session_generation = session.lifecycle.generation();
-        let execution_is_active = session.state() == SessionState::Busy
-            && session.active_turn_id() == Some(attempt.turn_id.as_str());
         let owned_attempt = attempt.session == key
             && attempt.runtime_generation == runtime_generation
-            && state.turns.get(&attempt.turn_id).is_some_and(|turn| {
+            && self.turns.get(&attempt.turn_id).is_some_and(|turn| {
                 turn.execution_seq == attempt.execution_seq && (delivered || turn.state.is_active())
             });
-        let session_owns_generation = session_generation == runtime_generation;
-        state.steer_attempts.remove(attempt_id);
+        let session_owns_generation = slot.lifecycle.generation() == runtime_generation;
+        let execution_is_active = slot.state() == SessionState::Busy
+            && slot.active_turn_id() == Some(attempt.turn_id.as_str());
         if !owned_attempt || !session_owns_generation || !delivered && !execution_is_active {
             return false;
         }
-        state.messages.entry(key).or_default().push(
+        self.messages.entry(key).or_default().push(
             Some(attempt.execution_seq),
             MessageBody::steer(text, delivered, !delivered),
         );
+        self.changed(key);
         true
     }
 
     pub fn expire_steer_attempt(
-        &self,
+        &mut self,
         key: SessionKey,
         runtime_generation: u64,
         attempt_id: &str,
         text: &str,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let Some(attempt) = state.steer_attempts.get(attempt_id).cloned() else {
+        let Some(attempt) = self.steer_attempts.remove(attempt_id) else {
             return false;
         };
-        let key = state.ids.current(key);
-        let Some(session) = state.sessions.get(&key) else {
-            state.steer_attempts.remove(attempt_id);
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
             return false;
         };
         let owns_generation = attempt.session == key
             && attempt.runtime_generation == runtime_generation
-            && attempt.runtime_generation == session.lifecycle.generation()
-            && session.active_turn_id() == Some(attempt.turn_id.as_str())
-            && matches!(
-                session.state(),
-                SessionState::Busy | SessionState::Quiescing
-            )
-            && state
+            && attempt.runtime_generation == slot.lifecycle.generation()
+            && slot.active_turn_id() == Some(attempt.turn_id.as_str())
+            && matches!(slot.state(), SessionState::Busy | SessionState::Quiescing)
+            && self
                 .turns
                 .get(&attempt.turn_id)
                 .is_some_and(|turn| turn.execution_seq == attempt.execution_seq);
-        state.steer_attempts.remove(attempt_id);
         if !owns_generation {
             return false;
         }
-        state.messages.entry(key).or_default().push(
+        self.messages.entry(key).or_default().push(
             Some(attempt.execution_seq),
             MessageBody::steer(text, false, true),
         );
+        self.changed(key);
         true
     }
 }

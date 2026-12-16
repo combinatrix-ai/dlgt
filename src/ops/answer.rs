@@ -1,17 +1,22 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::error::{Code, WithCode, fail};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::SessionRecord;
 use crate::providers::{AgentRuntime, sanitize_message};
-use crate::requests::{Answer, AnswerClaim, Outcome, ProviderRequest, RequestKind, RequestRecord};
+use crate::requests::{
+    Answer, AnswerAttemptState, AnswerClaim, Outcome, ProviderRequest, RequestKind, RequestRecord,
+};
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::SessionKey;
+use crate::state::{SessionKey, State};
+
+/// How long a duplicate answer waits for the delivery already in flight.
+const ANSWER_ATTEMPT_WAIT: Duration = Duration::from_mins(1);
 
 impl Daemon {
     /// Answer a pending Request. Idempotent by Request: the same answer
@@ -21,8 +26,8 @@ impl Daemon {
         let request_id = params_string(params, "request")?;
         let answer = Answer::parse(params)?;
         let record = self
-            .lock_store()?
-            .request(key, request_id)
+            .hub
+            .with(|state| state.request(key, request_id).cloned())
             .with_context(|| format!("Session {} has no Request {request_id}", session.id))
             .code(Code::RequestNotFound)?;
         let (outcome, payload) = record.reply(&answer)?;
@@ -40,34 +45,32 @@ impl Daemon {
             // retention trimming, then release it.
             let receipt = self.answer_receipt(key, &record, resolution.outcome, None, None);
             if let Some(attempt_id) = waited {
-                self.lock_store()?
-                    .release_answer_waiter(key, &record.id, attempt_id);
+                self.hub
+                    .with(|state| state.release_answer_waiter(key, &record.id, attempt_id));
             }
             return receipt;
         }
         let AnswerClaim::Started(attempt_id) = claim else {
             fail!(RequestFailed, "answer attempt could not be claimed");
         };
-        let cursor = match self
-            .lock_store()
-            .and_then(|store| Self::acceptance_cursor(&store, key))
-        {
+        let cursor = match self.hub.with(|state| Self::acceptance_cursor(state, key)) {
             Ok(cursor) => cursor,
             Err(error) => {
                 if self.runtime_is_current(key, &runtime)
                     && let Some(turn_id) = session.active_turn_id.as_deref()
-                    && let Ok(store) = self.lock_store()
-                    && store.answer_attempt_owns_execution(
-                        key,
-                        runtime.generation(),
-                        &record.id,
-                        attempt_id,
-                        turn_id,
-                    )
                 {
-                    store.retry_request_answer(key, &record.id, attempt_id, &answer);
+                    self.hub.with(|state| {
+                        if state.answer_attempt_owns_execution(
+                            key,
+                            runtime.generation(),
+                            &record.id,
+                            attempt_id,
+                            turn_id,
+                        ) {
+                            state.retry_request_answer(key, &record.id, attempt_id, &answer);
+                        }
+                    });
                 }
-                self.submission_changed.notify_all();
                 return Err(error);
             }
         };
@@ -93,7 +96,6 @@ impl Daemon {
             }
         };
         self.finish_answer(key, &record, &answer, attempt_id, outcome, &receipt_extra)?;
-        self.submission_changed.notify_all();
         // The delivery's own fields, not a re-read: retention may already
         // have trimmed this Request from the table.
         self.answer_receipt(key, &record, outcome, Some(cursor), Some(&receipt_extra))
@@ -106,9 +108,9 @@ impl Daemon {
         record: &RequestRecord,
         answer: &Answer,
     ) -> Result<(AnswerClaim, Option<u64>)> {
-        let mut store = self.lock_store()?;
-        let claim = store
-            .begin_request_answer(key, &record.id, answer)
+        let claim = self
+            .hub
+            .with(|state| state.begin_request_answer(key, &record.id, answer))
             .with_context(|| format!("Session {} has no Request {}", session.id, record.id))
             .code(Code::RequestNotFound)?;
         match claim {
@@ -123,54 +125,47 @@ impl Daemon {
                 "Request {} failed or its execution ended before an answer was delivered",
                 record.id
             ),
-            AnswerClaim::Waiting(attempt_id) => loop {
-                match store.answer_attempt_status(key, &record.id, attempt_id) {
-                    Some((crate::requests::AnswerAttemptState::Sending, _)) => {
-                        let (guard, timeout) = self
-                            .submission_changed
-                            .wait_timeout(store, Duration::from_mins(1))
-                            .map_err(|_| anyhow!("session store lock poisoned"))?;
-                        store = guard;
-                        if timeout.timed_out()
-                            && store
-                                .answer_attempt_status(key, &record.id, attempt_id)
-                                .is_some_and(|(state, _)| {
-                                    state == crate::requests::AnswerAttemptState::Sending
-                                })
-                        {
-                            store.release_answer_waiter(key, &record.id, attempt_id);
-                            fail!(
-                                RequestBusy,
-                                "answer delivery is still in progress for {}",
-                                record.id
-                            );
-                        }
-                    }
-                    Some((crate::requests::AnswerAttemptState::Delivered, Some(resolution))) => {
+            AnswerClaim::Waiting(attempt_id) => {
+                let sending = |state: &State| {
+                    matches!(
+                        state.answer_attempt_status(key, &record.id, attempt_id),
+                        Some((AnswerAttemptState::Sending, _))
+                    )
+                };
+                let deadline = Instant::now() + ANSWER_ATTEMPT_WAIT;
+                self.hub
+                    .wait_until(deadline, |state| (!sending(state)).then_some(()));
+                // The attempt can settle between the wait and this step, so
+                // decide from what holds now.
+                self.hub.with(|state| {
+                    let status = state.answer_attempt_status(key, &record.id, attempt_id);
+                    if let Some((AnswerAttemptState::Delivered, Some(resolution))) = status {
+                        // The waiter keeps the Request pinned until the
+                        // caller has built the replayed receipt.
                         return Ok((AnswerClaim::Replay(resolution), Some(attempt_id)));
                     }
-                    Some((
-                        crate::requests::AnswerAttemptState::Retryable
-                        | crate::requests::AnswerAttemptState::Failed,
-                        _,
-                    )) => {
-                        store.release_answer_waiter(key, &record.id, attempt_id);
-                        fail!(
-                            RequestDeliveryFailed,
-                            "answer attempt failed for Request {}",
+                    state.release_answer_waiter(key, &record.id, attempt_id);
+                    match status {
+                        Some((AnswerAttemptState::Sending, _)) => fail!(
+                            RequestBusy,
+                            "answer delivery is still in progress for {}",
                             record.id
-                        );
-                    }
-                    _ => {
-                        store.release_answer_waiter(key, &record.id, attempt_id);
-                        fail!(
+                        ),
+                        Some((AnswerAttemptState::Retryable | AnswerAttemptState::Failed, _)) => {
+                            fail!(
+                                RequestDeliveryFailed,
+                                "answer attempt failed for Request {}",
+                                record.id
+                            )
+                        }
+                        _ => fail!(
                             RequestFailed,
                             "answer attempt disappeared for {}",
                             record.id
-                        );
+                        ),
                     }
-                }
-            },
+                })
+            }
         }
     }
 
@@ -184,14 +179,14 @@ impl Daemon {
     ) -> Result<Value> {
         let current = self.session(key)?;
         let mut latest = self
-            .lock_store()?
-            .request(key, &record.id)
-            .unwrap_or(record.clone());
+            .hub
+            .with(|state| state.request(key, &record.id).cloned())
+            .unwrap_or_else(|| record.clone());
         if let Some(delivered) = delivered {
             latest.answer_receipt = Some(Value::Object(delivered.clone()));
         }
         let mut value = json!({
-            "session": self.public_session(key, &current)?,
+            "session": self.public_session(key, &current),
             "request": {"id": record.id, "resolution": outcome.as_str()},
         });
         if let Some(extra) = latest.answer_receipt
@@ -246,11 +241,10 @@ impl Daemon {
                             | ProviderRequest::CodexFileChange
                             | ProviderRequest::CodexPermissions { .. }
                     ) {
-                    let provider_turn_id = session
-                        .active_turn_id
-                        .as_deref()
-                        .and_then(|id| self.lock_store().ok()?.get_turn(id))
-                        .and_then(|turn| turn.provider_turn_id);
+                    let provider_turn_id = session.active_turn_id.as_deref().and_then(|id| {
+                        self.hub
+                            .with(|state| state.get_turn(id)?.provider_turn_id.clone())
+                    });
                     Some(match provider_turn_id {
                         Some(turn_id) => control
                             .steer_turn(thread_id, &turn_id, message)
@@ -286,13 +280,13 @@ impl Daemon {
                 && choice.always
             {
                 let text = format!("ACP offered only {}; selected that option", choice.kind);
-                if let Ok(store) = self.lock_store() {
-                    store.append_execution_message(
+                self.hub.with(|state| {
+                    state.append_execution_message(
                         key,
                         record.execution_seq,
                         MessageBody::notice(&text),
-                    );
-                }
+                    )
+                });
                 receipt_extra.insert("notice".to_owned(), json!(text));
             }
         }
@@ -315,10 +309,10 @@ impl Daemon {
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, runtime))
         });
-        if let Ok(store) = self.lock_store() {
+        let stop = self.hub.with(|state| {
             let owns_execution = runtime_is_current
                 && session.active_turn_id.as_deref().is_some_and(|turn_id| {
-                    store.answer_attempt_owns_execution(
+                    state.answer_attempt_owns_execution(
                         key,
                         runtime.generation(),
                         &record.id,
@@ -330,27 +324,37 @@ impl Daemon {
                 // A replaced provider may report its write failure after the
                 // Request was withdrawn for restart. Settle that old attempt
                 // without touching the replacement Session or execution.
-                store.fail_withdrawn_request_answer(key, &record.id, attempt_id, answer);
-            } else if let Some(turn_id) = session.active_turn_id.as_deref() {
-                match failure.certainty {
-                    crate::provider::DeliveryCertainty::NotHandedToTransport => {
-                        store.retry_request_answer(key, &record.id, attempt_id, answer);
+                state.fail_withdrawn_request_answer(key, &record.id, attempt_id, answer);
+                return false;
+            }
+            let Some(turn_id) = session.active_turn_id.as_deref() else {
+                return false;
+            };
+            match failure.certainty {
+                crate::provider::DeliveryCertainty::NotHandedToTransport => {
+                    state.retry_request_answer(key, &record.id, attempt_id, answer);
+                    false
+                }
+                crate::provider::DeliveryCertainty::Ambiguous => {
+                    let failed = state.fail_request_answer(key, &record.id, attempt_id, answer);
+                    if failed {
+                        state.fail_execution(
+                            turn_id,
+                            runtime.generation(),
+                            "REQUEST_DELIVERY_FAILED",
+                            &sanitize_message(&failure.to_string()),
+                        );
                     }
-                    crate::provider::DeliveryCertainty::Ambiguous => {
-                        if store.fail_request_answer(key, &record.id, attempt_id, answer) {
-                            store.fail_execution(
-                                turn_id,
-                                runtime.generation(),
-                                "REQUEST_DELIVERY_FAILED",
-                                &sanitize_message(&failure.to_string()),
-                            );
-                            runtime.force_stop();
-                        }
-                    }
+                    failed
                 }
             }
+        });
+        // The provider may have half-read the answer: its process cannot be
+        // trusted with the execution any more. Stopping it is I/O, so it
+        // happens after the critical section.
+        if stop {
+            runtime.force_stop();
         }
-        self.submission_changed.notify_all();
     }
 
     fn finish_answer(
@@ -364,9 +368,8 @@ impl Daemon {
     ) -> Result<()> {
         let extra = Value::Object(receipt_extra.clone());
         test_pause("DLGT_TEST_PAUSE_BEFORE_ANSWER_RECEIPT_MS");
-        {
-            let store = self.lock_store()?;
-            if !store.finish_request_answer(key, &record.id, attempt_id, answer, outcome, extra) {
+        self.hub.with(|state| {
+            if !state.finish_request_answer(key, &record.id, attempt_id, answer, outcome, extra) {
                 fail!(
                     RequestResolved,
                     "Request {} was withdrawn before delivery completed",
@@ -374,7 +377,7 @@ impl Daemon {
                 );
             }
             if record.draft.kind == RequestKind::Approval {
-                store.append_execution_message(
+                state.append_execution_message(
                     key,
                     record.execution_seq,
                     MessageBody::approval(
@@ -391,7 +394,7 @@ impl Daemon {
                     ),
                 );
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

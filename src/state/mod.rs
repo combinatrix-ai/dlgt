@@ -3,9 +3,9 @@ mod exec;
 mod ids;
 mod requests;
 
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -22,8 +22,104 @@ use crate::requests::RequestTable;
 use ids::IdIndex;
 pub use ids::{BindError, SessionKey};
 
-pub struct Store {
-    state: RefCell<MemoryState>,
+/// The only owner of Session facts. Every read and change happens inside
+/// one `with` closure, so a critical section cannot span I/O by accident, a
+/// panic inside it aborts the daemon instead of leaving a half-applied change
+/// for other threads, and waiters wake exactly when something they can
+/// observe changed.
+pub struct Hub {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Hub {
+    pub fn new(state: State) -> Self {
+        Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut state = self.lock();
+        let version = state.version;
+        let result = {
+            let _abort = AbortOnUnwind::arm();
+            f(&mut state)
+        };
+        let changed = state.version != version;
+        drop(state);
+        if changed {
+            self.changed.notify_all();
+        }
+        result
+    }
+
+    /// Wait until `ready` finds what it is waiting for, or `deadline` passes.
+    /// `ready` runs again after every observable change. It only reads: a
+    /// caller that acts on what it found does so in a later `with`, which
+    /// must check again.
+    pub fn wait_until<R>(
+        &self,
+        deadline: Instant,
+        mut ready: impl FnMut(&State) -> Option<R>,
+    ) -> Option<R> {
+        let mut state = self.lock();
+        loop {
+            let found = {
+                let _abort = AbortOnUnwind::arm();
+                ready(&state)
+            };
+            if found.is_some() {
+                return found;
+            }
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return None;
+            }
+            state = match self.changed.wait_timeout(state, timeout) {
+                Ok((state, _)) => state,
+                Err(_) => std::process::abort(),
+            };
+        }
+    }
+
+    /// Whether no thread holds the lock: provider writes must happen outside
+    /// every critical section.
+    #[cfg(test)]
+    pub fn is_free(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic inside a critical section aborts before the guard unlocks,
+        // so a poisoned lock means the process is already going down.
+        self.state.lock().unwrap_or_else(|_| std::process::abort())
+    }
+}
+
+/// Aborts the daemon when a panic unwinds out of a critical section: the
+/// change it was making may be half-applied, and the Reaper collects the
+/// providers once the daemon is gone. A section entered while the thread is
+/// already unwinding stays unarmed; a second panic there aborts regardless.
+struct AbortOnUnwind {
+    armed: bool,
+}
+
+impl AbortOnUnwind {
+    fn arm() -> Self {
+        Self {
+            armed: !std::thread::panicking(),
+        }
+    }
+}
+
+impl Drop for AbortOnUnwind {
+    fn drop(&mut self) {
+        if self.armed && std::thread::panicking() {
+            std::process::abort();
+        }
+    }
 }
 
 /// Lifecycle events retained per daemon before the oldest are evicted.
@@ -34,8 +130,8 @@ const RESULT_RETENTION: usize = 128;
 const RESULT_BODY_RETENTION: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
-struct MemoryState {
-    sessions: HashMap<SessionKey, StoredSession>,
+pub struct State {
+    slots: HashMap<SessionKey, SessionSlot>,
     ids: IdIndex,
     /// Provider conversations a launch is resuming, to that launch.
     provider_reservations: HashMap<String, SessionKey>,
@@ -52,26 +148,15 @@ struct MemoryState {
     /// minting a position is atomic with the state capture it describes.
     cursors: CursorTable<SessionKey>,
     next_event_seq: i64,
+    /// Names this daemon process, so a position minted by an earlier daemon
+    /// is told apart from one of this daemon.
+    instance_id: String,
+    /// Advances with every change a reader or waiter can observe.
+    version: u64,
+    shutting_down: bool,
 }
 
-impl MemoryState {
-    fn session(&self, key: SessionKey) -> Option<&StoredSession> {
-        self.sessions.get(&self.ids.current(key))
-    }
-
-    fn session_mut(&mut self, key: SessionKey) -> Option<&mut StoredSession> {
-        let key = self.ids.current(key);
-        self.sessions.get_mut(&key)
-    }
-
-    /// Whether `turn` belongs to the Session `key`, including a turn its
-    /// launch accepted before it resumed a retained Session.
-    fn owns(&self, key: SessionKey, turn: &TurnRecord) -> bool {
-        self.ids.current(turn.session) == self.ids.current(key)
-    }
-}
-
-struct StoredSession {
+struct SessionSlot {
     meta: SessionMeta,
     /// Whether this Session has bound a provider-qualified public ID.
     /// Unpublished launches carry temporary `internal:` IDs that are never
@@ -85,9 +170,12 @@ struct StoredSession {
     last_provider_event_ms: Option<i64>,
     /// Diagnostics retained when the Session failed before it became ready.
     launch_failure: Option<Value>,
+    /// The `State::version` of this Session's latest observable change.
+    #[allow(dead_code, reason = "a per-Session change wait reads it")]
+    changed_at: u64,
 }
 
-impl StoredSession {
+impl SessionSlot {
     fn record(&self) -> SessionRecord {
         SessionRecord {
             meta: self.meta.clone(),
@@ -136,27 +224,66 @@ pub struct NewSession<'a> {
     pub approvals: ApprovalsMode,
 }
 
-impl Store {
-    pub fn new() -> Self {
+impl State {
+    pub fn new(instance_id: String) -> Self {
         Self {
-            state: RefCell::new(MemoryState::default()),
+            instance_id,
+            ..Self::default()
         }
     }
 
-    pub fn insert_session(&self, session: &NewSession<'_>) -> Result<SessionKey> {
-        let mut state = self.state.borrow_mut();
-        if state
-            .sessions
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub const fn shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    pub fn begin_shutdown(&mut self) {
+        if !self.shutting_down {
+            self.shutting_down = true;
+            self.version += 1;
+        }
+    }
+
+    fn slot(&self, key: SessionKey) -> Option<&SessionSlot> {
+        self.slots.get(&self.ids.current(key))
+    }
+
+    fn slot_mut(&mut self, key: SessionKey) -> Option<&mut SessionSlot> {
+        let key = self.ids.current(key);
+        self.slots.get_mut(&key)
+    }
+
+    /// Whether `turn` belongs to the Session `key`, including a turn its
+    /// launch accepted before it resumed a retained Session.
+    fn owns(&self, key: SessionKey, turn: &TurnRecord) -> bool {
+        self.ids.current(turn.session) == self.ids.current(key)
+    }
+
+    /// Note an observable change to the Session `key` names.
+    fn changed(&mut self, key: SessionKey) {
+        self.version += 1;
+        let version = self.version;
+        if let Some(slot) = self.slot_mut(key) {
+            slot.changed_at = version;
+        }
+    }
+
+    pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<SessionKey> {
+        if self
+            .slots
             .values()
             .any(|existing| existing.meta.alias == session.alias && !existing.state().is_terminal())
         {
             fail!(AliasInUse, "active session alias already exists");
         }
-        let key = state.issue_key(session.id)?;
+        let key = self.issue_key(session.id)?;
         let now = now_ms();
-        state.sessions.insert(
+        self.slots.insert(
             key,
-            StoredSession {
+            SessionSlot {
                 meta: SessionMeta {
                     id: session.id.to_owned(),
                     alias: session.alias.to_owned(),
@@ -180,32 +307,34 @@ impl Store {
                 lifecycle: Lifecycle::new(),
                 last_provider_event_ms: None,
                 launch_failure: None,
+                changed_at: 0,
             },
         );
+        self.changed(key);
         Ok(key)
     }
 
     /// The provider process for `generation` exists.
-    pub fn spawned(&self, key: SessionKey, generation: Generation) -> bool {
+    pub fn spawned(&mut self, key: SessionKey, generation: Generation) -> bool {
         self.transition(key, generation, &Event::Spawned, None)
             .is_ok()
     }
 
     /// The provider process for `generation` is ready for prompts.
-    pub fn ready(&self, key: SessionKey, generation: Generation) -> bool {
+    pub fn ready(&mut self, key: SessionKey, generation: Generation) -> bool {
         let ready = self
             .transition(key, generation, &Event::Ready, None)
             .is_ok();
-        if ready && let Some(session) = self.state.borrow_mut().session_mut(key) {
+        if ready && let Some(slot) = self.slot_mut(key) {
             // A launch that succeeded replaces any earlier launch's diagnostics.
-            session.launch_failure = None;
+            slot.launch_failure = None;
         }
         ready
     }
 
     /// The provider process for `generation` exited. An execution it was
     /// running gets a result carrying `reason`.
-    pub fn exited(&self, key: SessionKey, generation: Generation, reason: &str) {
+    pub fn exited(&mut self, key: SessionKey, generation: Generation, reason: &str) {
         let _ = self.transition(
             key,
             generation,
@@ -217,7 +346,7 @@ impl Store {
     /// The provider or its transport failed for `generation`. An active
     /// execution gets a failed result carrying `code` and `message`.
     pub fn fail_session(
-        &self,
+        &mut self,
         key: SessionKey,
         generation: Generation,
         code: &str,
@@ -233,7 +362,7 @@ impl Store {
     }
 
     pub fn begin_stop(
-        &self,
+        &mut self,
         key: SessionKey,
         generation: Generation,
         force: bool,
@@ -242,26 +371,23 @@ impl Store {
     }
 
     /// Give up a restart whose replacement never launched.
-    pub fn abandon_restart(&self, key: SessionKey, generation: Generation) {
+    pub fn abandon_restart(&mut self, key: SessionKey, generation: Generation) {
         let _ = self.transition(key, generation, &Event::RestartTimeout, None);
     }
 
-    pub fn lifecycle(&self, key: SessionKey) -> Option<Lifecycle> {
-        self.state
-            .borrow()
-            .session(key)
-            .map(|session| session.lifecycle.clone())
+    pub fn lifecycle(&self, key: SessionKey) -> Option<&Lifecycle> {
+        self.slot(key).map(|slot| &slot.lifecycle)
     }
 
     #[cfg(test)]
-    pub fn set_session_running(&self, key: SessionKey) -> bool {
+    pub fn set_session_running(&mut self, key: SessionKey) -> bool {
         let generation = self.runtime_generation(key).unwrap_or_default();
         self.spawned(key, generation)
     }
 
     /// Test shorthand for the transitions the old state setter covered.
     #[cfg(test)]
-    pub fn set_session_state(&self, key: SessionKey, state: SessionState) -> bool {
+    pub fn set_session_state(&mut self, key: SessionKey, state: SessionState) -> bool {
         let generation = self.runtime_generation(key).unwrap_or_default();
         match state {
             SessionState::Idle => self.ready(key, generation),
@@ -273,51 +399,58 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn set_session_stopped(&self, key: SessionKey) {
+    pub fn set_session_stopped(&mut self, key: SessionKey) {
         let generation = self.runtime_generation(key).unwrap_or_default();
         let _ = self.begin_stop(key, generation, false);
         self.exited(key, generation, "stopped");
     }
 
     #[cfg(test)]
-    pub fn set_session_failed(&self, key: SessionKey) {
+    pub fn set_session_failed(&mut self, key: SessionKey) {
         let generation = self.runtime_generation(key).unwrap_or_default();
         self.fail_session(key, generation, "test", "test failure");
+    }
+
+    #[cfg(test)]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[cfg(test)]
+    pub fn changed_at(&self, key: SessionKey) -> Option<u64> {
+        self.slot(key).map(|slot| slot.changed_at)
     }
 
     /// Apply one lifecycle event and carry out its effects. Nothing changes
     /// when the lifecycle refuses the event. `detail` names the error code and
     /// message for an execution this event terminalizes.
     fn transition(
-        &self,
+        &mut self,
         key: SessionKey,
         generation: Generation,
         event: &Event<'_>,
         detail: Option<(&str, &str)>,
     ) -> Result<(), Refusal> {
-        let records = {
-            let mut state = self.state.borrow_mut();
-            let key = state.ids.current(key);
-            let Some(session) = state.sessions.get_mut(&key) else {
-                return Err(Refusal::Stale);
-            };
-            let effects = session.lifecycle.apply(generation, event)?;
-            session.meta.updated_at_ms = now_ms();
-            let mut records = Vec::new();
-            for effect in effects {
-                match effect {
-                    Effect::Record { kind, turn_id } => records.push((kind, turn_id)),
-                    Effect::CloseRequests => close_requests(&mut state, key),
-                    Effect::EndTurn {
-                        turn_id,
-                        outcome,
-                        reason,
-                    } => end_turn(&mut state, &turn_id, outcome, reason, detail),
-                }
-            }
-            enforce_result_retention(&mut state, key);
-            records
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return Err(Refusal::Stale);
         };
+        let effects = slot.lifecycle.apply(generation, event)?;
+        slot.meta.updated_at_ms = now_ms();
+        self.changed(key);
+        let mut records = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Record { kind, turn_id } => records.push((kind, turn_id)),
+                Effect::CloseRequests => self.close_requests(key),
+                Effect::EndTurn {
+                    turn_id,
+                    outcome,
+                    reason,
+                } => self.end_turn(&turn_id, outcome, reason, detail),
+            }
+        }
+        self.enforce_result_retention(key);
         for (kind, turn_id) in records {
             self.record_event(Some(key), turn_id.as_deref(), kind);
         }
@@ -328,29 +461,23 @@ impl Store {
     /// execution sequence decides ownership, so the current generation is
     /// used: a turn of a replaced generation never matches the active one.
     fn transition_turn(
-        &self,
+        &mut self,
         turn_id: &str,
         event: impl FnOnce(i64) -> Event<'static>,
         detail: Option<(&str, &str)>,
     ) -> Result<(), Refusal> {
-        let (key, generation, seq) = {
-            let state = self.state.borrow();
-            let turn = state.turns.get(turn_id).ok_or(Refusal::Stale)?;
-            let session = state.session(turn.session).ok_or(Refusal::Stale)?;
-            (
-                turn.session,
-                session.lifecycle.generation(),
-                turn.execution_seq,
-            )
-        };
+        let turn = self.turns.get(turn_id).ok_or(Refusal::Stale)?;
+        let slot = self.slot(turn.session).ok_or(Refusal::Stale)?;
+        let (key, generation, seq) = (
+            turn.session,
+            slot.lifecycle.generation(),
+            turn.execution_seq,
+        );
         self.transition(key, generation, &event(seq), detail)
     }
 
     pub fn runtime_generation(&self, key: SessionKey) -> Option<u64> {
-        self.state
-            .borrow()
-            .session(key)
-            .map(|session| session.lifecycle.generation())
+        self.slot(key).map(|slot| slot.lifecycle.generation())
     }
 
     pub fn runtime_generation_is_current(&self, key: SessionKey, generation: u64) -> bool {
@@ -362,29 +489,26 @@ impl Store {
     /// refused, and so is one across a rotation: it would resume the
     /// provider conversation the Session rotated away from.
     pub fn begin_session_restart(
-        &self,
+        &mut self,
         key: SessionKey,
         expected_generation: u64,
         expected_id: &str,
     ) -> Result<bool> {
-        {
-            let state = self.state.borrow();
-            let key = state.ids.current(key);
-            let Some(session) = state
-                .sessions
-                .get(&key)
-                .filter(|session| session.meta.id == expected_id)
-            else {
-                return Ok(false);
-            };
-            let alias = &session.meta.alias;
-            if state.sessions.iter().any(|(candidate_key, candidate)| {
-                *candidate_key != key
-                    && candidate.meta.alias == *alias
-                    && !candidate.state().is_terminal()
-            }) {
-                fail!(AliasInUse, "active session alias already exists");
-            }
+        let key = self.ids.current(key);
+        let Some(slot) = self
+            .slots
+            .get(&key)
+            .filter(|slot| slot.meta.id == expected_id)
+        else {
+            return Ok(false);
+        };
+        let alias = &slot.meta.alias;
+        if self.slots.iter().any(|(candidate_key, candidate)| {
+            *candidate_key != key
+                && candidate.meta.alias == *alias
+                && !candidate.state().is_terminal()
+        }) {
+            fail!(AliasInUse, "active session alias already exists");
         }
         Ok(self
             .transition(key, expected_generation, &Event::Restart, None)
@@ -393,118 +517,121 @@ impl Store {
 
     /// Launch the replacement under the next generation once the old process
     /// is gone.
-    pub fn start_restarted_session(&self, key: SessionKey, generation: Generation) -> bool {
+    pub fn start_restarted_session(&mut self, key: SessionKey, generation: Generation) -> bool {
         self.transition(key, generation, &Event::RestartLaunch, None)
             .is_ok()
     }
 
     /// Keep the diagnostics of a launch that failed, only while that launch's
     /// generation still owns the Session.
-    pub fn set_launch_failure(&self, key: SessionKey, generation: Generation, failure: Value) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key)
-            && session.lifecycle.generation() == generation
+    pub fn set_launch_failure(&mut self, key: SessionKey, generation: Generation, failure: Value) {
+        if let Some(slot) = self.slot_mut(key)
+            && slot.lifecycle.generation() == generation
         {
-            session.launch_failure = Some(failure);
+            slot.launch_failure = Some(failure);
         }
     }
 
-    pub fn launch_failure(&self, key: SessionKey) -> Option<Value> {
-        self.state
-            .borrow()
-            .session(key)
-            .and_then(|session| session.launch_failure.clone())
+    pub fn launch_failure(&self, key: SessionKey) -> Option<&Value> {
+        self.slot(key).and_then(|slot| slot.launch_failure.as_ref())
     }
 
-    /// Note that the provider emitted something, for `quiet_for_ms`.
-    pub fn touch_provider(&self, key: SessionKey) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.last_provider_event_ms = Some(now_ms());
+    /// Note that the provider emitted something, for `quiet_for_ms`. Not an
+    /// observable change: waiters must not wake for it.
+    pub fn touch_provider(&mut self, key: SessionKey) {
+        if let Some(slot) = self.slot_mut(key) {
+            slot.last_provider_event_ms = Some(now_ms());
         }
     }
 
     pub fn last_provider_event_ms(&self, key: SessionKey) -> Option<i64> {
-        self.state
-            .borrow()
-            .session(key)
-            .and_then(|session| session.last_provider_event_ms)
+        self.slot(key).and_then(|slot| slot.last_provider_event_ms)
+    }
+
+    /// Change one piece of the Session's metadata, noting the change only
+    /// when the value differs. Returns whether it did.
+    fn set_meta<T: PartialEq>(
+        &mut self,
+        key: SessionKey,
+        field: impl FnOnce(&mut SessionMeta) -> &mut T,
+        value: T,
+    ) -> bool {
+        let Some(slot) = self.slot_mut(key) else {
+            return false;
+        };
+        let current = field(&mut slot.meta);
+        if *current == value {
+            return false;
+        }
+        *current = value;
+        self.changed(key);
+        true
     }
 
     /// Record the mode the provider says it runs, when it differs from the
     /// one the Session asked for.
     pub fn set_effective_approvals(
-        &self,
+        &mut self,
         key: SessionKey,
         effective: ApprovalsMode,
         reason: &str,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let Some(session) = state.session_mut(key) else {
+        let Some(slot) = self.slot_mut(key) else {
             return false;
         };
-        let approvals = &mut session.meta.approvals;
+        let approvals = &mut slot.meta.approvals;
         if approvals.effective == effective {
             return false;
         }
         approvals.effective = effective;
         approvals.reason = (effective != approvals.requested).then(|| reason.to_owned());
-        session.meta.updated_at_ms = now_ms();
+        slot.meta.updated_at_ms = now_ms();
+        self.changed(key);
         true
     }
 
     /// Returns whether the reported authentication is new information.
-    pub fn set_auth(&self, key: SessionKey, auth: Auth) -> bool {
-        let mut state = self.state.borrow_mut();
-        let Some(session) = state.session_mut(key) else {
-            return false;
-        };
-        let changed = session.meta.auth != Some(auth);
-        session.meta.auth = Some(auth);
-        changed
+    pub fn set_auth(&mut self, key: SessionKey, auth: Auth) -> bool {
+        self.set_meta(key, |meta| &mut meta.auth, Some(auth))
     }
 
-    pub fn set_auth_env(&self, key: SessionKey, names: Vec<String>) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.auth_env = names;
-        }
+    pub fn set_auth_env(&mut self, key: SessionKey, names: Vec<String>) {
+        self.set_meta(key, |meta| &mut meta.auth_env, names);
     }
 
-    pub fn set_home(&self, key: SessionKey, home: Option<String>) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.home = home;
-        }
+    pub fn set_home(&mut self, key: SessionKey, home: Option<String>) {
+        self.set_meta(key, |meta| &mut meta.home, home);
     }
 
-    pub fn set_harness_spec(&self, key: SessionKey, spec: Option<crate::protocol::HarnessSpec>) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.harness_spec = spec;
-        }
+    pub fn set_harness_spec(
+        &mut self,
+        key: SessionKey,
+        spec: Option<crate::protocol::HarnessSpec>,
+    ) {
+        self.set_meta(key, |meta| &mut meta.harness_spec, spec);
     }
 
-    pub fn set_agent_info(&self, key: SessionKey, info: Option<Value>) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.agent_info = info;
-        }
+    pub fn set_agent_info(&mut self, key: SessionKey, info: Option<Value>) {
+        self.set_meta(key, |meta| &mut meta.agent_info, info);
     }
 
-    pub fn set_resolved_model(&self, key: SessionKey, model: &str) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.resolved_model = Some(model.to_owned());
-        }
+    pub fn set_resolved_model(&mut self, key: SessionKey, model: &str) {
+        self.set_meta(key, |meta| &mut meta.resolved_model, Some(model.to_owned()));
     }
 
     /// Replace the launch selection a restart or resume reuses.
-    pub fn set_requested_approvals(&self, key: SessionKey, requested: ApprovalsMode) {
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.meta.approvals = Approvals::new(requested);
-        }
+    pub fn set_requested_approvals(&mut self, key: SessionKey, requested: ApprovalsMode) {
+        self.set_meta(key, |meta| &mut meta.approvals, Approvals::new(requested));
     }
 
     // A published result never changes. Reports that arrive after an
     // execution became terminal (late usage, late denials, a late start
-    // acknowledgement for a canceled execution) are not applied to it.
+    // acknowledgement for a canceled execution) are not applied to it. An
+    // execution's usage and denials are published with its result, so
+    // recording them early is not an observable change.
 
-    pub fn set_turn_usage(&self, id: &str, usage: Value) {
-        if let Some(turn) = self.state.borrow_mut().turns.get_mut(id)
+    pub fn set_turn_usage(&mut self, id: &str, usage: Value) {
+        if let Some(turn) = self.turns.get_mut(id)
             && !turn.state.is_terminal()
         {
             turn.usage = Some(usage);
@@ -512,8 +639,8 @@ impl Store {
     }
 
     /// Raise an execution's denial count to what the provider itself counted.
-    pub fn raise_denied_requests(&self, id: &str, count: u32) {
-        if let Some(turn) = self.state.borrow_mut().turns.get_mut(id)
+    pub fn raise_denied_requests(&mut self, id: &str, count: u32) {
+        if let Some(turn) = self.turns.get_mut(id)
             && !turn.state.is_terminal()
         {
             turn.provider_denials = turn.provider_denials.max(count);
@@ -522,83 +649,86 @@ impl Store {
                 .max(turn.recorded_denials.max(turn.provider_denials));
         }
     }
-}
 
-/// Evict the oldest retained results once a Session exceeds either bound.
-/// Eviction is recorded so a cursor that predates it reports a gap instead of
-/// silently skipping a result.
-fn enforce_result_retention(state: &mut MemoryState, key: SessionKey) {
-    let mut terminal = state
-        .turns
-        .values()
-        .filter(|turn| state.owns(key, turn) && turn.state.is_terminal())
-        .map(|turn| {
-            (
-                turn.execution_seq,
-                turn.id.clone(),
-                turn.final_message.as_ref().map_or(0, String::len),
-            )
-        })
-        .collect::<Vec<_>>();
-    terminal.sort_by_key(|(seq, _, _)| *seq);
-    let mut bytes = terminal.iter().map(|(_, _, len)| *len).sum::<usize>();
-    let mut index = 0;
-    while index + 1 < terminal.len()
-        && (terminal.len() - index > RESULT_RETENTION || bytes > RESULT_BODY_RETENTION)
-    {
-        let (seq, id, len) = &terminal[index];
-        state.turns.remove(id);
-        bytes = bytes.saturating_sub(*len);
-        let floor = state.evicted_result_seq.entry(key).or_default();
-        *floor = (*floor).max(*seq);
-        index += 1;
+    /// Evict the oldest retained results once a Session exceeds either bound.
+    /// Eviction is recorded so a cursor that predates it reports a gap instead
+    /// of silently skipping a result.
+    fn enforce_result_retention(&mut self, key: SessionKey) {
+        let mut terminal = self
+            .turns
+            .values()
+            .filter(|turn| self.owns(key, turn) && turn.state.is_terminal())
+            .map(|turn| {
+                (
+                    turn.execution_seq,
+                    turn.id.clone(),
+                    turn.final_message.as_ref().map_or(0, String::len),
+                )
+            })
+            .collect::<Vec<_>>();
+        terminal.sort_by_key(|(seq, _, _)| *seq);
+        let mut bytes = terminal.iter().map(|(_, _, len)| *len).sum::<usize>();
+        let mut index = 0;
+        while index + 1 < terminal.len()
+            && (terminal.len() - index > RESULT_RETENTION || bytes > RESULT_BODY_RETENTION)
+        {
+            let (seq, id, len) = &terminal[index];
+            self.turns.remove(id);
+            bytes = bytes.saturating_sub(*len);
+            let floor = self.evicted_result_seq.entry(key).or_default();
+            *floor = (*floor).max(*seq);
+            index += 1;
+        }
+        if index > 0 {
+            self.changed(key);
+        }
     }
-}
 
-fn close_requests(state: &mut MemoryState, key: SessionKey) {
-    if let Some(table) = state.requests.get_mut(&key) {
-        table.cancel(None);
+    fn close_requests(&mut self, key: SessionKey) {
+        if let Some(table) = self.requests.get_mut(&key) {
+            table.cancel(None);
+        }
     }
-}
 
-/// Give an execution whose process is going away its terminal result.
-fn end_turn(
-    state: &mut MemoryState,
-    turn_id: &str,
-    outcome: RunOutcome,
-    reason: &str,
-    detail: Option<(&str, &str)>,
-) {
-    let Some(turn) = state.turns.get_mut(turn_id) else {
-        return;
-    };
-    // A published result never changes: a canceled execution stays
-    // canceled even if its provider fails afterwards.
-    if !turn.state.is_active() {
-        return;
+    /// Give an execution whose process is going away its terminal result.
+    fn end_turn(
+        &mut self,
+        turn_id: &str,
+        outcome: RunOutcome,
+        reason: &str,
+        detail: Option<(&str, &str)>,
+    ) {
+        let Some(turn) = self.turns.get_mut(turn_id) else {
+            return;
+        };
+        // A published result never changes: a canceled execution stays
+        // canceled even if its provider fails afterwards.
+        if !turn.state.is_active() {
+            return;
+        }
+        let (code, message) = detail.unwrap_or(match reason {
+            "session_restarted" => (
+                "interrupted",
+                "session restarted before execution completed",
+            ),
+            "session_stopped" => ("interrupted", "session stopped before execution completed"),
+            "provider_exited" => (
+                "provider_exited",
+                "the provider process exited before execution completed",
+            ),
+            _ => (
+                "provider_error",
+                "the provider failed before execution completed",
+            ),
+        });
+        turn.state = match outcome {
+            RunOutcome::Completed => TurnState::Completed,
+            RunOutcome::Failed => TurnState::Failed,
+            RunOutcome::Interrupted => TurnState::Interrupted,
+        };
+        turn.error = Some(json!({"code": code, "message": message}));
+        turn.completed_at_ms = Some(now_ms());
     }
-    let (code, message) = detail.unwrap_or(match reason {
-        "session_restarted" => (
-            "interrupted",
-            "session restarted before execution completed",
-        ),
-        "session_stopped" => ("interrupted", "session stopped before execution completed"),
-        "provider_exited" => (
-            "provider_exited",
-            "the provider process exited before execution completed",
-        ),
-        _ => (
-            "provider_error",
-            "the provider failed before execution completed",
-        ),
-    });
-    turn.state = match outcome {
-        RunOutcome::Completed => TurnState::Completed,
-        RunOutcome::Failed => TurnState::Failed,
-        RunOutcome::Interrupted => TurnState::Interrupted,
-    };
-    turn.error = Some(json!({"code": code, "message": message}));
-    turn.completed_at_ms = Some(now_ms());
 }
 
 pub fn now_ms() -> i64 {

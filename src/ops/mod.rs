@@ -19,12 +19,12 @@ use crate::providers::AgentRuntime;
 use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
-use crate::state::{SessionKey, Store, now_ms};
+use crate::state::{SessionKey, State, now_ms};
 
 impl Daemon {
-    fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Result<Value> {
-        let store = self.lock_store()?;
-        Ok(public_session_locked(&store, key, session))
+    fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Value {
+        self.hub
+            .with(|state| public_session_locked(state, key, session))
     }
 
     fn answer_pending_acp_permissions(
@@ -35,9 +35,8 @@ impl Daemon {
         let AgentRuntime::Acp { control, .. } = runtime else {
             return Ok(());
         };
-        let permissions = {
-            let store = self.lock_store()?;
-            store
+        let permissions = self.hub.with(|state| {
+            state
                 .pending_requests(key)
                 .into_iter()
                 .filter(|request| {
@@ -47,7 +46,7 @@ impl Daemon {
                     )
                 })
                 .collect::<Vec<_>>()
-        };
+        });
         for permission in permissions {
             control
                 .respond_server_request(
@@ -71,8 +70,8 @@ impl Daemon {
         self.answer_pending_acp_permissions(key, &runtime)?;
         // Stop the generation this request found; a restart in between owns
         // the Session now. A stop already in progress can still be forced.
-        self.lock_store()?
-            .begin_stop(key, runtime.generation(), force)
+        self.hub
+            .with(|state| state.begin_stop(key, runtime.generation(), force))
             .map_err(|refusal| refusal.into_error(&session.id))?;
         if force {
             runtime.force_stop();
@@ -129,17 +128,21 @@ impl Daemon {
 
     pub(crate) fn read_session(&self, params: &Value) -> Result<Value> {
         let (key, session) = self.resolve_session(params_string(params, "session")?)?;
-        let store = self.lock_store()?;
-        let latest = store.latest_turn(key);
-        // A running execution must not hide the answer to the previous one.
-        let result = store.latest_terminal_turn(key);
-        let launch_failure = (session.state == SessionState::Failed)
-            .then(|| store.launch_failure(key))
-            .flatten();
-        let requests = store.pending_requests(key);
-        let published = store.is_published(key);
-        let public = public_session_locked(&store, key, &session);
-        drop(store);
+        let (latest_seq, result, launch_failure, requests, published, public) =
+            self.hub.with(|state| {
+                (
+                    state.latest_turn(key).map(|turn| turn.execution_seq),
+                    // A running execution must not hide the answer to the
+                    // previous one.
+                    state.latest_terminal_turn(key).cloned(),
+                    (session.state == SessionState::Failed)
+                        .then(|| state.launch_failure(key).cloned())
+                        .flatten(),
+                    state.pending_requests(key),
+                    state.is_published(key),
+                    public_session_locked(state, key, &session),
+                )
+            });
         let mut value = json!({
             "session": public,
             "requests": requests
@@ -148,7 +151,7 @@ impl Daemon {
                 .map(crate::requests::RequestRecord::public)
                 .collect::<Vec<_>>(),
             "result": result.as_ref().map(public_result),
-            "execution_seq": latest.as_ref().map(|turn| turn.execution_seq),
+            "execution_seq": latest_seq,
         });
         if published && provider_id_from_session(&session).is_some() {
             value["resume_command"] = json!(resume_command(&session));
@@ -314,7 +317,7 @@ fn clamp_busy_metrics(busy_for_ms: u64, last_event_age_ms: Option<u64>) -> BusyM
     }
 }
 
-fn busy_metrics(store: &Store, key: SessionKey, session: &SessionRecord) -> Option<BusyMetrics> {
+fn busy_metrics(state: &State, key: SessionKey, session: &SessionRecord) -> Option<BusyMetrics> {
     if session.state != SessionState::Busy {
         return None;
     }
@@ -326,23 +329,22 @@ fn busy_metrics(store: &Store, key: SessionKey, session: &SessionRecord) -> Opti
     let busy_for_ms = session
         .active_turn_id
         .as_deref()
-        .and_then(|turn_id| store.get_turn(turn_id))
+        .and_then(|turn_id| state.get_turn(turn_id))
         .map_or(0, |turn| age(turn.created_at_ms));
     Some(clamp_busy_metrics(
         busy_for_ms,
-        store.last_provider_event_ms(key).map(age),
+        state.last_provider_event_ms(key).map(age),
     ))
 }
 
-/// Build the public snapshot from an already-held store guard. The store
-/// mutex is not reentrant, so composite readers that take one cut under the
-/// lock use this directly.
+/// Build the public snapshot inside a critical section the caller already
+/// holds, so a composite reader takes one cut.
 pub(crate) fn public_session_locked(
-    store: &Store,
+    state: &State,
     key: SessionKey,
     session: &SessionRecord,
 ) -> Value {
-    public_session_with_metrics(session, busy_metrics(store, key, session))
+    public_session_with_metrics(session, busy_metrics(state, key, session))
 }
 
 #[cfg(test)]
@@ -492,7 +494,7 @@ mod tests {
 
     #[test]
     fn busy_public_session_exposes_bounded_diagnostic_ages() {
-        let store = ready_store("codex");
+        let mut store = ready_store("codex");
         store
             .insert_turn("turn_busy", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -547,7 +549,7 @@ mod tests {
 
     #[test]
     fn public_result_exposes_sequence_but_not_internal_turn_identity() {
-        let store = ready_store("codex");
+        let mut store = ready_store("codex");
         let turn = store
             .insert_turn("turn_private", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -564,7 +566,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
         );
         let value = public_result(
-            &store
+            store
                 .get_turn("turn_private")
                 .unwrap_or_else(|| panic!("turn missing")),
         );
@@ -576,7 +578,7 @@ mod tests {
 
     #[test]
     fn restart_interrupt_result_uses_a_structured_error_object() {
-        let store = ready_store("codex");
+        let mut store = ready_store("codex");
         store
             .insert_turn("turn_restart", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -592,7 +594,7 @@ mod tests {
             .get_turn("turn_restart")
             .unwrap_or_else(|| panic!("interrupted turn missing"));
         assert_eq!(
-            public_result(&turn)["error"],
+            public_result(turn)["error"],
             json!({
                 "code": "interrupted",
                 "message": "session restarted before execution completed"
@@ -602,7 +604,7 @@ mod tests {
 
     #[test]
     fn session_home_appears_in_public_snapshot_and_resume_command() {
-        let codex_store = ready_store("codex");
+        let mut codex_store = ready_store("codex");
         codex_store.set_home(
             codex_store.key("codex:thread-1"),
             Some("/Users/tester/.codex-pfn".to_owned()),
@@ -616,7 +618,7 @@ mod tests {
             Some("CODEX_HOME=/Users/tester/.codex-pfn codex resume thread-1")
         );
 
-        let claude_store = ready_store("claude");
+        let mut claude_store = ready_store("claude");
         claude_store.set_home(
             claude_store.key("claude:thread-1"),
             Some("/Users/tester/My Claude".to_owned()),

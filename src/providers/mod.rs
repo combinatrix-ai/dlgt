@@ -18,7 +18,7 @@ use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
 use crate::server::SessionMap;
-use crate::state::{BindError, SessionKey, Store};
+use crate::state::{BindError, Hub, SessionKey};
 
 /// The provider process behind one Session and its structured channel.
 pub(crate) enum AgentRuntime {
@@ -172,33 +172,33 @@ impl std::error::Error for PublishError {}
 /// launch that resumes a retained Session continues under the retained key,
 /// and its runtime moves there with it.
 pub(crate) fn publish_session_id(
-    store: &Mutex<Store>,
+    hub: &Hub,
     sessions: &SessionMap,
     key: SessionKey,
     generation: u64,
     id: &str,
 ) -> std::result::Result<SessionKey, PublishError> {
-    let store = store
-        .lock()
-        .map_err(|_| PublishError::Lock(anyhow!("session store lock poisoned")))?;
-    let launch = store.current_key(key);
-    let continued = store
-        .bind_session_id(key, generation, id)
-        .map_err(|error| match error {
-            BindError::Stale(message) => PublishError::Stale(message),
-            BindError::Conflict(message) => PublishError::Conflict(message),
-        })?;
-    let replaced = if continued == launch {
-        None
-    } else {
-        let mut sessions = sessions
-            .write()
-            .map_err(|_| PublishError::Lock(anyhow!("session map lock poisoned")))?;
-        sessions
-            .remove(&launch)
-            .and_then(|runtime| sessions.insert(continued, runtime))
-    };
-    drop(store);
+    let (continued, replaced) = hub.with(|state| {
+        let launch = state.current_key(key);
+        let continued =
+            state
+                .bind_session_id(key, generation, id)
+                .map_err(|error| match error {
+                    BindError::Stale(message) => PublishError::Stale(message),
+                    BindError::Conflict(message) => PublishError::Conflict(message),
+                })?;
+        let replaced = if continued == launch {
+            None
+        } else {
+            let mut sessions = sessions
+                .write()
+                .map_err(|_| PublishError::Lock(anyhow!("session map lock poisoned")))?;
+            sessions
+                .remove(&launch)
+                .and_then(|runtime| sessions.insert(continued, runtime))
+        };
+        Ok((continued, replaced))
+    })?;
     // The last handle to a runtime stops its process group and writes to the
     // reaper as it drops, which must not happen under either lock.
     drop(replaced);
@@ -238,19 +238,18 @@ pub(crate) fn sanitize_message(message: &str) -> String {
 /// Record that a Session's provider process is gone. An exit nobody asked
 /// for fails the Session and whatever it was executing.
 fn record_session_exit(
-    store: &Mutex<Store>,
+    hub: &Hub,
     sessions: &SessionMap,
     key: SessionKey,
     runtime_generation: u64,
     reason: &str,
     detail: Option<&str>,
 ) {
-    let mut key = key;
-    if let Ok(store) = store.lock() {
-        key = store.current_key(key);
+    let key = hub.with(|state| {
+        let key = state.current_key(key);
         // An exit is a crash only while this generation still expected to
         // run; stop and restart own the exits they cause.
-        let crashed = store.lifecycle(key).is_some_and(|lifecycle| {
+        let crashed = state.lifecycle(key).is_some_and(|lifecycle| {
             lifecycle.generation() == runtime_generation
                 && matches!(
                     lifecycle.phase(),
@@ -259,7 +258,7 @@ fn record_session_exit(
         });
         if crashed {
             let detail = detail.filter(|detail| !detail.is_empty());
-            store.append_message(
+            state.append_message(
                 key,
                 MessageBody::notice(&detail.map_or_else(
                     || reason.to_owned(),
@@ -267,8 +266,9 @@ fn record_session_exit(
                 )),
             );
         }
-        store.exited(key, runtime_generation, reason);
-    }
+        state.exited(key, runtime_generation, reason);
+        key
+    });
     if let Ok(mut sessions) = sessions.write()
         && sessions
             .get(&key)

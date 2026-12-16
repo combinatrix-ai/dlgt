@@ -4,7 +4,7 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{MemoryState, Store, StoredSession, now_ms};
+use super::{SessionSlot, State, now_ms};
 use crate::lifecycle::{Generation, Phase};
 use crate::protocol::SessionRecord;
 
@@ -73,14 +73,14 @@ impl IdIndex {
     }
 }
 
-impl MemoryState {
+impl State {
     /// The Session whose current public ID is `id`.
-    fn holder(&self, id: &str) -> Option<(SessionKey, &StoredSession)> {
+    fn holder(&self, id: &str) -> Option<(SessionKey, &SessionSlot)> {
         let key = self.ids.get(id)?;
-        self.sessions
+        self.slots
             .get(&key)
-            .filter(|session| session.meta.id == id)
-            .map(|session| (key, session))
+            .filter(|slot| slot.meta.id == id)
+            .map(|slot| (key, slot))
     }
 
     /// A new key for a Session that starts out named `id`.
@@ -90,9 +90,7 @@ impl MemoryState {
         }
         Ok(self.ids.issue(id))
     }
-}
 
-impl Store {
     /// Publish `id` for the Session `key` names while `generation` still owns
     /// a bindable phase (`Starting`, `Idle`, or `Active`): a late rotation
     /// from a replaced, restarting, stopping, or ended process must not rename
@@ -103,35 +101,37 @@ impl Store {
     /// messages, results, and creation time. Returns the key the Session
     /// continues under.
     pub fn bind_session_id(
-        &self,
+        &mut self,
         key: SessionKey,
         generation: Generation,
         id: &str,
     ) -> std::result::Result<SessionKey, BindError> {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        let Some(session) = state.sessions.get(&key) else {
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
             return Err(BindError::Stale("session not found".to_owned()));
         };
         let bindable = matches!(
-            session.lifecycle.phase(),
+            slot.lifecycle.phase(),
             Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
         );
-        if session.lifecycle.generation() != generation || !bindable {
+        if slot.lifecycle.generation() != generation || !bindable {
             return Err(BindError::Stale(format!(
                 "Session {} was replaced or ended before its provider ID rotated",
-                session.meta.id
+                slot.meta.id
             )));
         }
-        if session.meta.id == id {
-            if let Some(session) = state.sessions.get_mut(&key) {
-                session.published = true;
+        if slot.meta.id == id {
+            if !slot.published {
+                if let Some(slot) = self.slots.get_mut(&key) {
+                    slot.published = true;
+                }
+                self.changed(key);
             }
             return Ok(key);
         }
-        let unpublished = !session.published;
-        let previous_id = session.meta.id.clone();
-        if state
+        let unpublished = !slot.published;
+        let previous_id = slot.meta.id.clone();
+        if self
             .provider_reservations
             .get(id)
             .is_some_and(|&owner| owner != key)
@@ -140,12 +140,12 @@ impl Store {
                 "provider conversation is already reserved: {id}"
             )));
         }
-        let retained = match state.ids.get(id) {
-            Some(named) if named != key => match state.holder(id) {
+        let retained = match self.ids.get(id) {
+            Some(named) if named != key => match self.holder(id) {
                 Some((retained, holder))
                     if unpublished
                         && holder.state().is_terminal()
-                        && state.provider_reservations.get(id) == Some(&key) =>
+                        && self.provider_reservations.get(id) == Some(&key) =>
                 {
                     Some(retained)
                 }
@@ -161,72 +161,67 @@ impl Store {
             if unpublished {
                 // Drop the temporary launch ID once published so it stops
                 // resolving, while keeping every published ID append-only.
-                state.ids.ids.remove(&previous_id);
+                self.ids.ids.remove(&previous_id);
             }
-            state.ids.ids.insert(id.to_owned(), key);
-            if let Some(session) = state.sessions.get_mut(&key) {
-                id.clone_into(&mut session.meta.id);
-                session.published = true;
-                session.meta.updated_at_ms = now_ms();
+            self.ids.ids.insert(id.to_owned(), key);
+            if let Some(slot) = self.slots.get_mut(&key) {
+                id.clone_into(&mut slot.meta.id);
+                slot.published = true;
+                slot.meta.updated_at_ms = now_ms();
             }
+            self.changed(key);
             return Ok(key);
         };
-        let (Some(mut launch), Some(previous)) = (
-            state.sessions.remove(&key),
-            state.sessions.remove(&retained),
-        ) else {
+        let (Some(mut launch), Some(previous)) =
+            (self.slots.remove(&key), self.slots.remove(&retained))
+        else {
             return Err(BindError::Stale("session not found".to_owned()));
         };
-        state.ids.ids.remove(&previous_id);
+        self.ids.ids.remove(&previous_id);
         id.clone_into(&mut launch.meta.id);
         launch.published = true;
         launch.meta.created_at_ms = launch.meta.created_at_ms.min(previous.meta.created_at_ms);
         launch.meta.updated_at_ms = now_ms();
-        state.sessions.insert(retained, launch);
-        if let Some(launched) = state.messages.remove(&key) {
-            state.messages.entry(retained).or_default().absorb(launched);
+        self.slots.insert(retained, launch);
+        if let Some(launched) = self.messages.remove(&key) {
+            self.messages.entry(retained).or_default().absorb(launched);
         }
-        state.requests.remove(&key);
-        state.cursors.forget(key);
-        state.evicted_result_seq.remove(&key);
-        state.ids.resumed.insert(key, retained);
+        self.requests.remove(&key);
+        self.cursors.forget(key);
+        self.evicted_result_seq.remove(&key);
+        self.ids.resumed.insert(key, retained);
+        self.changed(retained);
         Ok(retained)
     }
 
     /// Whether `key` has bound a public provider-qualified Session ID.
     pub fn is_published(&self, key: SessionKey) -> bool {
-        self.state
-            .borrow()
-            .session(key)
-            .is_some_and(|session| session.published)
+        self.slot(key).is_some_and(|slot| slot.published)
     }
 
     /// The key the Session `key` continues under.
     pub fn current_key(&self, key: SessionKey) -> SessionKey {
-        self.state.borrow().ids.current(key)
+        self.ids.current(key)
     }
 
     /// Reserve a provider conversation before launching a replacement runtime.
     /// This closes the check/launch race between concurrent `--resume` calls.
-    pub fn reserve_provider_session(&self, provider_ref: &str, launch: SessionKey) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state.provider_reservations.contains_key(provider_ref)
-            || state
+    pub fn reserve_provider_session(&mut self, provider_ref: &str, launch: SessionKey) -> bool {
+        if self.provider_reservations.contains_key(provider_ref)
+            || self
                 .holder(provider_ref)
-                .is_some_and(|(_, session)| !session.state().is_terminal())
+                .is_some_and(|(_, slot)| !slot.state().is_terminal())
         {
             return false;
         }
-        state
-            .provider_reservations
+        self.provider_reservations
             .insert(provider_ref.to_owned(), launch);
         true
     }
 
-    pub fn release_provider_session(&self, provider_ref: &str, launch: SessionKey) {
-        let mut state = self.state.borrow_mut();
-        if state.provider_reservations.get(provider_ref) == Some(&launch) {
-            state.provider_reservations.remove(provider_ref);
+    pub fn release_provider_session(&mut self, provider_ref: &str, launch: SessionKey) {
+        if self.provider_reservations.get(provider_ref) == Some(&launch) {
+            self.provider_reservations.remove(provider_ref);
         }
     }
 
@@ -235,30 +230,22 @@ impl Store {
     /// until it binds a public ID, because launch IDs are never published.
     /// An alias names a launch only once it has bound its public ID.
     pub fn resolve(&self, selector: &str) -> Option<SessionKey> {
-        let state = self.state.borrow();
-        if let Some(key) = state.ids.get(selector)
-            && state.sessions.contains_key(&key)
+        if let Some(key) = self.ids.get(selector)
+            && self.slots.contains_key(&key)
         {
             return Some(key);
         }
-        state
-            .sessions
+        self.slots
             .iter()
-            .filter(|(_, session)| {
-                session.published
-                    && session.meta.alias == selector
-                    && !session.state().is_terminal()
+            .filter(|(_, slot)| {
+                slot.published && slot.meta.alias == selector && !slot.state().is_terminal()
             })
-            .max_by_key(|(_, session)| session.meta.created_at_ms)
+            .max_by_key(|(_, slot)| slot.meta.created_at_ms)
             .map(|(&key, _)| key)
     }
 
     pub fn session(&self, key: SessionKey) -> Option<SessionRecord> {
-        let state = self.state.borrow();
-        state
-            .sessions
-            .get(&state.ids.current(key))
-            .map(StoredSession::record)
+        self.slot(key).map(SessionSlot::record)
     }
 
     #[cfg(test)]
@@ -275,11 +262,9 @@ impl Store {
 
     pub fn list_sessions(&self) -> Vec<(SessionKey, SessionRecord)> {
         let mut sessions = self
-            .state
-            .borrow()
-            .sessions
+            .slots
             .iter()
-            .map(|(&key, session)| (key, session.record()))
+            .map(|(&key, slot)| (key, slot.record()))
             .collect::<Vec<_>>();
         sessions.sort_by_key(|(_, session)| std::cmp::Reverse(session.created_at_ms));
         sessions

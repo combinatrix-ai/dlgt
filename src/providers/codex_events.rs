@@ -12,7 +12,7 @@ use crate::protocol::{SessionRecord, SessionState, TurnState};
 use crate::providers::claude::{brief, input_summary};
 use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::{SessionKey, Store};
+use crate::state::{SessionKey, State};
 
 /// What dlgt remembers about thread items, so a later approval request or
 /// completion can say which tool it is about.
@@ -238,16 +238,16 @@ fn review_action(action: &Value) -> (&'static str, String) {
     }
 }
 
-fn notice(store: &Store, key: SessionKey, text: Option<&Value>) {
+fn notice(state: &mut State, key: SessionKey, text: Option<&Value>) {
     if let Some(text) = text.and_then(Value::as_str).filter(|text| !text.is_empty()) {
-        store.append_message(key, MessageBody::notice(text));
+        state.append_message(key, MessageBody::notice(text));
     }
 }
 
 /// Apply one Codex app-server notification to the Session.
 #[allow(clippy::too_many_lines)]
 pub fn apply_notification(
-    store: &mut Store,
+    state: &mut State,
     key: SessionKey,
     items: &mut CodexItems,
     message: &Value,
@@ -257,17 +257,17 @@ pub fn apply_notification(
         .and_then(Value::as_str)
         .context("Codex notification has no method")?;
     let params = message.get("params").unwrap_or(&Value::Null);
-    let session = store
+    let session = state
         .session(key)
         .context("session disappeared while handling Codex notification")?;
-    store.touch_provider(key);
+    state.touch_provider(key);
     match method {
         "thread/started" => {
             let _thread_id = params
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
                 .context("Codex thread/started had no thread id")?;
-            store.record_event(Some(key), None, "provider.thread_started");
+            state.record_event(Some(key), None, "provider.thread_started");
         }
         "turn/started" => {
             if !codex_thread_matches(&session, params)? {
@@ -277,20 +277,20 @@ pub fn apply_notification(
                 .pointer("/turn/id")
                 .and_then(Value::as_str)
                 .context("Codex turn/started had no turn id")?;
-            let current = store
+            let current = state
                 .session(key)
                 .context("session disappeared while starting Codex turn")?;
             if let Some(turn_id) = current.active_turn_id {
                 // An execution dlgt submitted takes its provider turn ID from
                 // the turn/start response only. A notification naming another
                 // turn must not bind to it.
-                let bound = store
+                let bound = state
                     .get_turn(&turn_id)
-                    .and_then(|turn| turn.provider_turn_id);
-                if bound.as_deref() == Some(provider_turn_id) {
-                    store.mark_turn_started(&turn_id, None);
+                    .and_then(|turn| turn.provider_turn_id.as_deref());
+                if bound == Some(provider_turn_id) {
+                    state.mark_turn_started(&turn_id, None);
                 } else {
-                    store.record_event(
+                    state.record_event(
                         Some(key),
                         Some(&turn_id),
                         "provider.turn_started_unmatched",
@@ -303,30 +303,30 @@ pub fn apply_notification(
                 // execution so its result stays observable.
                 let turn_id = format!("turn_{}", Uuid::new_v4().simple());
                 let prompt = codex_turn_prompt(params);
-                let generation = store
+                let generation = state
                     .runtime_generation(key)
                     .context("session disappeared while starting Codex turn")?;
-                store.submit_turn(&turn_id, key, generation, &prompt, true)?;
+                state.submit_turn(&turn_id, key, generation, &prompt, true)?;
                 turn_id
             };
-            store.mark_turn_started(&turn_id, Some(provider_turn_id));
+            state.mark_turn_started(&turn_id, Some(provider_turn_id));
         }
         "error" => {
             if !codex_thread_matches(&session, params)? {
                 return Ok(true);
             }
             let provider_turn_id = params.get("turnId").and_then(Value::as_str);
-            let turn_id = local_turn_for_provider(store, key, provider_turn_id)?;
+            let turn_id = local_turn_for_provider(state, key, provider_turn_id)?;
             let will_retry = params
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if will_retry {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(1);
-                store.record_provider_retry_event(Some(key), turn_id.as_deref(), attempt);
+                state.record_provider_retry_event(Some(key), turn_id.as_deref(), attempt);
             } else {
-                store.record_event(Some(key), turn_id.as_deref(), "provider.error");
-                notice(store, key, params.pointer("/error/message"));
+                state.record_event(Some(key), turn_id.as_deref(), "provider.error");
+                notice(state, key, params.pointer("/error/message"));
             }
         }
         "turn/completed" => {
@@ -347,14 +347,14 @@ pub fn apply_notification(
                 "interrupted" => TurnState::Interrupted,
                 _ => bail!("invalid Codex terminal turn status {status:?}"),
             };
-            let Some(turn_id) = local_turn_for_provider(store, key, Some(provider_turn_id))? else {
-                store.record_event(Some(key), None, "provider.completion_unmatched");
+            let Some(turn_id) = local_turn_for_provider(state, key, Some(provider_turn_id))? else {
+                state.record_event(Some(key), None, "provider.completion_unmatched");
                 return Ok(true);
             };
             let final_message = codex_final_message(params);
             let error = (turn_state != TurnState::Completed)
                 .then(|| sanitize_codex_error(params.pointer("/turn/error")));
-            let completed = store.finish_turn_if_matching(
+            let completed = state.finish_turn_if_matching(
                 &turn_id,
                 Some(provider_turn_id),
                 turn_state,
@@ -364,12 +364,12 @@ pub fn apply_notification(
             // The lifecycle records the result event; a report that matched
             // no execution is recorded here, as a diagnostic.
             let settled = completed
-                || store.settle_canceled_turn(&turn_id, Some(provider_turn_id))?
-                || store
+                || state.settle_canceled_turn(&turn_id, Some(provider_turn_id))?
+                || state
                     .get_turn(&turn_id)
                     .is_some_and(|turn| turn.state == TurnState::Canceled);
             if !settled {
-                store.record_event(Some(key), Some(&turn_id), "provider.completion_unmatched");
+                state.record_event(Some(key), Some(&turn_id), "provider.completion_unmatched");
             }
         }
         "item/started" | "item/completed" => {
@@ -377,12 +377,12 @@ pub fn apply_notification(
                 && let Some(item) = params.get("item")
                 && let Some(body) = items.message(method == "item/completed", item)
             {
-                match owning_execution(store, key, params) {
+                match owning_execution(state, key, params) {
                     Owner::Session => {
-                        store.append_message(key, body);
+                        state.append_message(key, body);
                     }
                     Owner::Execution(seq) => {
-                        store.append_execution_message(key, Some(seq), body);
+                        state.append_execution_message(key, Some(seq), body);
                     }
                     Owner::Unbound => {}
                 }
@@ -399,14 +399,14 @@ pub fn apply_notification(
                 Some("aborted") => Decision::Aborted,
                 _ => return Ok(true),
             };
-            let execution = match owning_execution(store, key, params) {
+            let execution = match owning_execution(state, key, params) {
                 Owner::Session => None,
                 Owner::Execution(seq) => Some(seq),
                 Owner::Unbound => return Ok(true),
             };
             let action = params.get("action").unwrap_or(&Value::Null);
             let (tool, summary) = review_action(action);
-            store.append_execution_message(
+            state.append_execution_message(
                 key,
                 execution,
                 MessageBody::approval(
@@ -423,11 +423,11 @@ pub fn apply_notification(
             let Some(draft) = items.request(&session.cwd, params) else {
                 return Ok(false);
             };
-            if !codex_server_request_matches(store, &session, params) {
+            if !codex_server_request_matches(state, &session, params) {
                 return Ok(false);
             }
             if !draft.fits_minimum_request_budget() {
-                store.append_message(
+                state.append_message(
                     key,
                     MessageBody::notice(
                         "Codex form was declined because its exact schema exceeds dlgt's Request size limit",
@@ -435,16 +435,16 @@ pub fn apply_notification(
                 );
                 return Ok(false);
             }
-            return Ok(store.open_request(key, draft).is_some());
+            return Ok(state.open_request(key, draft).is_some());
         }
         "serverRequest/resolved" => {
             if let Some(id) = params.get("requestId") {
-                store.cancel_requests(key, Some(&id.to_string()));
+                state.cancel_requests(key, Some(&id.to_string()));
             }
         }
         "dlgt/server/unsupported" => {
             let method = params.get("method").and_then(Value::as_str).unwrap_or("?");
-            store.append_message(
+            state.append_message(
                 key,
                 MessageBody::notice(&format!(
                     "Codex sent a server request dlgt cannot answer ({method}); it was refused"
@@ -453,13 +453,13 @@ pub fn apply_notification(
         }
         "warning" | "guardianWarning" | "configWarning" => {
             notice(
-                store,
+                state,
                 key,
                 params.get("message").or_else(|| params.get("summary")),
             );
         }
         "dlgt/protocol/error" => {
-            store.record_event(
+            state.record_event(
                 Some(key),
                 session.active_turn_id.as_deref(),
                 "provider.protocol_error",
@@ -470,7 +470,7 @@ pub fn apply_notification(
     Ok(true)
 }
 
-fn codex_server_request_matches(store: &Store, session: &SessionRecord, params: &Value) -> bool {
+fn codex_server_request_matches(state: &State, session: &SessionRecord, params: &Value) -> bool {
     let Some(provider_turn_id) = params
         .get("params")
         .and_then(|params| params.get("turnId"))
@@ -489,7 +489,7 @@ fn codex_server_request_matches(store: &Store, session: &SessionRecord, params: 
     let Some(turn_id) = session.active_turn_id.as_deref() else {
         return false;
     };
-    store.get_turn(turn_id).is_some_and(|turn| {
+    state.get_turn(turn_id).is_some_and(|turn| {
         turn.state == TurnState::Running
             && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
     })
@@ -510,17 +510,17 @@ fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool>
 /// bound to that provider turn, the active one while its turn ID is still
 /// unknown, or none when it names a turn dlgt has not bound. `Some(None)`
 /// means the notification carries no turn and belongs to the Session.
-fn owning_execution(store: &Store, key: SessionKey, params: &Value) -> Owner {
+fn owning_execution(state: &State, key: SessionKey, params: &Value) -> Owner {
     let Some(provider_turn_id) = params.get("turnId").and_then(Value::as_str) else {
         return Owner::Session;
     };
-    if let Some(execution) = store.execution_for_provider_turn(key, provider_turn_id) {
+    if let Some(execution) = state.execution_for_provider_turn(key, provider_turn_id) {
         return Owner::Execution(execution);
     }
-    store
+    state
         .session(key)
         .and_then(|session| session.active_turn_id)
-        .and_then(|turn_id| store.get_turn(&turn_id))
+        .and_then(|turn_id| state.get_turn(&turn_id))
         .filter(|active| active.provider_turn_id.is_none())
         .map_or(Owner::Unbound, |active| {
             Owner::Execution(active.execution_seq)
@@ -534,14 +534,14 @@ enum Owner {
 }
 
 fn local_turn_for_provider(
-    store: &Store,
+    state: &State,
     key: SessionKey,
     provider_turn_id: Option<&str>,
 ) -> Result<Option<String>> {
-    let Some(turn_id) = store.session(key).and_then(|value| value.active_turn_id) else {
+    let Some(turn_id) = state.session(key).and_then(|value| value.active_turn_id) else {
         return Ok(None);
     };
-    let turn = store.get_turn(&turn_id).context("active turn not found")?;
+    let turn = state.get_turn(&turn_id).context("active turn not found")?;
     if provider_turn_id.is_some()
         && turn.provider_turn_id.is_some()
         && turn.provider_turn_id.as_deref() != provider_turn_id
@@ -595,10 +595,10 @@ mod tests {
 
     use super::{CodexItems, apply_notification};
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
-    use crate::state::{NewSession, Store};
+    use crate::state::{NewSession, State};
 
-    fn ready_store(_agent: &str) -> Store {
-        let store = Store::new();
+    fn ready_store(_agent: &str) -> State {
+        let mut store = State::default();
         store
             .insert_session(&NewSession {
                 id: "codex:thread-1",
@@ -618,7 +618,7 @@ mod tests {
     }
 
     fn apply_codex_notification(
-        store: &mut Store,
+        store: &mut State,
         selector: &str,
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
@@ -627,7 +627,7 @@ mod tests {
     }
 
     fn apply(
-        store: &mut Store,
+        store: &mut State,
         items: &mut CodexItems,
         message: &serde_json::Value,
     ) -> anyhow::Result<bool> {
@@ -635,8 +635,8 @@ mod tests {
         apply_notification(store, key, items, message)
     }
 
-    fn busy_store() -> (Store, CodexItems) {
-        let store = ready_store("codex");
+    fn busy_store() -> (State, CodexItems) {
+        let mut store = ready_store("codex");
         store
             .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -645,7 +645,7 @@ mod tests {
         (store, CodexItems::default())
     }
 
-    fn messages(store: &Store) -> Vec<serde_json::Value> {
+    fn messages(store: &State) -> Vec<serde_json::Value> {
         let uid = store.key("codex:thread-1");
         store
             .messages_after(uid, 0, 64)
@@ -655,7 +655,7 @@ mod tests {
             .collect()
     }
 
-    fn state(store: &Store) -> Option<SessionState> {
+    fn state(store: &State) -> Option<SessionState> {
         store
             .get_session("codex:thread-1")
             .map(|session| session.state)
@@ -934,8 +934,7 @@ mod tests {
         assert_eq!(
             store
                 .get_turn("turn_1")
-                .and_then(|turn| turn.provider_turn_id)
-                .as_deref(),
+                .and_then(|turn| turn.provider_turn_id.as_deref()),
             Some("provider-turn")
         );
         apply(
@@ -976,7 +975,7 @@ mod tests {
         assert_eq!(
             store
                 .get_turn("turn_1")
-                .and_then(|turn| turn.provider_turn_id),
+                .and_then(|turn| turn.provider_turn_id.as_deref()),
             None
         );
     }
@@ -1030,7 +1029,10 @@ mod tests {
             .get_turn("turn_1")
             .unwrap_or_else(|| panic!("turn missing"));
         assert_eq!(turn.state, TurnState::Failed);
-        let error = turn.error.unwrap_or_else(|| panic!("turn error missing"));
+        let error = turn
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("turn error missing"));
         assert_eq!(error["code"], "badRequest");
         assert_eq!(error["message"], "bad request");
         assert!(!error.to_string().contains("secret"));

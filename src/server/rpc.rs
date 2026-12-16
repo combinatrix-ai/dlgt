@@ -111,9 +111,9 @@ impl Daemon {
                 ))
                 && let Some(selector) = request.params.get("session").and_then(Value::as_str)
             {
-                if let Ok(Some((key, session, published))) = self.lock_store().map(|store| {
-                    let key = store.resolve(selector)?;
-                    Some((key, store.session(key)?, store.is_published(key)))
+                if let Some((key, session, published)) = self.hub.with(|state| {
+                    let key = state.resolve(selector)?;
+                    Some((key, state.session(key)?, state.is_published(key)))
                 }) {
                     if published {
                         error.session_id = Some(session.id.clone());
@@ -143,9 +143,7 @@ impl Daemon {
         session: &SessionRecord,
         error: &mut crate::protocol::RpcError,
     ) {
-        let Ok(store) = self.lock_store() else { return };
-        let pending = store.pending_requests(key);
-        drop(store);
+        let pending = self.hub.with(|state| state.pending_requests(key));
         let Some(first) = pending.first() else { return };
         let answer = answer_action(first);
         error.action = Some(format!("dlgt answer {} {} {answer}", session.id, first.id));
@@ -170,18 +168,17 @@ impl Daemon {
             "session.restart" => self.restart_session(params),
             "session.list" => {
                 let include_all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
-                let store = self.lock_store()?;
-                Ok(Value::Array(
-                    store
+                Ok(Value::Array(self.hub.with(|state| {
+                    state
                         .list_sessions()
                         .into_iter()
                         .filter(|(key, session)| {
-                            store.is_published(*key)
+                            state.is_published(*key)
                                 && (include_all || !session.state.is_terminal())
                         })
-                        .map(|(key, session)| public_session_locked(&store, key, &session))
-                        .collect(),
-                ))
+                        .map(|(key, session)| public_session_locked(state, key, &session))
+                        .collect()
+                })))
             }
             "session.read" => self.read_session(params),
             "session.stop" => self.stop_session(params),

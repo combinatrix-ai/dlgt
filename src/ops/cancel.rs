@@ -14,7 +14,7 @@ use crate::providers::{AgentRuntime, sanitize_message};
 use crate::requests::ProviderRequest;
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::{SessionKey, Store};
+use crate::state::{Hub, SessionKey, State};
 
 /// How long a provider gets to acknowledge a control request it normally
 /// answers at once.
@@ -44,18 +44,17 @@ impl Daemon {
         }
         loop {
             let current = self.session(key)?;
-            let (turn, settled) = {
-                let store = self.lock_store()?;
-                (
-                    store.get_turn(&turn_id).context(
+            let (turn, settled) = self.hub.with(|state| -> Result<_> {
+                Ok((
+                    state.get_turn(&turn_id).cloned().context(
                         "captured execution disappeared while cancellation was in progress",
                     )?,
-                    store.cancel_execution_complete(&turn_id),
-                )
-            };
+                    state.cancel_execution_complete(&turn_id),
+                ))
+            })?;
             if settled {
                 return Ok(json!({
-                    "session": self.public_session(key, &current)?,
+                    "session": self.public_session(key, &current),
                     "canceled": turn.state == TurnState::Canceled,
                     "result": public_result(&turn),
                 }));
@@ -126,48 +125,33 @@ impl Daemon {
         runtime_generation: u64,
     ) -> Result<()> {
         let turn_id = turn.id.as_str();
-        {
-            let mut store = self.lock_store()?;
-            if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
-                return Ok(());
-            }
-            if !store.execution_can_cancel(key, runtime_generation, turn_id, turn.execution_seq)
-                || !store.cancel_turn_with_controls(turn_id, runtime_generation, 1)?
-            {
-                fail!(
-                    NoActiveExecution,
-                    "turn is already terminal or no longer active"
-                );
-            }
+        if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
+            return Ok(());
         }
-        let store = Arc::clone(&self.store);
+        self.hub
+            .with(|state| claim_cancel(state, key, turn, runtime_generation, 1))?;
+        let hub = Arc::clone(&self.hub);
         let turn_id = turn_id.to_owned();
         std::thread::Builder::new()
             .name("dlgt-codex-cancel".to_owned())
             .spawn(move || {
                 loop {
-                    let current = store.lock().ok().and_then(|store| {
-                        let session = store.session(key)?;
-                        let turn = store.get_turn(&turn_id)?;
-                        Some((
-                            session,
-                            turn,
-                            store.runtime_generation_is_current(key, runtime_generation),
-                        ))
+                    let polled = hub.with(|state| {
+                        cancel_target_is_current(state, key, &turn_id, runtime_generation)
+                            .then(|| {
+                                state
+                                    .get_turn(&turn_id)
+                                    .map(|turn| turn.provider_turn_id.clone())
+                            })
+                            .flatten()
                     });
-                    let Some((session, turn, owns_generation)) = current else {
+                    let Some(provider_turn_id) = polled else {
                         return;
                     };
-                    if session.state != SessionState::Quiescing
-                        || session.active_turn_id.as_deref() != Some(turn_id.as_str())
-                        || !owns_generation
-                    {
-                        return;
-                    }
-                    if let Some(provider_turn_id) = turn.provider_turn_id {
+                    if let Some(provider_turn_id) = provider_turn_id {
                         if let Err(error) = control.interrupt_turn(&thread_id, &provider_turn_id) {
                             fail_cancelled_turn(
-                                &store,
+                                &hub,
                                 &turn_id,
                                 runtime_generation,
                                 &error.to_string(),
@@ -175,11 +159,12 @@ impl Daemon {
                             control.force_stop();
                             return;
                         }
-                        if let Ok(store) = store.lock()
-                            && store.finish_cancel_control(&turn_id)
-                        {
-                            let _ = store.settle_canceled_turn(&turn_id, Some(&provider_turn_id));
-                        }
+                        hub.with(|state| {
+                            if state.finish_cancel_control(&turn_id) {
+                                let _ =
+                                    state.settle_canceled_turn(&turn_id, Some(&provider_turn_id));
+                            }
+                        });
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -200,39 +185,34 @@ impl Daemon {
     ) -> Result<()> {
         let turn_id = turn.id.as_str();
         // The unread snapshot and the cancel record are one step under the
-        // turns-then-store locks, so a steer is either in the snapshot or
-        // refused because the execution is already canceling.
+        // turns lock, so a steer is either in the snapshot or refused because
+        // the execution is already canceling.
         let unread = {
             let turn_state = turns
                 .lock()
                 .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
             let unread = turn_state.unread();
             test_pause("DLGT_TEST_PAUSE_AFTER_CANCEL_SNAPSHOT_MS");
-            let mut store = self.lock_store()?;
             if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
                 return Ok(());
             }
-            if !store.execution_can_cancel(key, runtime_generation, turn_id, turn.execution_seq)
-                || !store.cancel_turn_with_controls(
-                    turn_id,
-                    runtime_generation,
-                    unread.len() + 1,
-                )?
-            {
-                fail!(
-                    NoActiveExecution,
-                    "turn is already terminal or no longer active"
-                );
-            }
+            self.hub.with(|state| {
+                claim_cancel(state, key, turn, runtime_generation, unread.len() + 1)
+            })?;
             unread
         };
-        let store = Arc::clone(&self.store);
+        let hub = Arc::clone(&self.hub);
         let turn_id = turn_id.to_owned();
         std::thread::Builder::new()
             .name("dlgt-claude-cancel".to_owned())
             .spawn(move || {
+                let current = || {
+                    hub.with(|state| {
+                        cancel_target_is_current(state, key, &turn_id, runtime_generation)
+                    })
+                };
                 for message in unread {
-                    if !cancel_target_is_current(&store, key, &turn_id, runtime_generation) {
+                    if !current() {
                         return;
                     }
                     let request = json!({
@@ -242,7 +222,7 @@ impl Daemon {
                     let response = process.control(&request, CLAUDE_CONTROL_TIMEOUT);
                     let Ok(response) = response else {
                         fail_cancelled_turn(
-                            &store,
+                            &hub,
                             &turn_id,
                             runtime_generation,
                             "Claude rejected or timed out a cancel control",
@@ -251,15 +231,15 @@ impl Daemon {
                         return;
                     };
                     if response.get("cancelled").and_then(Value::as_bool) == Some(true)
-                        && let (Ok(mut turns), Ok(store)) = (turns.lock(), store.lock())
+                        && let Ok(mut turns) = turns.lock()
                     {
-                        turns.discard(&store, key, runtime_generation, &message.uuid);
+                        hub.with(|state| {
+                            turns.discard(state, key, runtime_generation, &message.uuid);
+                        });
                     }
-                    if let Ok(store) = store.lock() {
-                        store.finish_cancel_control(&turn_id);
-                    }
+                    hub.with(|state| state.finish_cancel_control(&turn_id));
                 }
-                if !cancel_target_is_current(&store, key, &turn_id, runtime_generation) {
+                if !current() {
                     return;
                 }
                 if process
@@ -267,7 +247,7 @@ impl Daemon {
                     .is_err()
                 {
                     fail_cancelled_turn(
-                        &store,
+                        &hub,
                         &turn_id,
                         runtime_generation,
                         "Claude rejected or timed out the interrupt control",
@@ -275,13 +255,13 @@ impl Daemon {
                     process.force_stop();
                     return;
                 }
-                if let Ok(store) = store.lock() {
-                    store.finish_cancel_control(&turn_id);
-                }
-                if cancel_target_is_current(&store, key, &turn_id, runtime_generation)
-                    && let (Ok(mut turns), Ok(store)) = (turns.lock(), store.lock())
+                hub.with(|state| state.finish_cancel_control(&turn_id));
+                if current()
+                    && let Ok(mut turns) = turns.lock()
                 {
-                    let _ = turns.settle(&store, key);
+                    hub.with(|state| {
+                        let _ = turns.settle(state, key);
+                    });
                 }
             })
             .context("failed to start Claude cancellation worker")?;
@@ -298,12 +278,11 @@ impl Daemon {
         runtime_generation: u64,
     ) -> Result<()> {
         let turn_id = turn.id.as_str();
-        let permissions = {
-            let mut store = self.lock_store()?;
-            if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
-                return Ok(());
-            }
-            let permissions = store
+        if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
+            return Ok(());
+        }
+        let permissions = self.hub.with(|state| {
+            let permissions = state
                 .pending_requests(key)
                 .into_iter()
                 .filter(|request| {
@@ -313,80 +292,82 @@ impl Daemon {
                     )
                 })
                 .collect::<Vec<_>>();
-            if !store.execution_can_cancel(key, runtime_generation, turn_id, turn.execution_seq)
-                || !store.cancel_turn_with_controls(
-                    turn_id,
-                    runtime_generation,
-                    permissions.len() + 1,
-                )?
-            {
-                fail!(
-                    NoActiveExecution,
-                    "turn is already terminal or no longer active"
-                );
-            }
-            permissions
-        };
+            claim_cancel(state, key, turn, runtime_generation, permissions.len() + 1)?;
+            Ok::<_, anyhow::Error>(permissions)
+        })?;
 
         for permission in permissions {
             if let Err(error) = control.respond_server_request(
                 &permission.draft.provider_key,
                 &json!({"outcome":{"outcome":"cancelled"}}),
             ) {
-                fail_cancelled_turn(&self.store, turn_id, runtime_generation, &error.to_string());
+                fail_cancelled_turn(&self.hub, turn_id, runtime_generation, &error.to_string());
                 control.force_stop();
                 return Err(crate::error::with_code(error, Code::SessionUnavailable));
             }
-            if let Ok(store) = self.store.lock() {
-                store.finish_cancel_control(turn_id);
-            }
+            self.hub.with(|state| state.finish_cancel_control(turn_id));
         }
 
         if let Err(error) = control.cancel_prompt(provider_session_id) {
-            fail_cancelled_turn(&self.store, turn_id, runtime_generation, &error.to_string());
+            fail_cancelled_turn(&self.hub, turn_id, runtime_generation, &error.to_string());
             control.force_stop();
             return Err(crate::error::with_code(error, Code::SessionUnavailable));
         }
-        if let Ok(store) = self.store.lock() {
-            store.finish_cancel_control(turn_id);
-        }
+        self.hub.with(|state| state.finish_cancel_control(turn_id));
         Ok(())
     }
 }
 
+/// Record the cancel of `turn` with the number of provider controls it still
+/// has to dispatch.
+fn claim_cancel(
+    state: &mut State,
+    key: SessionKey,
+    turn: &TurnRecord,
+    runtime_generation: u64,
+    controls: usize,
+) -> Result<()> {
+    if !state.execution_can_cancel(key, runtime_generation, &turn.id, turn.execution_seq)
+        || !state.cancel_turn_with_controls(&turn.id, runtime_generation, controls)?
+    {
+        fail!(
+            NoActiveExecution,
+            "turn is already terminal or no longer active"
+        );
+    }
+    Ok(())
+}
+
+/// The cancel of `turn_id` still owns its Session: same generation, still
+/// canceling that execution.
 fn cancel_target_is_current(
-    store: &Arc<Mutex<Store>>,
+    state: &State,
     key: SessionKey,
     turn_id: &str,
     runtime_generation: u64,
 ) -> bool {
-    store.lock().is_ok_and(|store| {
-        store.runtime_generation_is_current(key, runtime_generation)
-            && store.session(key).is_some_and(|session| {
-                session.state == SessionState::Quiescing
-                    && session.active_turn_id.as_deref() == Some(turn_id)
-            })
-    })
+    state.runtime_generation_is_current(key, runtime_generation)
+        && state.lifecycle(key).is_some_and(|lifecycle| {
+            lifecycle.public_state() == SessionState::Quiescing
+                && lifecycle
+                    .active()
+                    .is_some_and(|execution| execution.turn_id == turn_id)
+        })
 }
 
-fn fail_cancelled_turn(
-    store: &Arc<Mutex<Store>>,
-    turn_id: &str,
-    runtime_generation: u64,
-    message: &str,
-) {
-    if let Ok(store) = store.lock() {
-        store.fail_execution(
+fn fail_cancelled_turn(hub: &Hub, turn_id: &str, runtime_generation: u64, message: &str) {
+    hub.with(|state| {
+        state.fail_execution(
             turn_id,
             runtime_generation,
             "cancel_failed",
             &sanitize_message(message),
-        );
-    }
+        )
+    });
 }
 
 pub(crate) fn spawn_claude_cancel_control(
-    store: Arc<Mutex<Store>>,
+    hub: Arc<Hub>,
     turns: Arc<Mutex<ClaudeTurns>>,
     process: Arc<ClaudeProcess>,
     key: SessionKey,
@@ -396,26 +377,27 @@ pub(crate) fn spawn_claude_cancel_control(
     let _ = std::thread::Builder::new()
         .name("dlgt-claude-late-cancel".to_owned())
         .spawn(move || {
-            if !cancel_target_is_current(&store, key, &turn_id, runtime_generation) {
-                if let Ok(store) = store.lock() {
-                    store.finish_cancel_control(&turn_id);
-                }
+            let current = || {
+                hub.with(|state| cancel_target_is_current(state, key, &turn_id, runtime_generation))
+            };
+            if !current() {
+                hub.with(|state| state.finish_cancel_control(&turn_id));
                 return;
             }
             if let Err(error) =
                 process.control(&json!({"subtype": "interrupt"}), CLAUDE_CONTROL_TIMEOUT)
             {
-                fail_cancelled_turn(&store, &turn_id, runtime_generation, &error.to_string());
+                fail_cancelled_turn(&hub, &turn_id, runtime_generation, &error.to_string());
                 process.force_stop();
                 return;
             }
-            if let Ok(store) = store.lock() {
-                store.finish_cancel_control(&turn_id);
-            }
-            if cancel_target_is_current(&store, key, &turn_id, runtime_generation)
-                && let (Ok(mut turns), Ok(store)) = (turns.lock(), store.lock())
+            hub.with(|state| state.finish_cancel_control(&turn_id));
+            if current()
+                && let Ok(mut turns) = turns.lock()
             {
-                let _ = turns.settle(&store, key);
+                hub.with(|state| {
+                    let _ = turns.settle(state, key);
+                });
             }
         });
 }

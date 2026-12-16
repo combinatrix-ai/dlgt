@@ -1,6 +1,5 @@
 mod render;
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,7 +12,7 @@ use crate::ops::public_session_locked;
 use crate::protocol::{SessionState, TurnRecord};
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
-use crate::state::{SessionKey, Store};
+use crate::state::{SessionKey, State};
 
 /// Composite read bounds. Response size is part of the protocol: an LLM caller
 /// pays for every byte, so pagination is not optional implementation tuning.
@@ -41,7 +40,7 @@ impl Daemon {
             let rendered = cut.render(&options)?;
             if rendered.settled
                 || Instant::now() >= deadline
-                || self.shutting_down.load(Ordering::SeqCst)
+                || self.hub.with(|state| state.shutting_down())
             {
                 return self.publish(&options, rendered);
             }
@@ -67,8 +66,8 @@ impl Daemon {
             value["cursor"] = json!(incoming);
             return Ok(value);
         }
-        self.lock_store()?
-            .store_cursor(options.scope, options.position, rendered.cursor)?;
+        self.hub
+            .with(|state| state.store_cursor(options.scope, options.position, rendered.cursor))?;
         Ok(value)
     }
 
@@ -116,56 +115,40 @@ impl Daemon {
                 "invalid messages selection; use a boolean or a count"
             ),
         };
-        // Resolve through the ID index so a pre-rekey public ID, which a
-        // key-bound cursor implies is still valid, keeps addressing the same
-        // logical Session. The scope, the caller's position in it, and this
-        // response's position are taken under one lock, so a resume cannot
-        // forward the scope between them.
-        let store = self.lock_store()?;
-        let scope = store
-            .resolve(selector)
-            .with_context(|| format!("session not found: {selector}"))
-            .code(Code::NotFound)?;
-        // A position is a number, so accept it spelled either way. Anything
-        // that is not a position at all is a malformed request rather than a
-        // silent baseline.
-        let incoming = match params.get("cursor") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(position)) => Some(position.clone()),
-            Some(Value::Number(position)) => Some(position.to_string()),
-            Some(_) => fail!(CursorInvalid, "cursor must be a position number"),
-        }
-        // Canonicalize the spelling: "0001" names position 1 and must be
-        // published back as "1", or the no-mint echo would replace the
-        // measured document's short reserved number with an arbitrarily long
-        // caller-chosen spelling and break the byte bound.
-        .map(|position| {
-            position
-                .parse::<u64>()
-                .map(|number| number.to_string())
-                .map_err(|_| {
-                    coded(
-                        Code::CursorInvalid,
-                        format!("{position:?} is not a cursor position"),
-                    )
-                })
-        })
-        .transpose()?;
         let from_start = params
             .get("from_start")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let cursor = match incoming.as_deref() {
-            Some(position) => Some(store.resolve_cursor(scope, position)?),
-            // The start of everything this daemon retains for the Session.
-            None if from_start => Some(cursor::Cursor::new()),
-            None => None,
-        };
-        // A response that advances the observation takes the scope's next
-        // position. It is reserved before rendering so the document can carry
-        // its own number while it is being measured.
-        let position = store.reserve_cursor(scope);
-        drop(store);
+        // Resolve through the ID index so a pre-rekey public ID, which a
+        // key-bound cursor implies is still valid, keeps addressing the same
+        // logical Session. The scope, the caller's position in it, and this
+        // response's position are taken in one critical section, so a resume
+        // cannot forward the scope between them.
+        let (scope, incoming, cursor, position, instance_id) =
+            self.hub.with(|state| -> Result<_> {
+                let scope = state
+                    .resolve(selector)
+                    .with_context(|| format!("session not found: {selector}"))
+                    .code(Code::NotFound)?;
+                let incoming = incoming_position(params)?;
+                let cursor = match incoming.as_deref() {
+                    Some(position) => Some(state.resolve_cursor(scope, position)?),
+                    // The start of everything this daemon retains for the Session.
+                    None if from_start => Some(cursor::Cursor::new()),
+                    None => None,
+                };
+                // A response that advances the observation takes the scope's
+                // next position. It is reserved before rendering so the
+                // document can carry its own number while it is being measured.
+                let position = state.reserve_cursor(scope);
+                Ok((
+                    scope,
+                    incoming,
+                    cursor,
+                    position,
+                    state.instance_id().to_owned(),
+                ))
+            })?;
         Ok(FetchOptions {
             scope,
             position,
@@ -174,119 +157,135 @@ impl Daemon {
             wait: Duration::from_millis(wait_ms),
             message_limit,
             max_bytes,
-            instance_id: self.instance_id.clone(),
+            instance_id,
         })
     }
 
     fn fetch_session_cut(&self, options: &FetchOptions, bound: &mut Option<i64>) -> Result<Cut> {
-        let key = options.scope;
-        let store = self.lock_store()?;
-        let session = store
-            .session(key)
-            // Once a resume forwards the scope the position was reserved in,
-            // this cut would read the retained Session instead.
-            .filter(|_| store.current_key(key) == key)
-            .context("session not found: cursor no longer addresses a live Session")
-            .code(Code::NotFound)?;
-        let baseline = options.baseline();
-        let mut position = options.position();
-        let mut scope_gaps = Vec::new();
-        let mut gaps = Vec::new();
-
-        let (events, events_more, event_watermark) = if baseline {
-            (Vec::new(), false, store.latest_event_seq())
-        } else {
-            let after = options.event_position();
-            if after < store.evicted_event_seq() {
-                scope_gaps.push(retention_gap("events"));
-            }
-            normalized_page(&store, key, after, FETCH_EVENT_PAGE)
-        };
-
-        let (results, results_more) = if baseline {
-            let latest = store.latest_terminal_turn(key);
-            // A baseline delivers only the latest retained result. Anchor the
-            // watermark immediately below it so a chunked body resumes on the
-            // same result instead of restarting from the oldest retained one.
-            if let Some(turn) = latest.as_ref() {
-                position.x = turn.execution_seq - 1;
-                position.px = None;
-                position.po = 0;
-            }
-            (latest.into_iter().collect::<Vec<_>>(), false)
-        } else {
-            if position.x < store.evicted_result_seq(key) {
-                gaps.push(retention_gap("results"));
-            }
-            store.results_after(key, position.x, FETCH_RESULT_PAGE)
-        };
-        validate_continuation(&position, &results)?;
-
-        let messages = if options.message_limit == 0 {
-            crate::messages::MessagePage {
-                start: store.message_head(key),
-                ..crate::messages::MessagePage::default()
-            }
-        } else if baseline {
-            store.messages_tail(key, options.message_limit)
-        } else {
-            store.messages_after(key, position.m, options.message_limit)
-        };
-        if messages.gap {
-            gaps.push(retention_gap("messages"));
+        let (mut cut, messages) = self
+            .hub
+            .with(|state| take_session_cut(state, options, bound))?;
+        // Message bodies serialize outside the critical section.
+        if let Some(source) = cut.sources.first_mut() {
+            source.messages = messages
+                .messages
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                .collect();
         }
-        position.m = messages.start;
-
-        if bound.is_none() {
-            *bound = session
-                .active_turn_id
-                .as_deref()
-                .and_then(|id| store.get_turn(id))
-                .or_else(|| store.latest_turn(key))
-                .map(|turn| turn.execution_seq);
-        }
-        let bound_terminal = bound.is_some_and(|seq| {
-            seq <= position.x
-                || store
-                    .turn_for_execution(key, seq)
-                    .is_some_and(|turn| turn.state.is_terminal())
-        });
-        let requests = store.pending_requests(key);
-        let public = public_session_locked(&store, key, &session);
-        drop(store);
-
-        Ok(Cut {
-            baseline,
-            state: Some(session.state),
-            bound_seq: *bound,
-            bound_terminal,
-            full_event_watermark: event_watermark,
-            events_more,
-            dropped_event_seq: None,
-            scope_gaps,
-            sources: vec![BucketSource {
-                session: public,
-                requests: requests
-                    .iter()
-                    .take(PUBLISHED_REQUEST_LIMIT)
-                    .map(crate::requests::RequestRecord::public)
-                    .collect(),
-                requests_more: requests.len() > PUBLISHED_REQUEST_LIMIT,
-                gaps,
-                events,
-                results,
-                results_more,
-                messages: messages
-                    .messages
-                    .iter()
-                    .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-                    .collect(),
-                messages_more: messages.has_more,
-                include_messages: options.message_limit > 0,
-                incoming: position,
-            }],
-        })
+        Ok(cut)
     }
+}
+
+/// Everything one fetch observes, taken in one critical section. Message
+/// bodies come back unserialized beside the cut.
+fn take_session_cut(
+    state: &State,
+    options: &FetchOptions,
+    bound: &mut Option<i64>,
+) -> Result<(Cut, crate::messages::MessagePage)> {
+    let key = options.scope;
+    let session = state
+        .session(key)
+        // Once a resume forwards the scope the position was reserved in,
+        // this cut would read the retained Session instead.
+        .filter(|_| state.current_key(key) == key)
+        .context("session not found: cursor no longer addresses a live Session")
+        .code(Code::NotFound)?;
+    let baseline = options.baseline();
+    let mut position = options.position();
+    let mut scope_gaps = Vec::new();
+    let mut gaps = Vec::new();
+
+    let (events, events_more, event_watermark) = if baseline {
+        (Vec::new(), false, state.latest_event_seq())
+    } else {
+        let after = options.event_position();
+        if after < state.evicted_event_seq() {
+            scope_gaps.push(retention_gap("events"));
+        }
+        normalized_page(state, key, after, FETCH_EVENT_PAGE)
+    };
+
+    let (results, results_more) = if baseline {
+        let latest = state.latest_terminal_turn(key).cloned();
+        // A baseline delivers only the latest retained result. Anchor the
+        // watermark immediately below it so a chunked body resumes on the
+        // same result instead of restarting from the oldest retained one.
+        if let Some(turn) = latest.as_ref() {
+            position.x = turn.execution_seq - 1;
+            position.px = None;
+            position.po = 0;
+        }
+        (latest.into_iter().collect::<Vec<_>>(), false)
+    } else {
+        if position.x < state.evicted_result_seq(key) {
+            gaps.push(retention_gap("results"));
+        }
+        state.results_after(key, position.x, FETCH_RESULT_PAGE)
+    };
+    validate_continuation(&position, &results)?;
+
+    let messages = if options.message_limit == 0 {
+        crate::messages::MessagePage {
+            start: state.message_head(key),
+            ..crate::messages::MessagePage::default()
+        }
+    } else if baseline {
+        state.messages_tail(key, options.message_limit)
+    } else {
+        state.messages_after(key, position.m, options.message_limit)
+    };
+    if messages.gap {
+        gaps.push(retention_gap("messages"));
+    }
+    position.m = messages.start;
+
+    if bound.is_none() {
+        *bound = session
+            .active_turn_id
+            .as_deref()
+            .and_then(|id| state.get_turn(id))
+            .or_else(|| state.latest_turn(key))
+            .map(|turn| turn.execution_seq);
+    }
+    let bound_terminal = bound.is_some_and(|seq| {
+        seq <= position.x
+            || state
+                .turn_for_execution(key, seq)
+                .is_some_and(|turn| turn.state.is_terminal())
+    });
+    let requests = state.pending_requests(key);
+    let public = public_session_locked(state, key, &session);
+
+    let cut = Cut {
+        baseline,
+        state: Some(session.state),
+        bound_seq: *bound,
+        bound_terminal,
+        full_event_watermark: event_watermark,
+        events_more,
+        dropped_event_seq: None,
+        scope_gaps,
+        sources: vec![BucketSource {
+            session: public,
+            requests: requests
+                .iter()
+                .take(PUBLISHED_REQUEST_LIMIT)
+                .map(crate::requests::RequestRecord::public)
+                .collect(),
+            requests_more: requests.len() > PUBLISHED_REQUEST_LIMIT,
+            gaps,
+            events,
+            results,
+            results_more,
+            messages: Vec::new(),
+            messages_more: messages.has_more,
+            include_messages: options.message_limit > 0,
+            incoming: position,
+        }],
+    };
+    Ok((cut, messages))
 }
 
 #[derive(Clone)]
@@ -323,7 +322,7 @@ impl FetchOptions {
     }
 }
 
-/// An immutable observation cut taken under the store lock. Serialization
+/// An immutable observation cut taken in one critical section. Serialization
 /// happens after the lock is released, so anything arriving during
 /// serialization belongs to the next cursor.
 struct Cut {
@@ -365,13 +364,41 @@ struct BucketSource {
     incoming: cursor::SessionCursor,
 }
 
+/// The position the caller supplied. A position is a number, so accept it
+/// spelled either way. Anything that is not a position at all is a malformed
+/// request rather than a silent baseline.
+fn incoming_position(params: &Value) -> Result<Option<String>> {
+    match params.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(position)) => Some(position.clone()),
+        Some(Value::Number(position)) => Some(position.to_string()),
+        Some(_) => fail!(CursorInvalid, "cursor must be a position number"),
+    }
+    // Canonicalize the spelling: "0001" names position 1 and must be
+    // published back as "1", or the no-mint echo would replace the measured
+    // document's short reserved number with an arbitrarily long caller-chosen
+    // spelling and break the byte bound.
+    .map(|position| {
+        position
+            .parse::<u64>()
+            .map(|number| number.to_string())
+            .map_err(|_| {
+                coded(
+                    Code::CursorInvalid,
+                    format!("{position:?} is not a cursor position"),
+                )
+            })
+    })
+    .transpose()
+}
+
 type EventPage = (Vec<Value>, bool, i64);
 
-fn normalized_page(store: &Store, key: SessionKey, after: i64, limit: usize) -> EventPage {
+fn normalized_page(state: &State, key: SessionKey, after: i64, limit: usize) -> EventPage {
     let mut page = Vec::new();
     let mut watermark = after;
     let mut has_more = false;
-    for event in store.read_events(Some(key), after) {
+    for event in state.read_events(Some(key), after) {
         if page.len() >= limit {
             has_more = true;
             break;

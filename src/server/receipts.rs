@@ -7,28 +7,28 @@ use serde_json::{Value, json};
 use super::Daemon;
 use crate::cursor;
 use crate::error::{Code, WithCode, fail};
-use crate::state::{SessionKey, Store};
+use crate::state::{SessionKey, State};
 
 /// Acceptance receipts retained per daemon, evicted first-in-first-out.
 const REQUEST_RECEIPT_LIMIT: usize = 1024;
 
 impl Daemon {
     /// Position an observation cursor immediately before an acceptance.
-    pub(crate) fn acceptance_cursor(store: &Store, key: SessionKey) -> Result<String> {
-        if store.session(key).is_none() {
+    pub(crate) fn acceptance_cursor(state: &mut State, key: SessionKey) -> Result<String> {
+        if state.session(key).is_none() {
             fail!(NotFound, "session not found");
         }
         let mut cursor = cursor::Cursor::new();
-        cursor.e = store.latest_event_seq();
+        cursor.e = state.latest_event_seq();
         cursor.set_session(cursor::SessionCursor {
-            m: store.message_head(key),
-            x: store.latest_result_seq(key),
+            m: state.message_head(key),
+            x: state.latest_result_seq(key),
             px: None,
             po: 0,
         });
-        let scope = store.current_key(key);
-        let position = store.reserve_cursor(scope);
-        store.store_cursor(scope, position, cursor)?;
+        let scope = state.current_key(key);
+        let position = state.reserve_cursor(scope);
+        state.store_cursor(scope, position, cursor)?;
         Ok(position.to_string())
     }
 
@@ -41,23 +41,19 @@ impl Daemon {
         let Some(request_id) = params.get("request_id").and_then(Value::as_str) else {
             return run(params);
         };
-        let receipt = self
+        let mut receipt = self
             .receipts
             .accept_once(request_id, request_digest(params), || run(params))?;
-        self.refresh_submission_receipt(receipt)
-    }
-
-    /// A replayed pending receipt follows the live turn and becomes confirmed
-    /// once the provider acknowledgement arrives. The execution itself is
-    /// never submitted twice.
-    fn refresh_submission_receipt(&self, mut receipt: Value) -> Result<Value> {
-        let store = self.lock_store()?;
-        refresh_submission_receipt_from_store(&store, &mut receipt);
+        self.hub
+            .with(|state| refresh_submission_receipt(state, &mut receipt));
         Ok(receipt)
     }
 }
 
-fn refresh_submission_receipt_from_store(store: &Store, receipt: &mut Value) {
+/// A replayed pending receipt follows the live turn and becomes confirmed
+/// once the provider acknowledgement arrives. The execution itself is never
+/// submitted twice.
+fn refresh_submission_receipt(state: &State, receipt: &mut Value) {
     // Confirmation is monotonic. A retained receipt can outlive its turn, so
     // missing live evidence must never downgrade a previously confirmed one.
     if receipt.get("submission").and_then(Value::as_str) != Some("pending") {
@@ -73,9 +69,9 @@ fn refresh_submission_receipt_from_store(store: &Store, receipt: &mut Value) {
     let Some(execution_seq) = receipt.get("execution_seq").and_then(Value::as_i64) else {
         return;
     };
-    if store
+    if state
         .resolve(session_id)
-        .and_then(|key| store.turn_for_execution(key, execution_seq))
+        .and_then(|key| state.turn_for_execution(key, execution_seq))
         .is_none_or(|turn| turn.started_at_ms.is_none())
     {
         return;
@@ -284,13 +280,13 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{ReceiptLedger, refresh_submission_receipt_from_store};
+    use super::{ReceiptLedger, refresh_submission_receipt};
     use crate::server::rpc::classify_error;
     use crate::server::tests::ready_store;
 
     #[test]
     fn pending_submission_receipt_upgrades_across_session_rekey() {
-        let store = ready_store("claude");
+        let mut store = ready_store("claude");
         store
             .insert_turn("turn_1", store.key("claude:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -308,7 +304,7 @@ mod tests {
             "action": "fetch"
         });
 
-        refresh_submission_receipt_from_store(&store, &mut receipt);
+        refresh_submission_receipt(&store, &mut receipt);
 
         assert_eq!(receipt["submission"], "confirmed");
         assert!(receipt.get("hint").is_none());
@@ -324,7 +320,7 @@ mod tests {
             "submission": "confirmed"
         });
 
-        refresh_submission_receipt_from_store(&store, &mut receipt);
+        refresh_submission_receipt(&store, &mut receipt);
 
         assert_eq!(receipt["submission"], "confirmed");
     }

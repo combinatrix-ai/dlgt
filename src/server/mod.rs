@@ -9,9 +9,8 @@ use std::os::unix::fs::{
 };
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,7 +22,7 @@ use crate::protocol::{SessionRecord, TurnRecord};
 use crate::providers::AgentRuntime;
 use crate::reaper::Reaper;
 use crate::server::receipts::ReceiptLedger;
-use crate::state::{SessionKey, Store};
+use crate::state::{Hub, SessionKey, State};
 use crate::{paths, update};
 
 const EMPTY_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -201,8 +200,8 @@ fn wait_for_update_check(shutdown: &Receiver<()>, interval: Duration) -> bool {
     }
 }
 
-fn signal_shutdown(shutting_down: &AtomicBool, shutdown: &SyncSender<()>) {
-    shutting_down.store(true, Ordering::SeqCst);
+fn signal_shutdown(hub: &Hub, shutdown: &SyncSender<()>) {
+    hub.with(State::begin_shutdown);
     let _ = shutdown.try_send(());
 }
 
@@ -217,7 +216,7 @@ fn spawn_update_checker(
         .spawn(move || {
             update::run_periodic_check_loop(
                 update::UPDATE_CHECK_INTERVAL,
-                || update_shutdown.shutting_down.load(Ordering::SeqCst),
+                || update_shutdown.hub.with(|state| state.shutting_down()),
                 |interval| wait_for_update_check(&shutdown, interval),
                 || update::refresh_notice(&update_notice),
             );
@@ -235,16 +234,13 @@ pub fn run() -> Result<()> {
     let _ownership_lock = DaemonLock::acquire(&socket_path)?;
     prepare_socket_path(&socket_path)?;
 
-    let store = Store::new();
+    let state = State::new(Uuid::new_v4().simple().to_string());
     let reaper = Reaper::spawn()?;
     let (update_shutdown, update_wait) = mpsc::sync_channel(1);
     let daemon = Arc::new(Daemon {
-        instance_id: Uuid::new_v4().simple().to_string(),
         receipts: ReceiptLedger::default(),
-        store: Arc::new(Mutex::new(store)),
-        submission_changed: Arc::new(Condvar::new()),
+        hub: Arc::new(Hub::new(state)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
-        shutting_down: AtomicBool::new(false),
         update_notice: Arc::new(RwLock::new(None)),
         update_shutdown,
         reaper,
@@ -261,7 +257,7 @@ pub fn run() -> Result<()> {
     let update_thread = spawn_update_checker(&daemon, update_wait)?;
 
     let mut empty_since = Instant::now();
-    while !daemon.shutting_down.load(Ordering::SeqCst) {
+    while !daemon.hub.with(|state| state.shutting_down()) {
         let wait_for_accept = match listener.accept() {
             Ok((stream, _address)) => {
                 // A successful connect is activity from a client. Reset this
@@ -338,17 +334,12 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) struct Daemon {
-    /// Daemon boot identity. Runtime state is memory-only, so no cursor may
-    /// survive a restart.
-    pub(crate) instance_id: String,
     /// Bounded request-id to acceptance-receipt ledger. A caller that never
     /// saw its acceptance response replays the original receipt instead of
     /// creating a duplicate Session or execution.
     receipts: ReceiptLedger,
-    pub(crate) store: Arc<Mutex<Store>>,
-    pub(crate) submission_changed: Arc<Condvar>,
+    pub(crate) hub: Arc<Hub>,
     pub(crate) sessions: SessionMap,
-    pub(crate) shutting_down: AtomicBool,
     update_notice: Arc<RwLock<Option<Value>>>,
     update_shutdown: SyncSender<()>,
     pub(crate) reaper: Arc<Reaper>,
@@ -358,29 +349,30 @@ pub(crate) type SessionMap = Arc<RwLock<HashMap<SessionKey, Arc<AgentRuntime>>>>
 
 impl Daemon {
     fn request_shutdown(&self) {
-        signal_shutdown(&self.shutting_down, &self.update_shutdown);
+        signal_shutdown(&self.hub, &self.update_shutdown);
     }
 
     pub(crate) fn resolve_session(&self, selector: &str) -> Result<(SessionKey, SessionRecord)> {
-        let store = self.lock_store()?;
-        store
-            .resolve(selector)
-            .and_then(|key| Some((key, store.session(key)?)))
+        self.hub
+            .with(|state| {
+                let key = state.resolve(selector)?;
+                Some((key, state.session(key)?))
+            })
             .with_context(|| format!("session not found: {selector}"))
             .code(Code::NotFound)
     }
 
     /// The current record of a Session the caller already resolved.
     pub(crate) fn session(&self, key: SessionKey) -> Result<SessionRecord> {
-        self.lock_store()?
-            .session(key)
+        self.hub
+            .with(|state| state.session(key))
             .context("session not found")
             .code(Code::NotFound)
     }
 
     pub(crate) fn resolve_turn(&self, id: &str) -> Result<TurnRecord> {
-        self.lock_store()?
-            .get_turn(id)
+        self.hub
+            .with(|state| state.get_turn(id).cloned())
             .with_context(|| format!("turn not found: {id}"))
             .code(Code::NotFound)
     }
@@ -404,8 +396,8 @@ impl Daemon {
         key: SessionKey,
         candidate: &Arc<AgentRuntime>,
     ) -> bool {
-        // Release the runtime map before taking the store: the order
-        // elsewhere is store, then runtime map.
+        // Release the runtime map before entering the Hub: the order
+        // elsewhere is Hub, then runtime map.
         let mapped = self.sessions.read().is_ok_and(|sessions| {
             sessions
                 .get(&key)
@@ -413,14 +405,8 @@ impl Daemon {
         });
         mapped
             && self
-                .lock_store()
-                .is_ok_and(|store| store.runtime_generation_is_current(key, candidate.generation()))
-    }
-
-    pub(crate) fn lock_store(&self) -> Result<MutexGuard<'_, Store>> {
-        self.store
-            .lock()
-            .map_err(|_| anyhow!("session store lock poisoned"))
+                .hub
+                .with(|state| state.runtime_generation_is_current(key, candidate.generation()))
     }
 }
 
@@ -439,7 +425,6 @@ pub(crate) fn test_pause(name: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -449,10 +434,10 @@ pub(crate) mod tests {
     };
     use crate::ops::canonical_session_id;
     use crate::protocol::{ApprovalsMode, SessionState};
-    use crate::state::{NewSession, Store};
+    use crate::state::{Hub, NewSession, State};
 
-    pub(crate) fn ready_store(agent: &str) -> Store {
-        let store = Store::new();
+    pub(crate) fn ready_store(agent: &str) -> State {
+        let mut store = State::default();
         let session_id = canonical_session_id(agent, "thread-1");
         store
             .insert_session(&NewSession {
@@ -475,10 +460,10 @@ pub(crate) mod tests {
 
     #[test]
     fn queued_shutdown_signal_cannot_be_lost_before_wait() {
-        let shutting_down = AtomicBool::new(false);
+        let hub = Hub::new(State::default());
         let (shutdown_sender, shutdown_receiver) = mpsc::sync_channel(1);
-        signal_shutdown(&shutting_down, &shutdown_sender);
-        assert!(shutting_down.load(Ordering::SeqCst));
+        signal_shutdown(&hub, &shutdown_sender);
+        assert!(hub.with(|state| state.shutting_down()));
         assert!(!wait_for_update_check(
             &shutdown_receiver,
             Duration::from_secs(1)

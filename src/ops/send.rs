@@ -14,7 +14,7 @@ use crate::providers::codex_runtime::CodexStart;
 use crate::providers::{AgentRuntime, sanitize_message};
 use crate::server::rpc::{ActionHint, params_string};
 use crate::server::{Daemon, test_pause};
-use crate::state::SessionKey;
+use crate::state::{SessionKey, State};
 
 /// A short confirmation window covers the normal provider acknowledgement
 /// without turning submission into observation. Expiry is a successful
@@ -89,13 +89,15 @@ impl Daemon {
             AgentRuntime::Codex { .. } => {
                 // The reservation is for the runtime captured above; a
                 // restart in between makes the lifecycle refuse it as stale.
-                let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
-                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
-                (turn, acceptance_cursor)
+                self.hub.with(|state| -> Result<_> {
+                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
+                    let turn =
+                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
+                    Ok((turn, acceptance_cursor))
+                })?
             }
             AgentRuntime::Claude { turns, .. } => {
-                // Keep the established turns-then-store lock order. The unread
+                // Keep the established turns-then-Hub lock order. The unread
                 // prompt reservation and active execution become visible as a
                 // single operation before the transport write can begin.
                 let mut turns = turns
@@ -103,20 +105,26 @@ impl Daemon {
                     .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
                 // The reservation is for the runtime captured above; a
                 // restart in between makes the lifecycle refuse it as stale.
-                let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
-                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
+                let reserved = self.hub.with(|state| -> Result<_> {
+                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
+                    let turn =
+                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
+                    Ok((turn, acceptance_cursor))
+                })?;
                 test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_RESERVATION_MS");
                 turns.begin(claude_uuid.as_deref().unwrap_or_default());
-                (turn, acceptance_cursor)
+                reserved
             }
             AgentRuntime::Acp { turn: acp_turn, .. } => {
                 let mut acp_turn = acp_turn
                     .lock()
                     .map_err(|_| anyhow!("ACP turn state lock poisoned"))?;
-                let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
-                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
+                let (turn, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
+                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
+                    let turn =
+                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
+                    Ok((turn, acceptance_cursor))
+                })?;
                 acp_turn.begin(&turn_id, turn.execution_seq);
                 (turn, acceptance_cursor)
             }
@@ -124,7 +132,7 @@ impl Daemon {
         // Build a receipt-safe snapshot before provider delivery. After the
         // delivery boundary, internal observation failures must degrade to a
         // pending receipt rather than erase idempotency and invite a retry.
-        let fallback_public_session = self.public_session(key, session)?;
+        let fallback_public_session = self.public_session(key, session);
         let mut synchronously_confirmed = false;
         let mut window_spent = false;
         // One receipt window covers delivery and acknowledgement together.
@@ -140,7 +148,7 @@ impl Daemon {
                 // `pending` and that thread records the outcome when it comes.
                 let (sender, outcome) = mpsc::channel();
                 let starter = CodexStart {
-                    store: Arc::clone(&self.store),
+                    hub: Arc::clone(&self.hub),
                     control: Arc::clone(control),
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
@@ -166,12 +174,14 @@ impl Daemon {
                     window_spent = true;
                 }
                 if let Err(error) = delivered {
-                    self.lock_store()?.fail_execution(
-                        &turn_id,
-                        runtime.generation(),
-                        "provider_error",
-                        &sanitize_message(&error.to_string()),
-                    );
+                    self.hub.with(|state| {
+                        state.fail_execution(
+                            &turn_id,
+                            runtime.generation(),
+                            "provider_error",
+                            &sanitize_message(&error.to_string()),
+                        )
+                    });
                     return Err(crate::error::with_code(error, Code::SessionUnavailable));
                 }
             }
@@ -182,14 +192,13 @@ impl Daemon {
                 ..
             } => {
                 let worker = AcpPrompt {
-                    store: Arc::clone(&self.store),
+                    hub: Arc::clone(&self.hub),
                     control: Arc::clone(control),
                     provider_session_id: provider_session_id.clone(),
                     session: key,
                     turn_id: turn_id.clone(),
                     generation: runtime.generation(),
                     turn: Arc::clone(acp_turn),
-                    submission_changed: Arc::clone(&self.submission_changed),
                     prompt: prompt.to_owned(),
                 };
                 std::thread::Builder::new()
@@ -199,15 +208,13 @@ impl Daemon {
             }
         }
         let confirmed = synchronously_confirmed
-            || (!window_spent
-                && self
-                    .wait_for_submission_confirmation(&turn_id, receipt_deadline)
-                    .unwrap_or(false));
+            || (!window_spent && self.wait_for_submission_confirmation(&turn_id, receipt_deadline));
         let submission = if confirmed { "confirmed" } else { "pending" };
         let public_session = self
             .session(key)
-            .and_then(|current| self.public_session(key, &current))
-            .unwrap_or(fallback_public_session);
+            .map_or(fallback_public_session, |current| {
+                self.public_session(key, &current)
+            });
         let mut result = json!({
             "session": public_session,
             "execution_seq": turn.execution_seq,
@@ -262,7 +269,7 @@ impl Daemon {
         let turn = session
             .active_turn_id
             .as_deref()
-            .and_then(|id| self.lock_store().ok()?.get_turn(id))
+            .and_then(|id| self.hub.with(|state| state.get_turn(id).cloned()))
             .with_context(|| format!("Session {} has no running execution to steer", session.id))
             .code(Code::NoActiveExecution)?;
         let runtime_generation = runtime.generation();
@@ -288,7 +295,7 @@ impl Daemon {
         };
         let current = self.session(key)?;
         Ok(json!({
-            "session": self.public_session(key, &current)?,
+            "session": self.public_session(key, &current),
             "execution_seq": turn.execution_seq,
             "steer": "accepted",
             "cursor": cursor,
@@ -317,7 +324,7 @@ impl Daemon {
         let old_turn = session
             .active_turn_id
             .as_deref()
-            .and_then(|id| self.lock_store().ok()?.get_turn(id))
+            .and_then(|id| self.hub.with(|state| state.get_turn(id).cloned()))
             .context("Session has no active execution to interrupt")
             .code(Code::NoActiveExecution)?;
         let canceled = self.cancel_session(&json!({
@@ -354,45 +361,17 @@ impl Daemon {
                 )
             })
             .code(Code::SessionUnavailable)?;
-        let cursor = {
-            let store = self.lock_store()?;
-            if !store.execution_is_current(
+        let cursor = self.hub.with(|state| Self::begin_steer(state, delivery))?;
+        let delivered = control.steer_turn(thread_id, provider_turn_id, delivery.text);
+        self.hub.with(|state| {
+            state.finish_steer_attempt(
                 delivery.key,
                 delivery.runtime_generation,
-                &delivery.turn.id,
-                delivery.turn.execution_seq,
-            ) {
-                fail!(
-                    NoActiveExecution,
-                    "execution on Session {} ended before steer delivery",
-                    delivery.session.id
-                );
-            }
-            let cursor = Self::acceptance_cursor(&store, delivery.key)?;
-            if !store.begin_steer_attempt(
-                delivery.key,
-                delivery.runtime_generation,
-                &delivery.turn.id,
-                delivery.turn.execution_seq,
                 delivery.attempt_id,
                 delivery.text,
-            ) {
-                fail!(
-                    NoActiveExecution,
-                    "execution on Session {} ended before steer delivery",
-                    delivery.session.id
-                );
-            }
-            cursor
-        };
-        let delivered = control.steer_turn(thread_id, provider_turn_id, delivery.text);
-        self.lock_store()?.finish_steer_attempt(
-            delivery.key,
-            delivery.runtime_generation,
-            delivery.attempt_id,
-            delivery.text,
-            delivered.is_ok(),
-        );
+                delivered.is_ok(),
+            )
+        });
         delivered.code(Code::SessionUnavailable)?;
         Ok(cursor)
     }
@@ -406,21 +385,50 @@ impl Daemon {
         let mut turns = turn_state
             .lock()
             .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
-        let store = self.lock_store()?;
-        if !store.execution_is_current(
+        let cursor = self.hub.with(|state| Self::begin_steer(state, delivery))?;
+        turns.add_steer(delivery.attempt_id, delivery.text);
+        drop(turns);
+        if let Err(error) = process.send_user(delivery.attempt_id, delivery.text) {
+            let mut turns = turn_state
+                .lock()
+                .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
+            self.hub.with(|state| {
+                state.finish_steer_attempt(
+                    delivery.key,
+                    delivery.runtime_generation,
+                    delivery.attempt_id,
+                    delivery.text,
+                    false,
+                )
+            });
+            turns.discard_without_record(delivery.attempt_id);
+            return Err(crate::error::with_code(error, Code::SessionUnavailable));
+        }
+        Ok(cursor)
+    }
+
+    /// Claim the running execution for a steer and position the caller's
+    /// cursor before it.
+    fn begin_steer(state: &mut State, delivery: &SteerDelivery<'_>) -> Result<String> {
+        let ended = || {
+            crate::error::coded(
+                Code::NoActiveExecution,
+                format!(
+                    "execution on Session {} ended before steer delivery",
+                    delivery.session.id
+                ),
+            )
+        };
+        if !state.execution_is_current(
             delivery.key,
             delivery.runtime_generation,
             &delivery.turn.id,
             delivery.turn.execution_seq,
         ) {
-            fail!(
-                NoActiveExecution,
-                "execution on Session {} ended before steer delivery",
-                delivery.session.id
-            );
+            return Err(ended());
         }
-        let cursor = Self::acceptance_cursor(&store, delivery.key)?;
-        if !store.begin_steer_attempt(
+        let cursor = Self::acceptance_cursor(state, delivery.key)?;
+        if !state.begin_steer_attempt(
             delivery.key,
             delivery.runtime_generation,
             &delivery.turn.id,
@@ -428,58 +436,24 @@ impl Daemon {
             delivery.attempt_id,
             delivery.text,
         ) {
-            fail!(
-                NoActiveExecution,
-                "execution on Session {} ended before steer delivery",
-                delivery.session.id
-            );
-        }
-        turns.add_steer(delivery.attempt_id, delivery.text);
-        drop(store);
-        drop(turns);
-        if let Err(error) = process.send_user(delivery.attempt_id, delivery.text) {
-            let mut turns = turn_state
-                .lock()
-                .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
-            self.lock_store()?.finish_steer_attempt(
-                delivery.key,
-                delivery.runtime_generation,
-                delivery.attempt_id,
-                delivery.text,
-                false,
-            );
-            turns.discard_without_record(delivery.attempt_id);
-            return Err(crate::error::with_code(error, Code::SessionUnavailable));
+            return Err(ended());
         }
         Ok(cursor)
     }
 
-    fn wait_for_submission_confirmation(&self, turn_id: &str, deadline: Instant) -> Result<bool> {
-        let mut store = self.lock_store()?;
-        loop {
-            let turn = store
-                .get_turn(turn_id)
-                .context("accepted turn disappeared before provider confirmation")?;
-            if turn.started_at_ms.is_some() {
-                return Ok(true);
-            }
-            if turn.state.is_terminal() {
-                return Ok(false);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(false);
-            }
-            let (next, timeout) = self
-                .submission_changed
-                .wait_timeout(store, deadline.saturating_duration_since(now))
-                .map_err(|_| anyhow!("session store lock poisoned"))?;
-            store = next;
-            if timeout.timed_out() {
-                return Ok(store
-                    .get_turn(turn_id)
-                    .is_some_and(|turn| turn.started_at_ms.is_some()));
-            }
-        }
+    /// Whether the provider acknowledged the accepted turn before
+    /// `deadline`. A turn that ended or disappeared first is unconfirmed.
+    fn wait_for_submission_confirmation(&self, turn_id: &str, deadline: Instant) -> bool {
+        self.hub
+            .wait_until(deadline, |state| {
+                let Some(turn) = state.get_turn(turn_id) else {
+                    return Some(false);
+                };
+                if turn.started_at_ms.is_some() {
+                    return Some(true);
+                }
+                turn.state.is_terminal().then_some(false)
+            })
+            .unwrap_or(false)
     }
 }

@@ -1,64 +1,56 @@
 use serde_json::Value;
 
-use super::{SessionKey, Store, now_ms};
+use super::{SessionKey, State, now_ms};
 use crate::lifecycle::{Event, Execution};
 use crate::protocol::SessionState;
 use crate::requests::{
     Answer, AnswerClaim, Outcome, RequestDraft, RequestRecord, RequestTable, Resolution,
 };
 
-impl Store {
+impl State {
     /// Open a Request and block the Session on it. A Session that is not
     /// running an execution cannot be blocked, so the Request is not opened.
-    pub fn open_request(&self, key: SessionKey, draft: RequestDraft) -> Option<RequestRecord> {
-        let (key, generation, seq) = {
-            let state = self.state.borrow();
-            let key = state.ids.current(key);
-            let session = state.sessions.get(&key)?;
-            let execution = session.lifecycle.active()?;
-            if execution.cancel.is_some() {
-                return None;
-            }
-            (key, session.lifecycle.generation(), execution.seq)
-        };
+    pub fn open_request(&mut self, key: SessionKey, draft: RequestDraft) -> Option<RequestRecord> {
+        let key = self.ids.current(key);
+        let slot = self.slots.get(&key)?;
+        let execution = slot.lifecycle.active()?;
+        if execution.cancel.is_some() {
+            return None;
+        }
+        let (generation, seq) = (slot.lifecycle.generation(), execution.seq);
         let record = self
-            .state
-            .borrow_mut()
             .requests
             .entry(key)
             .or_default()
             .open(draft, Some(seq), now_ms());
+        self.changed(key);
         let _ = self.transition(key, generation, &Event::Blocked { seq }, None);
         Some(record)
     }
 
-    pub fn request(&self, key: SessionKey, id: &str) -> Option<RequestRecord> {
-        let state = self.state.borrow();
-        state
-            .requests
-            .get(&state.ids.current(key))?
-            .get(id)
-            .cloned()
+    pub fn request(&self, key: SessionKey, id: &str) -> Option<&RequestRecord> {
+        self.requests.get(&self.ids.current(key))?.get(id)
     }
 
     pub fn pending_requests(&self, key: SessionKey) -> Vec<RequestRecord> {
-        let state = self.state.borrow();
-        state
-            .requests
-            .get(&state.ids.current(key))
+        self.requests
+            .get(&self.ids.current(key))
             .map(RequestTable::pending)
             .unwrap_or_default()
     }
 
     pub fn begin_request_answer(
-        &self,
+        &mut self,
         key: SessionKey,
         id: &str,
         answer: &Answer,
     ) -> Option<AnswerClaim> {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state.requests.get_mut(&key)?.begin_answer(id, answer)
+        let key = self.ids.current(key);
+        let claim = self.requests.get_mut(&key)?.begin_answer(id, answer)?;
+        if matches!(claim, AnswerClaim::Started(_)) {
+            self.changed(key);
+        }
+        Some(claim)
     }
 
     pub fn answer_attempt_status(
@@ -67,10 +59,8 @@ impl Store {
         id: &str,
         attempt_id: u64,
     ) -> Option<(crate::requests::AnswerAttemptState, Option<Resolution>)> {
-        let state = self.state.borrow();
-        state
-            .requests
-            .get(&state.ids.current(key))?
+        self.requests
+            .get(&self.ids.current(key))?
             .answer_attempt_status(id, attempt_id)
     }
 
@@ -82,24 +72,23 @@ impl Store {
         attempt_id: u64,
         turn_id: &str,
     ) -> bool {
-        let state = self.state.borrow();
-        let key = state.ids.current(key);
-        let Some(session) = state.sessions.get(&key) else {
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
             return false;
         };
-        if session.lifecycle.generation() != runtime_generation
-            || !matches!(session.state(), SessionState::Busy | SessionState::Blocked)
-            || session.active_turn_id() != Some(turn_id)
+        if slot.lifecycle.generation() != runtime_generation
+            || !matches!(slot.state(), SessionState::Busy | SessionState::Blocked)
+            || slot.active_turn_id() != Some(turn_id)
         {
             return false;
         }
-        let Some(turn) = state.turns.get(turn_id) else {
+        let Some(turn) = self.turns.get(turn_id) else {
             return false;
         };
         if !turn.state.is_active() {
             return false;
         }
-        let Some(request) = state
+        let Some(request) = self
             .requests
             .get(&key)
             .and_then(|table| table.get(request_id))
@@ -130,14 +119,13 @@ impl Store {
         runtime_generation: u64,
         turn_id: &str,
         execution_seq: i64,
-    ) -> Option<Execution> {
-        let state = self.state.borrow();
-        let session = state.session(key)?;
-        let execution = session.lifecycle.active()?;
-        (session.lifecycle.generation() == runtime_generation
+    ) -> Option<&Execution> {
+        let slot = self.slot(key)?;
+        let execution = slot.lifecycle.active()?;
+        (slot.lifecycle.generation() == runtime_generation
             && execution.turn_id == turn_id
             && execution.seq == execution_seq)
-            .then(|| execution.clone())
+            .then_some(execution)
     }
 
     pub fn execution_can_cancel(
@@ -152,15 +140,14 @@ impl Store {
     }
 
     pub fn release_answer_waiter(&mut self, key: SessionKey, id: &str, attempt_id: u64) {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        if let Some(table) = state.requests.get_mut(&key) {
+        let key = self.ids.current(key);
+        if let Some(table) = self.requests.get_mut(&key) {
             table.release_answer_waiter(id, attempt_id);
         }
     }
 
     pub fn finish_request_answer(
-        &self,
+        &mut self,
         key: SessionKey,
         id: &str,
         attempt_id: u64,
@@ -168,121 +155,124 @@ impl Store {
         outcome: Outcome,
         receipt: Value,
     ) -> bool {
-        let resolved = {
-            let mut state = self.state.borrow_mut();
-            let key = state.ids.current(key);
-            state
-                .requests
-                .get_mut(&key)
-                .and_then(|table| {
-                    table.deliver_with_receipt(
-                        id,
-                        attempt_id,
-                        answer,
-                        Resolution {
-                            outcome,
-                            answer: Some(answer.clone()),
-                        },
-                        receipt,
-                    )
-                })
-                .is_some()
-        };
+        let key = self.ids.current(key);
+        let resolved = self
+            .requests
+            .get_mut(&key)
+            .and_then(|table| {
+                table.deliver_with_receipt(
+                    id,
+                    attempt_id,
+                    answer,
+                    Resolution {
+                        outcome,
+                        answer: Some(answer.clone()),
+                    },
+                    receipt,
+                )
+            })
+            .is_some();
         if resolved {
+            self.changed(key);
             self.unblock_if_settled(key);
         }
         resolved
     }
 
     pub fn retry_request_answer(
-        &self,
+        &mut self,
         key: SessionKey,
         id: &str,
         attempt_id: u64,
         answer: &Answer,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state
+        let key = self.ids.current(key);
+        let retried = self
             .requests
             .get_mut(&key)
-            .is_some_and(|table| table.retry_answer(id, attempt_id, answer))
+            .is_some_and(|table| table.retry_answer(id, attempt_id, answer));
+        if retried {
+            self.changed(key);
+        }
+        retried
     }
 
     pub fn fail_request_answer(
-        &self,
+        &mut self,
         key: SessionKey,
         id: &str,
         attempt_id: u64,
         answer: &Answer,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state
+        let key = self.ids.current(key);
+        let failed = self
             .requests
             .get_mut(&key)
-            .is_some_and(|table| table.fail_answer(id, attempt_id, answer))
+            .is_some_and(|table| table.fail_answer(id, attempt_id, answer));
+        if failed {
+            self.changed(key);
+        }
+        failed
     }
 
     /// Settle an old delivery failure only when the provider has already
     /// withdrawn the Request. This deliberately does not change Session or
     /// execution state, which may belong to a replacement runtime.
     pub fn fail_withdrawn_request_answer(
-        &self,
+        &mut self,
         key: SessionKey,
         id: &str,
         attempt_id: u64,
         answer: &Answer,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state
+        let key = self.ids.current(key);
+        let failed = self
             .requests
             .get_mut(&key)
-            .is_some_and(|table| table.fail_withdrawn_answer(id, attempt_id, answer))
+            .is_some_and(|table| table.fail_withdrawn_answer(id, attempt_id, answer));
+        if failed {
+            self.changed(key);
+        }
+        failed
     }
 
     /// Close pending Requests as canceled: all of them, or the one the
-    /// provider withdrew.
+    /// provider withdrew. Returns the Requests it closed; one whose answer is
+    /// being delivered is only marked withdrawn and settles with that answer.
     pub fn cancel_requests(
-        &self,
+        &mut self,
         key: SessionKey,
         provider_key: Option<&str>,
     ) -> Vec<RequestRecord> {
-        let closed = {
-            let mut state = self.state.borrow_mut();
-            let key = state.ids.current(key);
-            state
-                .requests
-                .get_mut(&key)
-                .map(|table| table.cancel(provider_key))
-                .unwrap_or_default()
-        };
+        let key = self.ids.current(key);
+        let closed = self
+            .requests
+            .get_mut(&key)
+            .map(|table| table.cancel(provider_key))
+            .unwrap_or_default();
         if !closed.is_empty() {
+            self.changed(key);
             self.unblock_if_settled(key);
         }
         closed
     }
 
-    fn unblock_if_settled(&self, key: SessionKey) {
-        let (generation, seq) = {
-            let state = self.state.borrow();
-            let key = state.ids.current(key);
-            let Some(session) = state.sessions.get(&key) else {
-                return;
-            };
-            let Some(execution) = session.lifecycle.active() else {
-                return;
-            };
-            if state
-                .requests
-                .get(&key)
-                .is_some_and(RequestTable::has_pending)
-            {
-                return;
-            }
-            (session.lifecycle.generation(), execution.seq)
+    fn unblock_if_settled(&mut self, key: SessionKey) {
+        let key = self.ids.current(key);
+        let Some(slot) = self.slots.get(&key) else {
+            return;
         };
+        let Some(execution) = slot.lifecycle.active() else {
+            return;
+        };
+        if self
+            .requests
+            .get(&key)
+            .is_some_and(RequestTable::has_pending)
+        {
+            return;
+        }
+        let (generation, seq) = (slot.lifecycle.generation(), execution.seq);
         let _ = self.transition(key, generation, &Event::Unblocked { seq }, None);
     }
 }

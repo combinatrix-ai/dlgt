@@ -1,12 +1,16 @@
-use super::{BindError, NewSession, SessionKey, Store};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use super::{BindError, Hub, NewSession, SessionKey, State};
 use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::requests::{Answer, Outcome, ProviderRequest, RequestDraft, RequestKind};
 
-fn ready_store() -> Store {
-    let store = Store::new();
+fn ready_store() -> State {
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -25,14 +29,14 @@ fn ready_store() -> Store {
     store
 }
 
-fn mark_ready(store: &Store, selector: &str) {
+fn mark_ready(store: &mut State, selector: &str) {
     let key = store.key(selector);
     assert!(store.set_session_running(key));
     assert!(store.set_session_state(key, SessionState::Idle));
 }
 
 /// Publish `id` for the Session `selector` names, as its own generation.
-fn bind(store: &Store, selector: &str, id: &str) -> SessionKey {
+fn bind(store: &mut State, selector: &str, id: &str) -> SessionKey {
     let key = store.key(selector);
     let generation = store.runtime_generation(key).unwrap_or_default();
     store
@@ -40,7 +44,7 @@ fn bind(store: &Store, selector: &str, id: &str) -> SessionKey {
         .unwrap_or_else(|error| panic!("failed to bind {id}: {error}"))
 }
 
-fn insert(store: &Store, id: &str, alias: &str) -> SessionKey {
+fn insert(store: &mut State, id: &str, alias: &str) -> SessionKey {
     store
         .insert_session(&NewSession {
             id,
@@ -57,7 +61,7 @@ fn insert(store: &Store, id: &str, alias: &str) -> SessionKey {
 }
 
 /// Run one execution of the Session `key` names to a completed result.
-fn complete(store: &Store, key: SessionKey, turn_id: &str) {
+fn complete(store: &mut State, key: SessionKey, turn_id: &str) {
     store
         .insert_turn(turn_id, key, "prompt")
         .unwrap_or_else(|error| panic!("failed to insert {turn_id}: {error}"));
@@ -69,7 +73,7 @@ fn complete(store: &Store, key: SessionKey, turn_id: &str) {
     );
 }
 
-fn execution_seqs(store: &Store, key: SessionKey, after: i64) -> Vec<i64> {
+fn execution_seqs(store: &State, key: SessionKey, after: i64) -> Vec<i64> {
     store
         .results_after(key, after, 16)
         .0
@@ -80,7 +84,7 @@ fn execution_seqs(store: &Store, key: SessionKey, after: i64) -> Vec<i64> {
 
 #[test]
 fn retains_the_requested_approvals_mode() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "claude:thread-1",
@@ -104,7 +108,7 @@ fn retains_the_requested_approvals_mode() {
 
 #[test]
 fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
-    let store = ready_store();
+    let mut store = ready_store();
     let first = store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
@@ -133,7 +137,7 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
         .unwrap_or_default();
     store.exited(store.key("codex:thread-1"), old_generation, "replaced");
     assert!(store.start_restarted_session(store.key("codex:thread-1"), old_generation));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_2", store.key("codex:thread-1"), "second")
         .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
@@ -181,7 +185,7 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
 
 #[test]
 fn retains_session_turn_and_event() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -195,7 +199,7 @@ fn retains_session_turn_and_event() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     let turn = store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -213,7 +217,7 @@ fn retains_session_turn_and_event() {
 
 #[test]
 fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "agy:conversation-1",
@@ -227,7 +231,7 @@ fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "agy:conversation-1");
+    mark_ready(&mut store, "agy:conversation-1");
     store
         .insert_turn("turn_1", store.key("agy:conversation-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -255,7 +259,7 @@ fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
 
 #[test]
 fn an_active_state_is_not_a_provider_finish_state() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -269,7 +273,7 @@ fn an_active_state_is_not_a_provider_finish_state() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -297,7 +301,7 @@ fn an_active_state_is_not_a_provider_finish_state() {
 
 #[test]
 fn unscoped_event_reads_include_session_events() {
-    let store = ready_store();
+    let mut store = ready_store();
     let key = store.key("codex:thread-1");
     let (all_before, session_before) = (
         store.read_events(None, 0).len(),
@@ -312,7 +316,7 @@ fn unscoped_event_reads_include_session_events() {
 
 #[test]
 fn a_running_execution_never_hides_the_previous_result() {
-    let store = ready_store();
+    let mut store = ready_store();
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -342,7 +346,7 @@ fn a_running_execution_never_hides_the_previous_result() {
 
 #[test]
 fn retained_events_are_never_rewritten_by_a_rekey() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "internal:LAUNCH01",
@@ -360,7 +364,7 @@ fn retained_events_are_never_rewritten_by_a_rekey() {
     store.record_event(Some(launch), None, "session.created");
     let before = store.read_events(None, 0);
 
-    bind(&store, "internal:LAUNCH01", "claude:provider-1");
+    bind(&mut store, "internal:LAUNCH01", "claude:provider-1");
     store.record_event(Some(launch), None, "session.created");
 
     let after = store.read_events(None, 0);
@@ -375,7 +379,7 @@ fn retained_events_are_never_rewritten_by_a_rekey() {
 
 #[test]
 fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "claude:first",
@@ -389,11 +393,11 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "claude:first");
+    mark_ready(&mut store, "claude:first");
     // What a provider callback captures when its process starts.
     let key = store.key("claude:first");
     let first = store.runtime_generation(key).unwrap_or_default();
-    let id = |store: &Store| store.session(key).map(|session| session.meta.id);
+    let id = |store: &State| store.session(key).map(|session| session.meta.id);
 
     let rotated = store
         .bind_session_id(key, first, "claude:second")
@@ -429,12 +433,12 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
 
 #[test]
 fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
-    let store = Store::new();
-    let key = insert(&store, "claude:first", "@worker");
-    mark_ready(&store, "claude:first");
+    let mut store = State::default();
+    let key = insert(&mut store, "claude:first", "@worker");
+    mark_ready(&mut store, "claude:first");
     // What a restart observes before it claims the Session.
     let generation = store.runtime_generation(key).unwrap_or_default();
-    bind(&store, "claude:first", "claude:second");
+    bind(&mut store, "claude:first", "claude:second");
 
     assert_eq!(
         store
@@ -457,7 +461,7 @@ fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
 
 #[test]
 fn retained_events_survive_result_eviction_and_rekey_unchanged() {
-    let store = ready_store();
+    let mut store = ready_store();
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -479,7 +483,7 @@ fn retained_events_survive_result_eviction_and_rekey_unchanged() {
 
     // The turn the event described is gone, and the public ID rotated.
     store.evict_turn_for_test("turn_1");
-    bind(&store, "codex:thread-1", "codex:thread-2");
+    bind(&mut store, "codex:thread-1", "codex:thread-2");
 
     let after = store
         .read_events(Some(key), 0)
@@ -499,7 +503,7 @@ fn retained_events_survive_result_eviction_and_rekey_unchanged() {
 
 #[test]
 fn provider_retry_events_keep_only_the_attempt_number() {
-    let store = ready_store();
+    let mut store = ready_store();
     store.record_provider_retry_event(Some(store.key("codex:thread-1")), None, 3);
 
     let event = store
@@ -512,7 +516,7 @@ fn provider_retry_events_keep_only_the_attempt_number() {
 
 #[test]
 fn stopped_session_releases_its_alias() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:old-session",
@@ -526,7 +530,7 @@ fn stopped_session_releases_its_alias() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:old-session");
+    mark_ready(&mut store, "codex:old-session");
     store.set_session_stopped(store.key("codex:old-session"));
     store
         .insert_session(&NewSession {
@@ -556,7 +560,7 @@ fn stopped_session_releases_its_alias() {
 
 #[test]
 fn terminal_session_can_restart_without_losing_identity() {
-    let store = Store::new();
+    let mut store = State::default();
     let harness_options = vec!["permission-mode=auto".to_owned()];
     store
         .insert_session(&NewSession {
@@ -571,7 +575,7 @@ fn terminal_session_can_restart_without_losing_identity() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "claude:provider-thread");
+    mark_ready(&mut store, "claude:provider-thread");
     store.set_session_stopped(store.key("claude:provider-thread"));
 
     assert!(
@@ -622,7 +626,7 @@ fn terminal_session_can_restart_without_losing_identity() {
 
 #[test]
 fn terminal_session_cannot_restart_after_its_alias_is_reused() {
-    let store = Store::new();
+    let mut store = State::default();
     for id in ["codex:old-session", "codex:new-session"] {
         store
             .insert_session(&NewSession {
@@ -637,7 +641,7 @@ fn terminal_session_cannot_restart_after_its_alias_is_reused() {
                 approvals: ApprovalsMode::Auto,
             })
             .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"));
-        mark_ready(&store, id);
+        mark_ready(&mut store, id);
         if id == "codex:old-session" {
             store.set_session_stopped(store.key(id));
         }
@@ -661,7 +665,7 @@ fn terminal_session_cannot_restart_after_its_alias_is_reused() {
 
 #[test]
 fn active_session_can_enter_restart_without_releasing_its_alias() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -675,7 +679,7 @@ fn active_session_can_enter_restart_without_releasing_its_alias() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
 
     assert!(
         store
@@ -722,7 +726,7 @@ fn active_session_can_enter_restart_without_releasing_its_alias() {
 
 #[test]
 fn process_exit_interrupts_active_turn() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -736,7 +740,7 @@ fn process_exit_interrupts_active_turn() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -789,6 +793,7 @@ fn a_terminal_result_ignores_every_late_report() {
 
     let mut after = store
         .get_turn("turn_1")
+        .cloned()
         .unwrap_or_else(|| panic!("turn missing"));
     // The provider's own turn ID is routing data, not part of the result.
     after.provider_turn_id = None;
@@ -797,7 +802,7 @@ fn a_terminal_result_ignores_every_late_report() {
 
 #[test]
 fn an_answer_started_before_a_rotation_commits_after_it() {
-    let store = ready_store();
+    let mut store = ready_store();
     let key = store.key("codex:thread-1");
     store
         .insert_turn("turn_1", key, "hello")
@@ -810,7 +815,7 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
     else {
         panic!("answer was not started");
     };
-    bind(&store, "codex:thread-1", "codex:thread-2");
+    bind(&mut store, "codex:thread-1", "codex:thread-2");
     assert!(store.finish_request_answer(
         key,
         &request.id,
@@ -828,7 +833,7 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
 
 #[test]
 fn only_one_turn_can_claim_a_session() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -842,7 +847,7 @@ fn only_one_turn_can_claim_a_session() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
@@ -855,7 +860,7 @@ fn only_one_turn_can_claim_a_session() {
 
 #[test]
 fn claude_cannot_claim_a_turn_before_session_start() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "claude:session",
@@ -880,7 +885,7 @@ fn claude_cannot_claim_a_turn_before_session_start() {
 
 #[test]
 fn stop_must_match_a_running_provider_turn() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -894,7 +899,7 @@ fn stop_must_match_a_running_provider_turn() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -913,7 +918,7 @@ fn stop_must_match_a_running_provider_turn() {
 
 #[test]
 fn late_cancel_cannot_clear_a_newer_active_turn() {
-    let mut store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -927,7 +932,7 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
@@ -953,7 +958,7 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
 
 #[test]
 fn active_cancel_waits_for_provider_quiescence() {
-    let mut store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -967,7 +972,7 @@ fn active_cancel_waits_for_provider_quiescence() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -997,7 +1002,7 @@ fn active_cancel_waits_for_provider_quiescence() {
 
 #[test]
 fn terminal_session_cannot_be_resurrected() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -1021,7 +1026,7 @@ fn terminal_session_cannot_be_resurrected() {
 
 #[test]
 fn provider_qualified_lookup_and_reservation_are_agent_scoped() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:shared-id",
@@ -1062,7 +1067,7 @@ fn provider_qualified_lookup_and_reservation_are_agent_scoped() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn launch_id_rekeys_every_retained_session_record() {
-    let store = Store::new();
+    let mut store = State::default();
     store
         .insert_session(&NewSession {
             id: "codex:thread-1",
@@ -1076,7 +1081,7 @@ fn launch_id_rekeys_every_retained_session_record() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert old Session: {error}"));
-    mark_ready(&store, "codex:thread-1");
+    mark_ready(&mut store, "codex:thread-1");
     store.append_message(store.key("codex:thread-1"), MessageBody::notice("old"));
     store.set_session_stopped(store.key("codex:thread-1"));
 
@@ -1093,7 +1098,7 @@ fn launch_id_rekeys_every_retained_session_record() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert launch Session: {error}"));
-    mark_ready(&store, "internal:ABC12345");
+    mark_ready(&mut store, "internal:ABC12345");
     let turn = store
         .insert_turn("turn_rekey", store.key("internal:ABC12345"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -1108,7 +1113,7 @@ fn launch_id_rekeys_every_retained_session_record() {
     let launch = store.key("internal:ABC12345");
     assert!(store.reserve_provider_session("codex:thread-1", launch));
     assert_eq!(
-        bind(&store, "internal:ABC12345", "codex:thread-1"),
+        bind(&mut store, "internal:ABC12345", "codex:thread-1"),
         retained
     );
 
@@ -1117,7 +1122,7 @@ fn launch_id_rekeys_every_retained_session_record() {
     assert_eq!(
         store
             .turn_for_execution(retained, turn.execution_seq)
-            .map(|turn| turn.id),
+            .map(|turn| turn.id.clone()),
         Some("turn_rekey".to_owned())
     );
     // The launch event keeps the identity it was written with; the
@@ -1144,19 +1149,19 @@ fn launch_id_rekeys_every_retained_session_record() {
 
 #[test]
 fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position() {
-    let store = Store::new();
-    let retained = insert(&store, "claude:retained", "@worker");
-    mark_ready(&store, "claude:retained");
+    let mut store = State::default();
+    let retained = insert(&mut store, "claude:retained", "@worker");
+    mark_ready(&mut store, "claude:retained");
     let first = store.reserve_cursor(retained);
     store
         .store_cursor(retained, first, Cursor::new())
         .unwrap_or_else(|error| panic!("failed to store position {first}: {error}"));
-    complete(&store, retained, "turn_1");
-    complete(&store, retained, "turn_2");
+    complete(&mut store, retained, "turn_1");
+    complete(&mut store, retained, "turn_2");
     store.set_session_stopped(retained);
 
-    let launch = insert(&store, "internal:LAUNCH01", "@worker");
-    mark_ready(&store, "internal:LAUNCH01");
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
+    mark_ready(&mut store, "internal:LAUNCH01");
     // A fetch that addressed the launch reserved a position in its numbering.
     let reserved = store.reserve_cursor(launch);
     assert_eq!(
@@ -1165,7 +1170,7 @@ fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position(
     );
     assert!(store.reserve_provider_session("claude:retained", launch));
     assert_eq!(
-        bind(&store, "internal:LAUNCH01", "claude:retained"),
+        bind(&mut store, "internal:LAUNCH01", "claude:retained"),
         retained
     );
     let mut launch_cut = Cursor::new();
@@ -1188,12 +1193,12 @@ fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position(
 
 #[test]
 fn an_id_a_session_rotated_away_from_never_names_another_session() {
-    let store = Store::new();
-    let first = insert(&store, "claude:A", "@first");
-    mark_ready(&store, "claude:A");
-    bind(&store, "claude:A", "claude:B");
-    let other = insert(&store, "claude:C", "@other");
-    mark_ready(&store, "claude:C");
+    let mut store = State::default();
+    let first = insert(&mut store, "claude:A", "@first");
+    mark_ready(&mut store, "claude:A");
+    bind(&mut store, "claude:A", "claude:B");
+    let other = insert(&mut store, "claude:C", "@other");
+    mark_ready(&mut store, "claude:C");
     let generation = store.runtime_generation(other).unwrap_or_default();
 
     assert!(
@@ -1228,7 +1233,7 @@ fn an_id_a_session_rotated_away_from_never_names_another_session() {
         Some("claude:C")
     );
     assert_eq!(
-        bind(&store, "claude:B", "claude:A"),
+        bind(&mut store, "claude:B", "claude:A"),
         first,
         "the Session an ID names can rotate back to it"
     );
@@ -1236,14 +1241,14 @@ fn an_id_a_session_rotated_away_from_never_names_another_session() {
 
 #[test]
 fn a_published_session_never_merges_into_a_stopped_one() {
-    let store = Store::new();
-    let stopped = insert(&store, "claude:A", "@stopped");
-    mark_ready(&store, "claude:A");
-    complete(&store, stopped, "turn_a");
+    let mut store = State::default();
+    let stopped = insert(&mut store, "claude:A", "@stopped");
+    mark_ready(&mut store, "claude:A");
+    complete(&mut store, stopped, "turn_a");
     store.set_session_stopped(stopped);
-    let live = insert(&store, "claude:B", "@live");
-    mark_ready(&store, "claude:B");
-    complete(&store, live, "turn_b");
+    let live = insert(&mut store, "claude:B", "@live");
+    mark_ready(&mut store, "claude:B");
+    complete(&mut store, live, "turn_b");
     let generation = store.runtime_generation(live).unwrap_or_default();
 
     assert!(
@@ -1257,9 +1262,9 @@ fn a_published_session_never_merges_into_a_stopped_one() {
 
 #[test]
 fn an_ended_session_never_binds_a_late_rotation() {
-    let store = Store::new();
-    let retained = insert(&store, "claude:A", "@worker");
-    mark_ready(&store, "claude:A");
+    let mut store = State::default();
+    let retained = insert(&mut store, "claude:A", "@worker");
+    mark_ready(&mut store, "claude:A");
     let generation = store.runtime_generation(retained).unwrap_or_default();
     store.set_session_stopped(retained);
     assert!(
@@ -1277,7 +1282,7 @@ fn an_ended_session_never_binds_a_late_rotation() {
     );
     assert_eq!(store.resolve("claude:B"), None);
 
-    let launch = insert(&store, "internal:LAUNCH01", "@worker");
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
     let launch_generation = store.runtime_generation(launch).unwrap_or_default();
     store.set_session_failed(launch);
     assert!(
@@ -1292,12 +1297,12 @@ fn an_ended_session_never_binds_a_late_rotation() {
 
 #[test]
 fn an_alias_names_a_launch_only_once_it_is_published() {
-    let store = Store::new();
-    let retained = insert(&store, "claude:A", "@worker");
-    mark_ready(&store, "claude:A");
+    let mut store = State::default();
+    let retained = insert(&mut store, "claude:A", "@worker");
+    mark_ready(&mut store, "claude:A");
     store.set_session_stopped(retained);
-    let launch = insert(&store, "internal:LAUNCH01", "@worker");
-    mark_ready(&store, "internal:LAUNCH01");
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
+    mark_ready(&mut store, "internal:LAUNCH01");
 
     assert_eq!(
         store.resolve("@worker"),
@@ -1306,15 +1311,15 @@ fn an_alias_names_a_launch_only_once_it_is_published() {
     );
     assert_eq!(store.resolve("internal:LAUNCH01"), Some(launch));
     assert!(store.reserve_provider_session("claude:A", launch));
-    assert_eq!(bind(&store, "internal:LAUNCH01", "claude:A"), retained);
+    assert_eq!(bind(&mut store, "internal:LAUNCH01", "claude:A"), retained);
     assert_eq!(store.resolve("@worker"), Some(retained));
 }
 
 #[test]
 fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
-    let store = Store::new();
-    let key = insert(&store, "claude:A", "@worker");
-    mark_ready(&store, "claude:A");
+    let mut store = State::default();
+    let key = insert(&mut store, "claude:A", "@worker");
+    mark_ready(&mut store, "claude:A");
     let generation = store.runtime_generation(key).unwrap_or_default();
     store
         .begin_session_restart(key, generation, "claude:A")
@@ -1333,8 +1338,8 @@ fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
     );
     assert_eq!(store.resolve("claude:B"), None);
 
-    let stopping = insert(&store, "claude:C", "@stop");
-    mark_ready(&store, "claude:C");
+    let stopping = insert(&mut store, "claude:C", "@stop");
+    mark_ready(&mut store, "claude:C");
     let stop_gen = store.runtime_generation(stopping).unwrap_or_default();
     store
         .begin_stop(stopping, stop_gen, false)
@@ -1351,19 +1356,19 @@ fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
 
 #[test]
 fn an_unreserved_launch_never_merges_into_a_stopped_session() {
-    let store = Store::new();
-    let stopped_a = insert(&store, "claude:A", "@a");
-    mark_ready(&store, "claude:A");
-    complete(&store, stopped_a, "turn_a");
+    let mut store = State::default();
+    let stopped_a = insert(&mut store, "claude:A", "@a");
+    mark_ready(&mut store, "claude:A");
+    complete(&mut store, stopped_a, "turn_a");
     store.set_session_stopped(stopped_a);
 
-    let stopped_b = insert(&store, "claude:B", "@b");
-    mark_ready(&store, "claude:B");
-    complete(&store, stopped_b, "turn_b");
+    let stopped_b = insert(&mut store, "claude:B", "@b");
+    mark_ready(&mut store, "claude:B");
+    complete(&mut store, stopped_b, "turn_b");
     store.set_session_stopped(stopped_b);
 
     // A fresh launch with no provider reservation must not absorb stopped_a.
-    let fresh = insert(&store, "internal:FRESH01", "@fresh");
+    let fresh = insert(&mut store, "internal:FRESH01", "@fresh");
     let fresh_gen = store.runtime_generation(fresh).unwrap_or_default();
     assert!(
         matches!(
@@ -1375,7 +1380,7 @@ fn an_unreserved_launch_never_merges_into_a_stopped_session() {
     assert_eq!(execution_seqs(&store, stopped_a, 0), [1]);
 
     // A launch that reserved claude:A must not merge into claude:B.
-    let wrong = insert(&store, "internal:WRONG01", "@wrong");
+    let wrong = insert(&mut store, "internal:WRONG01", "@wrong");
     let wrong_gen = store.runtime_generation(wrong).unwrap_or_default();
     assert!(store.reserve_provider_session("claude:A", wrong));
     assert!(
@@ -1390,9 +1395,9 @@ fn an_unreserved_launch_never_merges_into_a_stopped_session() {
 
 #[test]
 fn a_published_session_from_an_internal_harness_keeps_its_alias_and_events() {
-    let store = Store::new();
-    let launch = insert(&store, "internal:LAUNCH01", "@worker");
-    mark_ready(&store, "internal:LAUNCH01");
+    let mut store = State::default();
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
+    mark_ready(&mut store, "internal:LAUNCH01");
     assert!(!store.is_published(launch));
     assert_eq!(store.resolve("@worker"), None);
 
@@ -1403,7 +1408,10 @@ fn a_published_session_from_an_internal_harness_keeps_its_alias_and_events() {
         "pre-bind events leaked an unpublished launch ID"
     );
 
-    assert_eq!(bind(&store, "internal:LAUNCH01", "internal:acp-1"), launch);
+    assert_eq!(
+        bind(&mut store, "internal:LAUNCH01", "internal:acp-1"),
+        launch
+    );
     assert!(store.is_published(launch));
     assert_eq!(store.resolve("internal:LAUNCH01"), None);
     assert_eq!(store.resolve("internal:acp-1"), Some(launch));
@@ -1420,12 +1428,12 @@ fn a_published_session_from_an_internal_harness_keeps_its_alias_and_events() {
 
 #[test]
 fn a_session_never_binds_an_id_reserved_by_another_launch() {
-    let store = Store::new();
-    let reserving = insert(&store, "internal:RESUME01", "@resuming");
+    let mut store = State::default();
+    let reserving = insert(&mut store, "internal:RESUME01", "@resuming");
     assert!(store.reserve_provider_session("claude:external-1", reserving));
 
-    let other = insert(&store, "claude:other", "@other");
-    mark_ready(&store, "claude:other");
+    let other = insert(&mut store, "claude:other", "@other");
+    mark_ready(&mut store, "claude:other");
     let generation = store.runtime_generation(other).unwrap_or_default();
 
     assert!(
@@ -1462,8 +1470,8 @@ fn approval_draft(provider_key: &str) -> RequestDraft {
     }
 }
 
-fn busy_store() -> Store {
-    let store = ready_store();
+fn busy_store() -> State {
+    let mut store = ready_store();
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
@@ -1471,7 +1479,7 @@ fn busy_store() -> Store {
     store
 }
 
-fn state(store: &Store) -> SessionState {
+fn state(store: &State) -> SessionState {
     store
         .get_session("codex:thread-1")
         .unwrap_or_else(|| panic!("session missing"))
@@ -1480,7 +1488,7 @@ fn state(store: &Store) -> SessionState {
 
 #[test]
 fn a_session_is_blocked_exactly_while_a_request_is_pending() {
-    let store = busy_store();
+    let mut store = busy_store();
     let first = store
         .open_request(store.key("codex:thread-1"), approval_draft("p1"))
         .unwrap_or_else(|| panic!("request was not opened"));
@@ -1543,7 +1551,7 @@ fn a_session_is_blocked_exactly_while_a_request_is_pending() {
 
 #[test]
 fn an_idle_session_cannot_be_blocked() {
-    let store = ready_store();
+    let mut store = ready_store();
     assert!(
         store
             .open_request(store.key("codex:thread-1"), approval_draft("p1"))
@@ -1569,7 +1577,7 @@ fn ending_the_execution_closes_its_pending_requests_as_canceled() {
     assert_eq!(
         store
             .request(store.key("codex:thread-1"), "r1")
-            .and_then(|request| request.resolution)
+            .and_then(|request| request.resolution.as_ref())
             .map(|resolution| resolution.outcome),
         Some(Outcome::Canceled)
     );
@@ -1578,7 +1586,7 @@ fn ending_the_execution_closes_its_pending_requests_as_canceled() {
 
 #[test]
 fn a_refused_approval_is_counted_on_the_running_execution() {
-    let store = busy_store();
+    let mut store = busy_store();
     for decision in [Decision::Approved, Decision::Denied, Decision::TimedOut] {
         store.append_message(
             store.key("codex:thread-1"),
@@ -1599,7 +1607,7 @@ fn a_refused_approval_is_counted_on_the_running_execution() {
 
 #[test]
 fn the_effective_approvals_mode_reports_why_it_differs() {
-    let store = ready_store();
+    let mut store = ready_store();
     assert!(store.set_effective_approvals(
         store.key("codex:thread-1"),
         ApprovalsMode::Ask,
@@ -1628,4 +1636,59 @@ fn the_effective_approvals_mode_reports_why_it_differs() {
     );
     assert!(store.set_auth(store.key("codex:thread-1"), Auth::Subscription));
     assert!(!store.set_auth(store.key("codex:thread-1"), Auth::Subscription));
+}
+
+#[test]
+fn only_observable_changes_advance_the_change_stamps() {
+    let mut store = ready_store();
+    let worker = store.key("codex:thread-1");
+    let other = insert(&mut store, "claude:other", "@other");
+    let generation = store.runtime_generation(worker).unwrap_or_default();
+    let version = store.version();
+    let other_changed = store.changed_at(other);
+
+    store.touch_provider(worker);
+    store.set_launch_failure(worker, generation, json!({"code": "PROVIDER_ERROR"}));
+    assert_eq!(
+        store.version(),
+        version,
+        "provider liveness and diagnostics woke change waiters"
+    );
+
+    store
+        .insert_turn("turn_1", worker, "prompt")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    assert!(store.version() > version);
+    assert_eq!(store.changed_at(worker), Some(store.version()));
+    assert_eq!(
+        store.changed_at(other),
+        other_changed,
+        "a change to one Session moved another Session's stamp"
+    );
+}
+
+#[test]
+fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    store
+        .insert_turn("turn_1", key, "prompt")
+        .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+    let hub = Hub::new(store);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            hub.wait_until(deadline, |state| {
+                state
+                    .get_turn("turn_1")
+                    .filter(|turn| turn.state == TurnState::Running)
+                    .map(|turn| turn.provider_turn_id.clone())
+            })
+        });
+        hub.with(|state| state.mark_turn_started("turn_1", Some("provider-turn")));
+        waiter
+            .join()
+            .unwrap_or_else(|_| panic!("the waiter panicked"))
+    });
+    assert_eq!(started, Some(Some("provider-turn".to_owned())));
 }
