@@ -4954,26 +4954,54 @@ impl ReceiptLedger {
         }
         drop(state);
 
+        let mut reservation = ReceiptReservation {
+            ledger: self,
+            request_id,
+            digest,
+            receipt: None,
+        };
         let result = run();
+        reservation.receipt = result.as_ref().ok().cloned();
+        drop(reservation);
+        result
+    }
+}
+
+/// An acceptance in flight. Dropping it settles the reservation, also when
+/// the acceptance unwinds, so a duplicate never waits for a winner that is
+/// gone.
+struct ReceiptReservation<'a> {
+    ledger: &'a ReceiptLedger,
+    request_id: &'a str,
+    digest: u128,
+    /// The receipt to replay, once the acceptance succeeded.
+    receipt: Option<Value>,
+}
+
+impl Drop for ReceiptReservation<'_> {
+    fn drop(&mut self) {
+        // Settle even a poisoned ledger: a reservation left behind would make
+        // every retry of this request_id wait forever.
         let mut state = self
+            .ledger
             .state
             .lock()
-            .map_err(|_| anyhow!("request receipt lock poisoned"))?;
-        state.inflight.remove(request_id);
-        if let Ok(value) = result.as_ref() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.inflight.remove(self.request_id);
+        if let Some(value) = self.receipt.take() {
             state.completed.push_back(Receipt {
-                id: request_id.to_owned(),
-                digest,
-                value: value.clone(),
+                id: self.request_id.to_owned(),
+                digest: self.digest,
+                value,
             });
             while state.completed.len() > REQUEST_RECEIPT_LIMIT {
                 state.completed.pop_front();
             }
         }
         drop(state);
-        // A failed acceptance leaves no receipt, so a waiter retries it.
-        self.settled.notify_all();
-        result
+        // A failed or abandoned acceptance leaves no receipt, so a waiter
+        // retries it.
+        self.ledger.settled.notify_all();
     }
 }
 
@@ -7313,6 +7341,57 @@ mod tests {
             .unwrap_or_else(|| panic!("a different payload was accepted"));
         assert!(mismatch.to_string().contains("invalid request_id reuse"));
         assert_eq!(classify_error(&mismatch), "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn a_panicking_acceptance_releases_the_duplicate_waiting_on_it() {
+        let ledger = Arc::new(ReceiptLedger::default());
+        let (running, winner_running) = mpsc::channel();
+        let (crash, crash_now) = mpsc::channel::<()>();
+        let winner = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ledger.accept_once("retry-3", 9, || {
+                        let _ = running.send(());
+                        let _ = crash_now.recv();
+                        panic!("acceptance panicked mid-launch");
+                    })
+                }))
+            })
+        };
+        winner_running
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("the first acceptance never ran"));
+
+        let (settled, duplicate_settled) = mpsc::channel();
+        {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                let _ = settled.send(ledger.accept_once("retry-3", 9, || Ok(json!({"ok": true}))));
+            });
+        }
+        // Give the duplicate time to find the reservation and wait on it.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            duplicate_settled.try_recv().is_err(),
+            "the duplicate ran while the first acceptance was in flight"
+        );
+
+        drop(crash);
+        let unwound = winner
+            .join()
+            .unwrap_or_else(|_| panic!("the panic escaped catch_unwind"));
+        assert!(unwound.is_err(), "the panic must still reach the caller");
+        let value = duplicate_settled
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("the waiting duplicate never woke after the panic"))
+            .unwrap_or_else(|error| panic!("the duplicate acceptance failed: {error}"));
+        assert_eq!(
+            value,
+            json!({"ok": true}),
+            "a panicked acceptance leaves no receipt to replay"
+        );
     }
 
     #[test]
