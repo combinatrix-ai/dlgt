@@ -666,6 +666,7 @@ impl RequestTable {
         } else {
             record.answer_state = AnswerState::Pending;
         }
+        self.trim();
         true
     }
 
@@ -682,6 +683,7 @@ impl RequestTable {
         if let Some(attempt) = record.attempts.iter_mut().find(|a| a.id == attempt_id) {
             attempt.state = AnswerAttemptState::Failed;
         }
+        self.trim();
         true
     }
 
@@ -707,6 +709,7 @@ impl RequestTable {
         {
             attempt.state = AnswerAttemptState::Failed;
         }
+        self.trim();
         true
     }
 
@@ -763,7 +766,9 @@ impl RequestTable {
     }
 
     /// Drop the oldest resolved Requests beyond retention. Returns whether
-    /// it dropped any.
+    /// it dropped any. It runs wherever a Request resolves or loses its last
+    /// waiter, so a drop always lands in a change the caller reports; one
+    /// left for a later call could land in a cancel that closes nothing.
     fn trim(&mut self) -> bool {
         let resolved = self
             .records

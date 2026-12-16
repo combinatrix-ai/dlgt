@@ -1778,6 +1778,75 @@ fn a_request_retention_kept_for_its_waiter_is_dropped_observably() {
 }
 
 #[test]
+fn every_way_an_answer_fails_applies_request_retention_at_once() {
+    type Fail = fn(&mut State, SessionKey, &str, u64, &str) -> bool;
+    let ways: [(&str, Fail); 3] = [
+        ("an ambiguous delivery", |store, key, id, attempt, _| {
+            store.fail_request_answer(key, id, attempt, &Answer::Allow)
+        }),
+        (
+            "a withdrawal before the transport took it",
+            |store, key, id, attempt, provider_key| {
+                assert!(store.cancel_requests(key, Some(provider_key)).is_empty());
+                store.retry_request_answer(key, id, attempt, &Answer::Allow)
+            },
+        ),
+        (
+            "a withdrawal from a replaced runtime",
+            |store, key, id, attempt, provider_key| {
+                assert!(store.cancel_requests(key, Some(provider_key)).is_empty());
+                store.fail_withdrawn_request_answer(key, id, attempt, &Answer::Allow)
+            },
+        ),
+    ];
+    for (way, fail) in ways {
+        let mut store = busy_store();
+        let key = store.key("codex:thread-1");
+        let answer = |store: &mut State, index: usize| {
+            let request = store
+                .open_request(key, approval_draft(&format!("p{index}")))
+                .unwrap_or_else(|| panic!("request {index} was not opened"));
+            let Some(AnswerClaim::Started(attempt)) =
+                store.begin_request_answer(key, &request.id, &Answer::Allow)
+            else {
+                panic!("answer {index} did not start");
+            };
+            (request.id, attempt)
+        };
+        let mut resolved = Vec::new();
+        for index in 0..RESOLVED_RETENTION {
+            let (id, attempt) = answer(&mut store, index);
+            assert!(store.finish_request_answer(
+                key,
+                &id,
+                attempt,
+                &Answer::Allow,
+                Outcome::Allowed,
+                json!({}),
+            ));
+            resolved.push(id);
+        }
+
+        let (failing, attempt) = answer(&mut store, RESOLVED_RETENTION);
+        let provider_key = format!("p{RESOLVED_RETENTION}");
+        assert!(
+            fail(&mut store, key, &failing, attempt, &provider_key),
+            "{way}"
+        );
+        assert!(
+            store.request(key, &resolved[0]).is_none(),
+            "after {way}, retention left the oldest Request for a later call to drop"
+        );
+
+        // A later cancel that closes nothing has nothing to drop, unseen.
+        let version = store.version();
+        assert!(store.cancel_requests(key, Some("unknown")).is_empty());
+        assert!(store.request(key, &resolved[1]).is_some(), "{way}");
+        assert_eq!(store.version(), version, "{way}");
+    }
+}
+
+#[test]
 fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");
