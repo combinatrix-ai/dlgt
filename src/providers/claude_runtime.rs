@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::{AgentRuntime, LaunchError, publish_session_id, record_session_exit};
+use super::{AgentRuntime, LaunchError, PublishError, publish_session_id, record_session_exit};
 use crate::ops::cancel::spawn_claude_cancel_control;
 use crate::ops::canonical_session_id;
 use crate::provider::{LaunchOptions, claude_command};
@@ -74,14 +74,39 @@ impl Daemon {
                     claude::Action::Rekey(provider_id) => {
                         test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_REKEY_MS");
                         let canonical = canonical_session_id("claude", &provider_id);
-                        if let Err(error) = publish_session_id(
+                        match publish_session_id(
                             &event_store,
                             &event_sessions,
                             key,
                             event_generation,
                             &canonical,
                         ) {
-                            eprintln!("dlgt failed to rekey a rotated Claude session: {error:#}");
+                            Ok(_) => {}
+                            Err(PublishError::Conflict(reason)) => {
+                                eprintln!(
+                                    "dlgt rejected conflicting Claude session rotation: {reason}"
+                                );
+                                if let Ok(store) = event_store.lock() {
+                                    store.fail_session(
+                                        key,
+                                        event_generation,
+                                        "provider_id_conflict",
+                                        &reason,
+                                    );
+                                }
+                                event_changed.notify_all();
+                                // Stop the conflicting process outside all
+                                // locks so two Claude processes can never
+                                // run the same conversation concurrently.
+                                if let Some(process) = event_process.get().and_then(Weak::upgrade) {
+                                    process.force_stop();
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "dlgt failed to rekey a rotated Claude session: {error:#}"
+                                );
+                            }
                         }
                     }
                 }

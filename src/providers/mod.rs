@@ -9,7 +9,7 @@ pub(crate) mod codex_runtime;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow};
+use anyhow::anyhow;
 use serde_json::Value;
 
 use crate::lifecycle::Phase;
@@ -18,7 +18,7 @@ use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
 use crate::server::SessionMap;
-use crate::state::{SessionKey, Store};
+use crate::state::{BindError, SessionKey, Store};
 
 /// The provider process behind one Session and its structured channel.
 pub(crate) enum AgentRuntime {
@@ -155,28 +155,53 @@ impl From<anyhow::Error> for LaunchError {
     }
 }
 
+/// Why publishing a provider Session ID failed.
+#[derive(Debug)]
+pub(crate) enum PublishError {
+    Stale(String),
+    Conflict(String),
+    Lock(anyhow::Error),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale(message) | Self::Conflict(message) => formatter.write_str(message),
+            Self::Lock(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
 /// Publish `id` for the Session `key` names, provided the runtime of
-/// `generation` still owns it: a late rotation from a replaced process must
-/// not rename its replacement. A launch that resumes a retained Session
-/// continues under the retained key, and its runtime moves there with it.
+/// `generation` still owns a bindable phase: a late rotation from a replaced,
+/// restarting, stopping, or ended process must not rename its replacement. A
+/// launch that resumes a retained Session continues under the retained key,
+/// and its runtime moves there with it.
 pub(crate) fn publish_session_id(
     store: &Mutex<Store>,
     sessions: &SessionMap,
     key: SessionKey,
     generation: u64,
     id: &str,
-) -> Result<SessionKey> {
+) -> std::result::Result<SessionKey, PublishError> {
     let store = store
         .lock()
-        .map_err(|_| anyhow!("session store lock poisoned"))?;
+        .map_err(|_| PublishError::Lock(anyhow!("session store lock poisoned")))?;
     let launch = store.current_key(key);
-    let continued = store.bind_session_id(key, generation, id)?;
+    let continued = store
+        .bind_session_id(key, generation, id)
+        .map_err(|error| match error {
+            BindError::Stale(message) => PublishError::Stale(message),
+            BindError::Conflict(message) => PublishError::Conflict(message),
+        })?;
     let replaced = if continued == launch {
         None
     } else {
         let mut sessions = sessions
             .write()
-            .map_err(|_| anyhow!("session map lock poisoned"))?;
+            .map_err(|_| PublishError::Lock(anyhow!("session map lock poisoned")))?;
         sessions
             .remove(&launch)
             .and_then(|runtime| sessions.insert(continued, runtime))

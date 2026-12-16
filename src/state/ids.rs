@@ -1,12 +1,34 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{MemoryState, Store, StoredSession, now_ms};
-use crate::error::fail;
-use crate::lifecycle::Generation;
+use crate::lifecycle::{Generation, Phase};
 use crate::protocol::SessionRecord;
+
+/// Why publishing a provider Session ID was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindError {
+    /// The generation no longer owns an active bindable phase (replaced,
+    /// restarting, stopping, or already terminal): safe to ignore as a late
+    /// event.
+    Stale(String),
+    /// The owning generation reported an ID that already belongs to another
+    /// Session and was not reserved for a resume merge.
+    Conflict(String),
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale(message) | Self::Conflict(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for BindError {}
 
 /// A Session's identity for the daemon's lifetime. Public Session IDs rotate
 /// when Claude reports a new provider session, so everything a Session owns
@@ -72,47 +94,70 @@ impl MemoryState {
 
 impl Store {
     /// Publish `id` for the Session `key` names while `generation` still owns
-    /// it and the Session has not ended: a late rotation from a replaced or
-    /// exited process must not rename the Session. An ID the daemon already
-    /// published keeps naming its Session. Only an unpublished launch may
-    /// bind the ID a retained terminal Session holds, which resumes it: the
-    /// launch continues under the retained key with its cursors, messages,
-    /// results, and creation time. Returns the key the Session continues
-    /// under.
+    /// a bindable phase (`Starting`, `Idle`, or `Active`): a late rotation
+    /// from a replaced, restarting, stopping, or ended process must not rename
+    /// the Session. An ID the daemon already published keeps naming its
+    /// Session. Only an unpublished launch that reserved `id` via
+    /// `reserve_provider_session` may bind the ID a retained terminal Session
+    /// holds, which resumes it under the retained key with its cursors,
+    /// messages, results, and creation time. Returns the key the Session
+    /// continues under.
     pub fn bind_session_id(
         &self,
         key: SessionKey,
         generation: Generation,
         id: &str,
-    ) -> Result<SessionKey> {
+    ) -> std::result::Result<SessionKey, BindError> {
         let mut state = self.state.borrow_mut();
         let key = state.ids.current(key);
         let Some(session) = state.sessions.get(&key) else {
-            fail!(NotFound, "session not found");
+            return Err(BindError::Stale("session not found".to_owned()));
         };
-        if session.lifecycle.generation() != generation || session.record.state.is_terminal() {
-            bail!(
+        let bindable = matches!(
+            session.lifecycle.phase(),
+            Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
+        );
+        if session.lifecycle.generation() != generation || !bindable {
+            return Err(BindError::Stale(format!(
                 "Session {} was replaced or ended before its provider ID rotated",
                 session.record.id
-            );
+            )));
         }
         if session.record.id == id {
+            if let Some(session) = state.sessions.get_mut(&key) {
+                session.published = true;
+            }
             return Ok(key);
         }
-        let unpublished = session.record.id.starts_with("internal:");
+        let unpublished = !session.published;
+        let previous_id = session.record.id.clone();
         let retained = match state.ids.get(id) {
             Some(named) if named != key => match state.holder(id) {
-                Some((retained, holder)) if unpublished && holder.record.state.is_terminal() => {
+                Some((retained, holder))
+                    if unpublished
+                        && holder.record.state.is_terminal()
+                        && state.provider_reservations.get(id) == Some(&key) =>
+                {
                     Some(retained)
                 }
-                _ => bail!("session id already names another Session: {id}"),
+                _ => {
+                    return Err(BindError::Conflict(format!(
+                        "session id already names another Session: {id}"
+                    )));
+                }
             },
             _ => None,
         };
         let Some(retained) = retained else {
+            if unpublished {
+                // Drop the temporary launch ID once published so it stops
+                // resolving, while keeping every published ID append-only.
+                state.ids.ids.remove(&previous_id);
+            }
             state.ids.ids.insert(id.to_owned(), key);
             if let Some(session) = state.sessions.get_mut(&key) {
                 id.clone_into(&mut session.record.id);
+                session.published = true;
                 session.record.updated_at_ms = now_ms();
             }
             return Ok(key);
@@ -121,9 +166,11 @@ impl Store {
             state.sessions.remove(&key),
             state.sessions.remove(&retained),
         ) else {
-            fail!(NotFound, "session not found");
+            return Err(BindError::Stale("session not found".to_owned()));
         };
+        state.ids.ids.remove(&previous_id);
         id.clone_into(&mut launch.record.id);
+        launch.published = true;
         launch.record.created_at_ms = launch
             .record
             .created_at_ms
@@ -138,6 +185,14 @@ impl Store {
         state.evicted_result_seq.remove(&key);
         state.ids.resumed.insert(key, retained);
         Ok(retained)
+    }
+
+    /// Whether `key` has bound a public provider-qualified Session ID.
+    pub fn is_published(&self, key: SessionKey) -> bool {
+        self.state
+            .borrow()
+            .session(key)
+            .is_some_and(|session| session.published)
     }
 
     /// The key the Session `key` continues under.
@@ -176,9 +231,7 @@ impl Store {
     pub fn resolve(&self, selector: &str) -> Option<SessionKey> {
         let state = self.state.borrow();
         if let Some(key) = state.ids.get(selector)
-            && state.sessions.get(&key).is_some_and(|session| {
-                !selector.starts_with("internal:") || session.record.id == selector
-            })
+            && state.sessions.contains_key(&key)
         {
             return Some(key);
         }
@@ -186,9 +239,9 @@ impl Store {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.record.alias == selector
+                session.published
+                    && session.record.alias == selector
                     && !session.record.state.is_terminal()
-                    && !session.record.id.starts_with("internal:")
             })
             .max_by_key(|(_, session)| session.record.created_at_ms)
             .map(|(&key, _)| key)

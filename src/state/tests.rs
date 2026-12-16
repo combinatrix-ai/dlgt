@@ -1,4 +1,4 @@
-use super::{NewSession, SessionKey, Store};
+use super::{BindError, NewSession, SessionKey, Store};
 use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
@@ -1106,6 +1106,7 @@ fn launch_id_rekeys_every_retained_session_record() {
 
     let retained = store.key("codex:thread-1");
     let launch = store.key("internal:ABC12345");
+    assert!(store.reserve_provider_session("codex:thread-1", launch));
     assert_eq!(
         bind(&store, "internal:ABC12345", "codex:thread-1"),
         retained
@@ -1162,6 +1163,7 @@ fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position(
         reserved, first,
         "both Sessions number their positions from 1"
     );
+    assert!(store.reserve_provider_session("claude:retained", launch));
     assert_eq!(
         bind(&store, "internal:LAUNCH01", "claude:retained"),
         retained
@@ -1195,9 +1197,10 @@ fn an_id_a_session_rotated_away_from_never_names_another_session() {
     let generation = store.runtime_generation(other).unwrap_or_default();
 
     assert!(
-        store
-            .bind_session_id(other, generation, "claude:A")
-            .is_err(),
+        matches!(
+            store.bind_session_id(other, generation, "claude:A"),
+            Err(BindError::Conflict(_))
+        ),
         "another Session rotated to an ID the daemon already published"
     );
     assert!(
@@ -1296,8 +1299,117 @@ fn an_alias_names_a_launch_only_once_it_is_published() {
         "an alias named a launch that has no public ID"
     );
     assert_eq!(store.resolve("internal:LAUNCH01"), Some(launch));
+    assert!(store.reserve_provider_session("claude:A", launch));
     assert_eq!(bind(&store, "internal:LAUNCH01", "claude:A"), retained);
     assert_eq!(store.resolve("@worker"), Some(retained));
+}
+
+#[test]
+fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
+    let store = Store::new();
+    let key = insert(&store, "claude:A", "@worker");
+    mark_ready(&store, "claude:A");
+    let generation = store.runtime_generation(key).unwrap_or_default();
+    store
+        .begin_session_restart(key, generation, "claude:A")
+        .unwrap_or_else(|error| panic!("restart failed: {error}"));
+
+    assert!(
+        matches!(
+            store.bind_session_id(key, generation, "claude:B"),
+            Err(BindError::Stale(_))
+        ),
+        "an old generation rotated a Session while it was restarting"
+    );
+    assert_eq!(
+        store.session(key).map(|session| session.id).as_deref(),
+        Some("claude:A")
+    );
+    assert_eq!(store.resolve("claude:B"), None);
+
+    let stopping = insert(&store, "claude:C", "@stop");
+    mark_ready(&store, "claude:C");
+    let stop_gen = store.runtime_generation(stopping).unwrap_or_default();
+    store
+        .begin_stop(stopping, stop_gen, false)
+        .unwrap_or_else(|error| panic!("stop failed: {error:?}"));
+    assert!(
+        matches!(
+            store.bind_session_id(stopping, stop_gen, "claude:D"),
+            Err(BindError::Stale(_))
+        ),
+        "a stopping Session accepted a rotation"
+    );
+    assert_eq!(store.resolve("claude:D"), None);
+}
+
+#[test]
+fn an_unreserved_launch_never_merges_into_a_stopped_session() {
+    let store = Store::new();
+    let stopped_a = insert(&store, "claude:A", "@a");
+    mark_ready(&store, "claude:A");
+    complete(&store, stopped_a, "turn_a");
+    store.set_session_stopped(stopped_a);
+
+    let stopped_b = insert(&store, "claude:B", "@b");
+    mark_ready(&store, "claude:B");
+    complete(&store, stopped_b, "turn_b");
+    store.set_session_stopped(stopped_b);
+
+    // A fresh launch with no provider reservation must not absorb stopped_a.
+    let fresh = insert(&store, "internal:FRESH01", "@fresh");
+    let fresh_gen = store.runtime_generation(fresh).unwrap_or_default();
+    assert!(
+        matches!(
+            store.bind_session_id(fresh, fresh_gen, "claude:A"),
+            Err(BindError::Conflict(_))
+        ),
+        "an unreserved launch merged into a stopped Session"
+    );
+    assert_eq!(execution_seqs(&store, stopped_a, 0), [1]);
+
+    // A launch that reserved claude:A must not merge into claude:B.
+    let wrong = insert(&store, "internal:WRONG01", "@wrong");
+    let wrong_gen = store.runtime_generation(wrong).unwrap_or_default();
+    assert!(store.reserve_provider_session("claude:A", wrong));
+    assert!(
+        matches!(
+            store.bind_session_id(wrong, wrong_gen, "claude:B"),
+            Err(BindError::Conflict(_))
+        ),
+        "a launch merged into a stopped Session it did not reserve"
+    );
+    assert_eq!(execution_seqs(&store, stopped_b, 0), [1]);
+}
+
+#[test]
+fn a_published_session_from_an_internal_harness_keeps_its_alias_and_events() {
+    let store = Store::new();
+    let launch = insert(&store, "internal:LAUNCH01", "@worker");
+    mark_ready(&store, "internal:LAUNCH01");
+    assert!(!store.is_published(launch));
+    assert_eq!(store.resolve("@worker"), None);
+
+    store.record_event(Some(launch), None, "session.created");
+    let pre_bind = store.read_events(Some(launch), 0);
+    assert!(
+        pre_bind.iter().all(|event| event.session_id.is_none()),
+        "pre-bind events leaked an unpublished launch ID"
+    );
+
+    assert_eq!(bind(&store, "internal:LAUNCH01", "internal:acp-1"), launch);
+    assert!(store.is_published(launch));
+    assert_eq!(store.resolve("internal:LAUNCH01"), None);
+    assert_eq!(store.resolve("internal:acp-1"), Some(launch));
+    assert_eq!(store.resolve("@worker"), Some(launch));
+
+    store.record_event(Some(launch), None, "session.created");
+    let events = store.read_events(Some(launch), 0);
+    assert_eq!(events.len(), pre_bind.len() + 1);
+    assert_eq!(
+        events.last().and_then(|event| event.session_id.as_deref()),
+        Some("internal:acp-1")
+    );
 }
 
 fn approval_draft(provider_key: &str) -> RequestDraft {

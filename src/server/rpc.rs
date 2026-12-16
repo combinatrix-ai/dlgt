@@ -111,14 +111,14 @@ impl Daemon {
                 ))
                 && let Some(selector) = request.params.get("session").and_then(Value::as_str)
             {
-                if let Ok(Some((key, session))) = self.lock_store().map(|store| {
+                if let Ok(Some((key, session, published))) = self.lock_store().map(|store| {
                     let key = store.resolve(selector)?;
-                    Some((key, store.session(key)?))
+                    Some((key, store.session(key)?, store.is_published(key)))
                 }) {
-                    if session.id.starts_with("internal:") {
-                        error.launch_id = Some(session.id.clone());
-                    } else {
+                    if published {
                         error.session_id = Some(session.id.clone());
+                    } else {
+                        error.launch_id = Some(session.id.clone());
                     }
                     error.session_state = Some(session.state.public_name().to_owned());
                     if error.code == "SESSION_BLOCKED" && error.session_id.is_some() {
@@ -175,8 +175,8 @@ impl Daemon {
                     store
                         .list_sessions()
                         .into_iter()
-                        .filter(|(_, session)| {
-                            !session.id.starts_with("internal:")
+                        .filter(|(key, session)| {
+                            store.is_published(*key)
                                 && (include_all || !session.state.is_terminal())
                         })
                         .map(|(key, session)| public_session_locked(&store, key, &session))

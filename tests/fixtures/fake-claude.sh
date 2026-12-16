@@ -41,6 +41,7 @@ if [ -n "${DLGT_FAKE_ROTATE_FILE:-}" ] && [ -f "$DLGT_FAKE_ROTATE_FILE" ] \
   session="$session-rotated"
 fi
 [ -n "${DLGT_FAKE_ROTATE_AT_START:-}" ] && session="$session-rotated"
+[ -n "${DLGT_FAKE_ROTATE_TO:-}" ] && session=$DLGT_FAKE_ROTATE_TO
 key_source=none
 [ -n "${ANTHROPIC_API_KEY:-}" ] && key_source=ANTHROPIC_API_KEY
 [ -n "${DLGT_FAKE_API_KEY_SOURCE:-}" ] && key_source=$DLGT_FAKE_API_KEY_SOURCE

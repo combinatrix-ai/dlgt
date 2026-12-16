@@ -21,7 +21,7 @@ use crate::protocol::{
 };
 use crate::requests::RequestTable;
 use ids::IdIndex;
-pub use ids::SessionKey;
+pub use ids::{BindError, SessionKey};
 
 pub struct Store {
     state: RefCell<MemoryState>,
@@ -74,6 +74,11 @@ impl MemoryState {
 
 struct StoredSession {
     record: SessionRecord,
+    /// Whether this Session has bound a provider-qualified public ID.
+    /// Unpublished launches carry temporary `internal:` IDs that are never
+    /// shown publicly or resolved by alias, even if a configured ACP harness
+    /// happens to be named `internal`.
+    published: bool,
     /// The authority for this Session's phase and owning provider
     /// generation; `record.state` and `record.active_turn_id` mirror it.
     lifecycle: Lifecycle,
@@ -153,6 +158,7 @@ impl Store {
                     created_at_ms: now,
                     updated_at_ms: now,
                 },
+                published: !session.id.starts_with("internal:"),
                 lifecycle: Lifecycle::new(),
                 last_provider_event_ms: None,
                 launch_failure: None,

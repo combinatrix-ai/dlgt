@@ -1168,6 +1168,50 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(error.get("code"), "SESSION_NOT_RUNNING", sent)
         self.assertNotIn("session_id", error, sent)
 
+    def test_a_conflicting_claude_rotation_fails_and_stops_the_process(self) -> None:
+        h = self.harness
+        target = h.create("claude", "first")["result"]["session"]["id"]
+        h.wait_state(target, "idle")
+        h.rpc("session.stop", {"session": target})
+        h.wait_state(target, "stopped")
+
+        pid_file = h.root / "conflict-claude.pid"
+        conflict = h.create(
+            "claude",
+            "clash",
+            {
+                "DLGT_FAKE_ROTATE_TO": target.removeprefix("claude:"),
+                "DLGT_FAKE_PID_FILE": str(pid_file),
+            },
+        )["result"]["session"]["id"]
+        h.wait_state(conflict, "failed", timeout=10)
+
+        pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"conflicting Claude process {pid} stayed alive after rotation conflict")
+
+        # The stopped target was never stolen and can now be resumed cleanly alone.
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": target,
+                "resume": True,
+                "request_id": "resume-after-conflict",
+                "prompt": "second",
+                "environment": h.provider_env(),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        h.wait_state(target, "idle", timeout=10)
+        self.assertEqual(h.state(conflict)["session"]["state"], "failed")
+
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
         pid_file = h.root / "claude.pid"

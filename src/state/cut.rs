@@ -33,6 +33,7 @@ impl Store {
         let session = key.map(|key| state.ids.current(key));
         let session_id = session
             .and_then(|key| state.sessions.get(&key))
+            .filter(|session| session.published)
             .map(|session| session.record.id.clone());
         let turn = turn_id.and_then(|id| state.turns.get(id));
         let execution_seq = turn.map(|turn| turn.execution_seq);

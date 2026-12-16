@@ -214,7 +214,8 @@ impl Daemon {
                     return Err(self.session_launch_failure(
                         generation,
                         key,
-                        &error.context("failed to publish provider Session ID"),
+                        &anyhow::Error::from(error)
+                            .context("failed to publish provider Session ID"),
                         None,
                     ));
                 }
@@ -367,7 +368,9 @@ impl Daemon {
         error: &anyhow::Error,
         detail: Option<String>,
     ) -> anyhow::Error {
-        let session = self.lock_store().ok().and_then(|store| store.session(key));
+        let (session, published) = self.lock_store().ok().map_or((None, false), |store| {
+            (store.session(key), store.is_published(key))
+        });
         let session_id = session.as_ref().map_or("", |session| session.id.as_str());
         let agent = session
             .as_ref()
@@ -379,7 +382,8 @@ impl Daemon {
             .map(|spec| spec.command.join(" "))
             .or_else(|| agent.as_ref().map(|agent| agent.as_str().to_owned()));
         let login = spec.and_then(|spec| spec.login.clone());
-        let failure = SessionLaunchFailure::new(session_id, agent, command, login, error, detail);
+        let failure =
+            SessionLaunchFailure::new(session_id, published, agent, command, login, error, detail);
         if let Ok(store) = self.lock_store() {
             store.set_launch_failure(key, generation, failure.to_json());
         }
@@ -686,6 +690,7 @@ fn startup_timeout(params: &Value) -> Duration {
 #[derive(Debug)]
 pub(crate) struct SessionLaunchFailure {
     session_id: String,
+    published: bool,
     code: &'static str,
     message: String,
     hint: String,
@@ -697,6 +702,7 @@ pub(crate) struct SessionLaunchFailure {
 impl SessionLaunchFailure {
     fn new(
         session_id: &str,
+        published: bool,
         agent: Option<Agent>,
         command: Option<String>,
         login: Option<String>,
@@ -731,6 +737,7 @@ impl SessionLaunchFailure {
         };
         Self {
             session_id: session_id.to_owned(),
+            published,
             code,
             message: if code == "AUTH_REQUIRED" {
                 error.to_string()
@@ -745,10 +752,10 @@ impl SessionLaunchFailure {
     }
 
     pub(crate) fn response(&self, request_id: String) -> Response {
-        let (session_id, launch_id) = if self.session_id.starts_with("internal:") {
-            (None, Some(self.session_id.clone()))
-        } else {
+        let (session_id, launch_id) = if self.published {
             (Some(self.session_id.clone()), None)
+        } else {
+            (None, Some(self.session_id.clone()))
         };
         let mut response = Response::session_error(
             request_id,
@@ -838,6 +845,7 @@ mod tests {
     fn a_launch_failure_names_the_provider_command_and_carries_its_stderr() {
         let failure = SessionLaunchFailure::new(
             "internal:ABC12345",
+            false,
             Some(Agent::Claude),
             Some("claude".to_owned()),
             None,
@@ -866,6 +874,7 @@ mod tests {
 
         let quiet = SessionLaunchFailure::new(
             "codex:thread-1",
+            true,
             Some(Agent::Codex),
             Some("codex".to_owned()),
             None,

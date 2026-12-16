@@ -591,7 +591,7 @@ pub fn apply_event(
         (Some("system"), Some("init")) => {
             if let Some(provider_id) = text("session_id")
                 && session.id != format!("claude:{provider_id}")
-                && !session.id.starts_with("internal:")
+                && store.is_published(key)
             {
                 actions.push(Action::Rekey(provider_id.to_owned()));
             }

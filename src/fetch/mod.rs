@@ -389,11 +389,7 @@ fn normalize_event(event: &crate::protocol::EventRecord) -> Option<Value> {
     // Pre-bind events belong to a launch that had no public identity. They are
     // plumbing, and publishing them would expose an internal launch ID that
     // the contract says is never a Session ID.
-    if event
-        .session_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with("internal:"))
-    {
+    if event.session.is_some() && event.session_id.is_none() {
         return None;
     }
     let mut value = json!({
