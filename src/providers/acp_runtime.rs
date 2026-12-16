@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::{
-    AcpTurnState, AgentRuntime, LaunchError, ProviderProjection, record_session_exit,
-    sanitize_message, usage_to_snake,
+    AcpTurnState, AgentRuntime, LaunchError, ProviderProjection, sanitize_message, session_exited,
+    usage_to_snake,
 };
 use crate::error::{Code, WithCode, coded, fail};
 use crate::messages::MessageBody;
@@ -53,7 +53,10 @@ impl Daemon {
                         .get()
                         .and_then(Weak::upgrade)
                         .map(|connection| connection.stderr_tail());
-                    record_session_exit(&event_hub, key, generation, reason, detail.as_deref());
+                    event_hub.with(|state| {
+                        settle_prompt_at_exit(state, key, generation, reason);
+                        session_exited(state, key, generation, reason, detail.as_deref());
+                    });
                     true
                 }
                 "session/update" if event_discard_replay.load(Ordering::Acquire) => true,
@@ -560,6 +563,48 @@ fn open_acp_request(
     } else {
         json!({"action":"decline"})
     })
+}
+
+/// Keep what the agent said in the prompt it was running when it went away.
+/// The exit takes the projection holding that text out of the Session, so
+/// the prompt worker, woken by the same exit, may find nothing left to
+/// record. Whichever of the two runs first ends the prompt's state, so the
+/// text is recorded once.
+fn settle_prompt_at_exit(state: &mut State, key: SessionKey, generation: u64, reason: &str) {
+    state.with_projection(
+        key,
+        generation,
+        ProviderProjection::as_acp_mut,
+        |state, turn| {
+            let Some(turn_id) = turn.turn_id.clone() else {
+                return;
+            };
+            let (execution_seq, final_text, pending_chunks) = turn.end();
+            if !pending_chunks.is_empty() {
+                state.append_execution_message(
+                    key,
+                    execution_seq,
+                    MessageBody::assistant(&pending_chunks),
+                );
+            }
+            let running = state
+                .get_turn(&turn_id)
+                .is_some_and(|turn| turn.state.is_active());
+            if running && !final_text.is_empty() {
+                // The result the exit would give the execution, with the
+                // text it had produced.
+                let error = json!({"code": "provider_exit", "message": reason});
+                let _ = state.finish_provider_turn_if_matching(
+                    &turn_id,
+                    None,
+                    TurnState::Failed,
+                    Some(&final_text),
+                    true,
+                    Some(&error),
+                );
+            }
+        },
+    );
 }
 
 /// One `turn/start` request and the bookkeeping for its outcome, run off the

@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1110,6 +1111,26 @@ class RecheckRegressions(unittest.TestCase):
             h.rpc("session.send", {"session": session, "request_id": f"{harness}-close", "prompt": "close-output"})
             failed = h.wait_state(session, "failed", timeout=8)
             self.assertIsNotNone(failed["result"], failed)
+
+    def test_what_an_acp_agent_said_before_it_crashed_is_kept(self) -> None:
+        h = self.harness
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        # The prompt worker and the exit race to record the text; every
+        # attempt must keep it, and keep it once.
+        for attempt in range(8):
+            prompt = f"crash-{attempt}"
+            session = h.create("fake-acp", prompt, title=f"acp {attempt}", harness_spec=agent)["result"]["session"]["id"]
+            failed = h.wait_state(session, "failed")
+            history = h.rpc("session.fetch", {"session": session, "from_start": True, "messages": 64})
+            said = [
+                message.get("text")
+                for bucket in history["result"]["sessions"]
+                for message in bucket.get("messages", [])
+                if message.get("kind") == "assistant"
+            ]
+            self.assertEqual(said, [f"said:{prompt}"], history)
+            self.assertEqual(failed["result"]["status"], "failed", failed)
+            self.assertEqual(failed["result"]["final_text"], f"said:{prompt}", failed)
 
     def test_output_from_a_dead_process_never_reaches_its_resumed_session(self) -> None:
         h = self.harness

@@ -19,7 +19,7 @@ use crate::provider::Agent;
 use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
-use crate::state::{Hub, SessionKey};
+use crate::state::{Hub, SessionKey, State};
 
 /// The provider process behind one Session generation and its structured
 /// channel.
@@ -213,27 +213,35 @@ fn record_session_exit(
     reason: &str,
     detail: Option<&str>,
 ) {
-    hub.with(|state| {
-        let key = state.current_key(key);
-        // An exit is a crash only while this generation still expected to
-        // run; stop and restart own the exits they cause.
-        let crashed = state.lifecycle(key).is_some_and(|lifecycle| {
-            lifecycle.generation() == runtime_generation
-                && matches!(
-                    lifecycle.phase(),
-                    Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
-                )
-        });
-        if crashed {
-            let detail = detail.filter(|detail| !detail.is_empty());
-            state.append_message(
-                key,
-                MessageBody::notice(&detail.map_or_else(
-                    || reason.to_owned(),
-                    |detail| format!("{reason}; stderr: {detail}"),
-                )),
-            );
-        }
-        state.exited(key, runtime_generation, reason);
+    hub.with(|state| session_exited(state, key, runtime_generation, reason, detail));
+}
+
+fn session_exited(
+    state: &mut State,
+    key: SessionKey,
+    runtime_generation: u64,
+    reason: &str,
+    detail: Option<&str>,
+) {
+    let key = state.current_key(key);
+    // An exit is a crash only while this generation still expected to run;
+    // stop and restart own the exits they cause.
+    let crashed = state.lifecycle(key).is_some_and(|lifecycle| {
+        lifecycle.generation() == runtime_generation
+            && matches!(
+                lifecycle.phase(),
+                Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
+            )
     });
+    if crashed {
+        let detail = detail.filter(|detail| !detail.is_empty());
+        state.append_message(
+            key,
+            MessageBody::notice(&detail.map_or_else(
+                || reason.to_owned(),
+                |detail| format!("{reason}; stderr: {detail}"),
+            )),
+        );
+    }
+    state.exited(key, runtime_generation, reason);
 }
