@@ -39,6 +39,7 @@ impl State {
             .and_then(|key| self.slots.get(&key))
             .filter(|slot| slot.published)
             .map(|slot| slot.meta.id.clone());
+        let hidden_launch = session.is_some() && session_id.is_none();
         let turn = turn_id.and_then(|id| self.turns.get(id));
         let execution_seq = turn.map(|turn| turn.execution_seq);
         let result_status = turn
@@ -54,9 +55,10 @@ impl State {
             execution_seq,
             result_status,
         });
-        // A diagnostic is recorded for the daemon's own record only: no
-        // reader sees it, but every reader sees the eviction it can force.
-        if crate::lifecycle::public_event(kind).is_some() {
+        // Diagnostics and pre-bind launch events are filtered out by `fetch`:
+        // neither is observable on its own, though any retention eviction they
+        // force is.
+        if crate::lifecycle::public_event(kind).is_some() && !hidden_launch {
             self.event_log_changed(session);
         }
         while self.events.len() > EVENT_RETENTION {

@@ -30,7 +30,24 @@ const INTERNAL_ERROR: i64 = -32603;
 const PROMPT_TIMEOUT: Duration = Duration::from_hours(24);
 
 pub type NotificationHandler = Arc<dyn Fn(Value) -> bool + Send + Sync>;
-type Pending = Arc<Mutex<HashMap<String, Sender<std::result::Result<Value, AcpRpcError>>>>>;
+type RpcResult = std::result::Result<Value, AcpRpcError>;
+type Pending = Arc<Mutex<HashMap<String, PendingWaiter>>>;
+
+enum PendingWaiter {
+    Channel(Sender<RpcResult>),
+    Callback(Box<dyn FnOnce(RpcResult) + Send>),
+}
+
+impl PendingWaiter {
+    fn deliver(self, result: RpcResult) {
+        match self {
+            Self::Channel(sender) => {
+                let _ = sender.send(result);
+            }
+            Self::Callback(callback) => callback(result),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AcpRpcError {
@@ -228,7 +245,7 @@ impl AcpConnection {
         self.pending
             .lock()
             .map_err(|_| anyhow!("ACP pending request lock poisoned"))?
-            .insert(key.clone(), sender);
+            .insert(key.clone(), PendingWaiter::Channel(sender));
         let line = serialize_message(
             &json!({"jsonrpc":"2.0","id":id_value,"method":method,"params":params}),
         )?;
@@ -253,12 +270,90 @@ impl AcpConnection {
         }
     }
 
-    pub fn prompt(&self, session_id: &str, prompt: &str) -> Result<Value> {
-        self.request(
-            "session/prompt",
-            &json!({"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}),
-            PROMPT_TIMEOUT,
-        )
+    /// Send `session/prompt` and invoke `on_result` synchronously on the
+    /// reader thread as soon as the response arrives — before EOF can trigger
+    /// exit handling. Wait up to `PROMPT_TIMEOUT` for completion so a hung
+    /// agent still settles.
+    pub fn prompt_with_callback(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        on_result: impl FnOnce(Result<Value>) + Send + 'static,
+    ) {
+        let params = json!({"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]});
+        if self.closed.load(Ordering::Acquire) {
+            on_result(Err(anyhow!("ACP Harness connection is closed")));
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id_value = json!(id);
+        let key = id_key(&id_value);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let callback: Box<dyn FnOnce(RpcResult) + Send> = Box::new(move |result: RpcResult| {
+            on_result(result.map_err(anyhow::Error::from));
+            let _ = done_tx.send(());
+        });
+        {
+            let Ok(mut pending) = self.pending.lock() else {
+                callback(Err(AcpRpcError {
+                    code: INTERNAL_ERROR,
+                    message: "ACP pending request lock poisoned".to_owned(),
+                    data: None,
+                }));
+                return;
+            };
+            pending.insert(key.clone(), PendingWaiter::Callback(callback));
+        }
+        let line = match serialize_message(
+            &json!({"jsonrpc":"2.0","id":id_value,"method":"session/prompt","params":params}),
+        ) {
+            Ok(line) => line,
+            Err(error) => {
+                if let Some(waiter) = self
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut pending| pending.remove(&key))
+                {
+                    waiter.deliver(Err(AcpRpcError {
+                        code: INTERNAL_ERROR,
+                        message: error.to_string(),
+                        data: None,
+                    }));
+                }
+                return;
+            }
+        };
+        if let Err(error) = self.write(line) {
+            if let Some(waiter) = self
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.remove(&key))
+            {
+                waiter.deliver(Err(AcpRpcError {
+                    code: INTERNAL_ERROR,
+                    message: error.to_string(),
+                    data: None,
+                }));
+            }
+            return;
+        }
+        if matches!(
+            done_rx.recv_timeout(PROMPT_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) && let Some(waiter) = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&key))
+        {
+            waiter.deliver(Err(AcpRpcError {
+                code: INTERNAL_ERROR,
+                message: "ACP request session/prompt timed out".to_owned(),
+                data: None,
+            }));
+        }
     }
 
     pub fn notify(&self, method: &str, params: &Value) -> Result<()> {
@@ -370,9 +465,11 @@ fn dispatch_message(
     message: Value,
 ) {
     if let Some(id) = message.get("id") {
-        if let Ok(mut pending) = pending.lock()
-            && let Some(sender) = pending.remove(&id_key(id))
-        {
+        let waiter = pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&id_key(id)));
+        if let Some(waiter) = waiter {
             let result = if let Some(error) = message.get("error") {
                 Err(AcpRpcError {
                     code: error
@@ -389,7 +486,7 @@ fn dispatch_message(
             } else {
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             };
-            let _ = sender.send(result);
+            waiter.deliver(result);
             return;
         }
         if message.get("method").is_some() {
@@ -422,16 +519,18 @@ fn serialize_message(message: &Value) -> Result<Vec<u8>> {
 }
 
 fn fail_pending(pending: &Pending, message: &str) {
-    if let Ok(mut pending) = pending.lock() {
-        for (_, sender) in pending.drain() {
-            // Not -32000: a lost connection must not read as ACP's
-            // `auth_required`.
-            let _ = sender.send(Err(AcpRpcError {
-                code: INTERNAL_ERROR,
-                message: message.to_owned(),
-                data: None,
-            }));
-        }
+    let waiters: Vec<PendingWaiter> = pending
+        .lock()
+        .map(|mut pending| pending.drain().map(|(_, waiter)| waiter).collect())
+        .unwrap_or_default();
+    for waiter in waiters {
+        // Not -32000: a lost connection must not read as ACP's
+        // `auth_required`.
+        waiter.deliver(Err(AcpRpcError {
+            code: INTERNAL_ERROR,
+            message: message.to_owned(),
+            data: None,
+        }));
     }
 }
 

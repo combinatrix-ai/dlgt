@@ -10,7 +10,9 @@ use crate::requests::{
 impl State {
     /// Open a Request and block the Session on it. A Session that is not
     /// running an execution cannot be blocked, so the Request is not opened.
-    pub fn open_request(&mut self, key: SessionKey, draft: RequestDraft) -> Option<RequestRecord> {
+    /// Returns only the Request ID so storing a large draft never clones its
+    /// summary or input under the Hub lock.
+    pub fn open_request(&mut self, key: SessionKey, draft: RequestDraft) -> Option<String> {
         let key = self.ids.current(key);
         let slot = self.slots.get(&key)?;
         let execution = slot.lifecycle.active()?;
@@ -18,14 +20,14 @@ impl State {
             return None;
         }
         let (generation, seq) = (slot.lifecycle.generation(), execution.seq);
-        let record = self
+        let id = self
             .requests
             .entry(key)
             .or_default()
-            .open(draft, Some(seq), now_ms());
+            .open_id(draft, Some(seq), now_ms());
         self.changed(key);
         let _ = self.transition(key, generation, &Event::Blocked { seq }, None);
-        Some(record)
+        Some(id)
     }
 
     pub fn request(&self, key: SessionKey, id: &str) -> Option<&RequestRecord> {

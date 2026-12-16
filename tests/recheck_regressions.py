@@ -27,9 +27,11 @@ def group_stopped(pgid: int, timeout: float = 5) -> bool:
         except ProcessLookupError:
             return True
         except PermissionError:
-            # Darwin refuses to signal a group whose members have all exited
-            # but are not reaped yet.
-            return True
+            if sys.platform == "darwin":
+                # Darwin refuses to signal a group whose members have all exited
+                # but are not reaped yet.
+                return True
+            raise
         time.sleep(0.05)
     return False
 
@@ -1147,6 +1149,19 @@ class RecheckRegressions(unittest.TestCase):
             self.assertEqual(said, [f"said:{prompt}"], history)
             self.assertEqual(failed["result"]["status"], "failed", failed)
             self.assertEqual(failed["result"]["final_text"], f"said:{prompt}", failed)
+
+    def test_an_acp_agent_that_exits_after_end_turn_keeps_completed_result_and_usage(self) -> None:
+        h = self.harness
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        for attempt in range(15):
+            prompt = f"exit-{attempt}"
+            session = h.create("fake-acp", prompt, title=f"acp exit {attempt}", harness_spec=agent)["result"]["session"]["id"]
+            ended = h.wait_state(session, "failed")
+            result = ended.get("result")
+            self.assertIsNotNone(result, ended)
+            self.assertEqual(result["status"], "completed", ended)
+            self.assertEqual(result["final_text"], f"said:{prompt}", ended)
+            self.assertEqual(result["usage"], {"input_tokens": 3, "output_tokens": 5}, ended)
 
     def test_output_from_a_dead_process_never_reaches_its_resumed_session(self) -> None:
         h = self.harness

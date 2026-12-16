@@ -621,26 +621,30 @@ pub(crate) struct AcpPrompt {
 
 impl AcpPrompt {
     pub(crate) fn run(self) {
-        let response = self.control.prompt(&self.provider_session_id, &self.prompt);
-        self.hub.with(|state| {
-            state.with_projection(
-                self.session,
-                self.generation,
-                ProviderProjection::as_acp_mut,
-                |state, turn| {
-                    let (execution_seq, final_text, pending_chunks) = turn.end();
-                    state.mark_turn_started(&self.turn_id, None);
-                    if !pending_chunks.is_empty() {
-                        state.append_execution_message(
-                            self.session,
-                            execution_seq,
-                            MessageBody::assistant(&pending_chunks),
-                        );
-                    }
-                    let final_message = (!final_text.is_empty()).then_some(final_text.as_str());
-                    self.finish(state, &response, final_message);
-                },
-            )
+        let control = Arc::clone(&self.control);
+        let provider_session_id = self.provider_session_id.clone();
+        let prompt = self.prompt.clone();
+        control.prompt_with_callback(&provider_session_id, &prompt, move |response| {
+            self.hub.with(|state| {
+                state.with_projection(
+                    self.session,
+                    self.generation,
+                    ProviderProjection::as_acp_mut,
+                    |state, turn| {
+                        let (execution_seq, final_text, pending_chunks) = turn.end();
+                        state.mark_turn_started(&self.turn_id, None);
+                        if !pending_chunks.is_empty() {
+                            state.append_execution_message(
+                                self.session,
+                                execution_seq,
+                                MessageBody::assistant(&pending_chunks),
+                            );
+                        }
+                        let final_message = (!final_text.is_empty()).then_some(final_text.as_str());
+                        self.finish(state, &response, final_message);
+                    },
+                )
+            });
         });
     }
 

@@ -537,15 +537,17 @@ pub struct RequestTable {
 }
 
 impl RequestTable {
-    pub fn open(
+    /// Store a newly opened Request without cloning it and return its ID.
+    pub fn open_id(
         &mut self,
         draft: RequestDraft,
         execution_seq: Option<i64>,
         now_ms: i64,
-    ) -> RequestRecord {
+    ) -> String {
         self.issued += 1;
-        let record = RequestRecord {
-            id: format!("r{}", self.issued),
+        let id = format!("r{}", self.issued);
+        self.records.push(RequestRecord {
+            id: id.clone(),
             execution_seq,
             created_at_ms: now_ms,
             draft,
@@ -556,9 +558,19 @@ impl RequestTable {
             attempts: Vec::new(),
             provider_withdrawn: false,
             answer_receipt: None,
-        };
-        self.records.push(record.clone());
-        record
+        });
+        id
+    }
+
+    #[cfg(test)]
+    pub fn open(
+        &mut self,
+        draft: RequestDraft,
+        execution_seq: Option<i64>,
+        now_ms: i64,
+    ) -> RequestRecord {
+        let id = self.open_id(draft, execution_seq, now_ms);
+        self.get(&id).cloned().unwrap_or_else(|| unreachable!())
     }
 
     pub fn get(&self, id: &str) -> Option<&RequestRecord> {

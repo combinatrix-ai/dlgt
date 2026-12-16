@@ -32,6 +32,15 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": params["sessionId"], "update": chunk}})
         if text.startswith("crash"):
             sys.exit(1)
+        if text.startswith("exit"):
+            reply(
+                request,
+                {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 3, "outputTokens": 5},
+                },
+            )
+            sys.exit(0)
         reply(request, {"stopReason": "end_turn"})
     elif "id" in request:
         reply(request, {})

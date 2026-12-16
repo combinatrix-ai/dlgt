@@ -811,18 +811,18 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
     store
         .insert_turn("turn_1", key, "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    let request = store
+    let request_id = store
         .open_request(key, approval_draft("provider-1"))
         .unwrap_or_else(|| panic!("request was not opened"));
     let Some(crate::requests::AnswerClaim::Started(attempt)) =
-        store.begin_request_answer(key, &request.id, &Answer::Allow)
+        store.begin_request_answer(key, &request_id, &Answer::Allow)
     else {
         panic!("answer was not started");
     };
     bind(&mut store, "codex:thread-1", "codex:thread-2");
     assert!(store.finish_request_answer(
         key,
-        &request.id,
+        &request_id,
         attempt,
         &Answer::Allow,
         Outcome::Allowed,
@@ -1499,8 +1499,13 @@ fn a_session_is_blocked_exactly_while_a_request_is_pending() {
     let second = store
         .open_request(store.key("codex:thread-1"), approval_draft("p2"))
         .unwrap_or_else(|| panic!("request was not opened"));
-    assert_eq!((first.id.as_str(), second.id.as_str()), ("r1", "r2"));
-    assert_eq!(first.execution_seq, Some(1));
+    assert_eq!((first.as_str(), second.as_str()), ("r1", "r2"));
+    assert_eq!(
+        store
+            .request(store.key("codex:thread-1"), &first)
+            .and_then(|record| record.execution_seq),
+        Some(1)
+    );
     assert_eq!(state(&store), SessionState::Blocked);
 
     let allowed = Answer::Allow;
@@ -1735,27 +1740,27 @@ fn a_request_retention_kept_for_its_waiter_is_dropped_observably() {
     // none of them until a waiter leaves.
     let mut awaited = Vec::new();
     for index in 0..=RESOLVED_RETENTION {
-        let request = store
+        let request_id = store
             .open_request(key, approval_draft(&format!("p{index}")))
             .unwrap_or_else(|| panic!("request {index} was not opened"));
         let Some(AnswerClaim::Started(attempt)) =
-            store.begin_request_answer(key, &request.id, &Answer::Allow)
+            store.begin_request_answer(key, &request_id, &Answer::Allow)
         else {
             panic!("answer {index} did not start");
         };
         assert_eq!(
-            store.begin_request_answer(key, &request.id, &Answer::Allow),
+            store.begin_request_answer(key, &request_id, &Answer::Allow),
             Some(AnswerClaim::Waiting(attempt))
         );
         assert!(store.finish_request_answer(
             key,
-            &request.id,
+            &request_id,
             attempt,
             &Answer::Allow,
             Outcome::Allowed,
             json!({}),
         ));
-        awaited.push((request.id, attempt));
+        awaited.push((request_id, attempt));
     }
 
     let (oldest, attempt) = &awaited[0];
@@ -1803,15 +1808,15 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
         let mut store = busy_store();
         let key = store.key("codex:thread-1");
         let answer = |store: &mut State, index: usize| {
-            let request = store
+            let request_id = store
                 .open_request(key, approval_draft(&format!("p{index}")))
                 .unwrap_or_else(|| panic!("request {index} was not opened"));
             let Some(AnswerClaim::Started(attempt)) =
-                store.begin_request_answer(key, &request.id, &Answer::Allow)
+                store.begin_request_answer(key, &request_id, &Answer::Allow)
             else {
                 panic!("answer {index} did not start");
             };
-            (request.id, attempt)
+            (request_id, attempt)
         };
         let mut resolved = Vec::new();
         for index in 0..RESOLVED_RETENTION {
@@ -1909,4 +1914,25 @@ fn a_generation_projection_lives_until_its_process_exits() {
     store.exited(key, generation, "provider exited");
     assert_eq!(unread(&store), None);
     assert_eq!(begin(&mut store, generation), None);
+}
+
+#[test]
+fn an_unpublished_launch_event_does_not_bump_version() {
+    let mut store = State::new("test".to_owned());
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
+    let before = store.version();
+    store.record_event(Some(launch), None, "session.created");
+    assert_eq!(
+        store.version(),
+        before,
+        "a pre-bind event hidden from fetch bumped version without eviction"
+    );
+
+    bind(&mut store, "internal:LAUNCH01", "claude:published-1");
+    let after_bind = store.version();
+    store.record_event(Some(launch), None, "session.created");
+    assert!(
+        store.version() > after_bind,
+        "a published event did not advance version"
+    );
 }
