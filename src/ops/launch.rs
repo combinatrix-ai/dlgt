@@ -198,10 +198,16 @@ impl Daemon {
         let runtime = self.launch_runtime(key, &options, startup_deadline)?;
         let provider_id = match runtime.as_ref() {
             AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
-            AgentRuntime::Claude { .. } => resume_provider_id
-                .or(new_provider_id.as_deref())
-                .context("Claude launch had no provider session ID")?
-                .to_owned(),
+            AgentRuntime::Claude { turns, .. } => turns
+                .lock()
+                .ok()
+                .and_then(|turns| turns.reported_session_id().map(str::to_owned))
+                .or_else(|| {
+                    resume_provider_id
+                        .or(new_provider_id.as_deref())
+                        .map(str::to_owned)
+                })
+                .context("Claude launch had no provider session ID")?,
             AgentRuntime::Acp { session_id, .. } => session_id.clone(),
         };
         let canonical_id = canonical_session_id(agent.as_str(), &provider_id);
@@ -220,6 +226,34 @@ impl Daemon {
                     ));
                 }
             };
+        // Catch a `system/init` that landed between reading `turns` and
+        // marking the Session published above.
+        if let AgentRuntime::Claude { turns, .. } = runtime.as_ref()
+            && let Some(reported) = turns
+                .lock()
+                .ok()
+                .and_then(|turns| turns.reported_session_id().map(str::to_owned))
+        {
+            let reported_canonical = canonical_session_id("claude", &reported);
+            if reported_canonical != canonical_id
+                && let Err(error) = publish_session_id(
+                    &self.store,
+                    &self.sessions,
+                    key,
+                    generation,
+                    &reported_canonical,
+                )
+            {
+                runtime.force_stop();
+                self.fail_unpublished(key, generation, "failed to publish provider Session ID");
+                return Err(self.session_launch_failure(
+                    generation,
+                    key,
+                    &anyhow::Error::from(error).context("failed to publish provider Session ID"),
+                    None,
+                ));
+            }
+        }
         // The launch recorded its lifecycle against an internal ID that is
         // never published. Now that the Session has a public identity, record
         // the canonical timeline a caller can actually observe.
@@ -423,6 +457,9 @@ impl Daemon {
                 }
                 return Ok(result);
             }
+            if !self.lock_store()?.is_published(key) {
+                fail!(SessionNotRunning, "Session has no provider conversation");
+            }
             let provider_id = provider_id_from_session(&existing)
                 .context("Session has no provider conversation")
                 .code(Code::SessionNotRunning)?;
@@ -519,10 +556,19 @@ impl Daemon {
                 session.state
             );
         }
-        let expected_generation = self
-            .lock_store()?
-            .runtime_generation(key)
-            .context("Session runtime generation is missing")?;
+        let (expected_generation, published) = {
+            let store = self.lock_store()?;
+            let generation = store
+                .runtime_generation(key)
+                .context("Session runtime generation is missing")?;
+            (generation, store.is_published(key))
+        };
+        if !published {
+            fail!(
+                SessionUnavailable,
+                "session is unavailable because it has no provider conversation to resume"
+            );
+        }
         let previous_runtime = self
             .sessions
             .read()

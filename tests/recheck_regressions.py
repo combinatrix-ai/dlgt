@@ -1212,6 +1212,58 @@ class RecheckRegressions(unittest.TestCase):
         h.wait_state(target, "idle", timeout=10)
         self.assertEqual(h.state(conflict)["session"]["state"], "failed")
 
+    def test_a_conflicting_pre_publish_claude_init_fails_and_stops_the_process(self) -> None:
+        h = self.harness
+        target = h.create("claude", "first")["result"]["session"]["id"]
+        h.wait_state(target, "idle")
+        h.rpc("session.stop", {"session": target})
+        h.wait_state(target, "stopped")
+
+        pid_file = h.root / "conflict-init-claude.pid"
+        created = h.rpc(
+            "session.create",
+            {
+                "title": "pre-publish conflict",
+                "harness": "claude",
+                "cwd": str(h.root),
+                "environment": h.provider_env(
+                    {
+                        "DLGT_FAKE_INIT_ON_START": "1",
+                        "DLGT_FAKE_INIT_ONCE": "1",
+                        "DLGT_FAKE_ROTATE_TO": target.removeprefix("claude:"),
+                        "DLGT_FAKE_PID_FILE": str(pid_file),
+                    }
+                ),
+                "request_id": "pre-publish-conflict",
+                "prompt": "clash",
+            },
+        )
+        self.assertEqual(created.get("error", {}).get("code"), "LAUNCH_FAILED", created)
+
+        pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"conflicting pre-publish Claude process {pid} stayed alive")
+
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": target,
+                "resume": True,
+                "request_id": "resume-after-pre-publish-conflict",
+                "prompt": "second",
+                "environment": h.provider_env(),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        h.wait_state(target, "idle", timeout=10)
+
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
         pid_file = h.root / "claude.pid"

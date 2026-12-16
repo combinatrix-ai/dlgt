@@ -1412,6 +1412,35 @@ fn a_published_session_from_an_internal_harness_keeps_its_alias_and_events() {
     );
 }
 
+#[test]
+fn a_session_never_binds_an_id_reserved_by_another_launch() {
+    let store = Store::new();
+    let reserving = insert(&store, "internal:RESUME01", "@resuming");
+    assert!(store.reserve_provider_session("claude:external-1", reserving));
+
+    let other = insert(&store, "claude:other", "@other");
+    mark_ready(&store, "claude:other");
+    let generation = store.runtime_generation(other).unwrap_or_default();
+
+    assert!(
+        matches!(
+            store.bind_session_id(other, generation, "claude:external-1"),
+            Err(BindError::Conflict(_))
+        ),
+        "another Session rotated onto an ID reserved by an in-flight resume"
+    );
+    assert_eq!(store.resolve("claude:external-1"), None);
+
+    let launch_gen = store.runtime_generation(reserving).unwrap_or_default();
+    assert_eq!(
+        store
+            .bind_session_id(reserving, launch_gen, "claude:external-1")
+            .ok(),
+        Some(reserving),
+        "the launch holding the reservation must still bind its own ID"
+    );
+}
+
 fn approval_draft(provider_key: &str) -> RequestDraft {
     RequestDraft {
         kind: RequestKind::Approval,

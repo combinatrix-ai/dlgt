@@ -36,12 +36,12 @@ impl std::error::Error for BindError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct SessionKey(u64);
 
-/// Every public Session ID this daemon has published, including launch IDs
-/// and IDs a Session rotated away from, to the Session it names.
-///
-/// Nothing is ever removed, and no ID moves to another Session: a launch
-/// that resumes the retained Session holding an ID continues under that
-/// Session's key instead.
+/// Every public Session ID this daemon has published, including IDs a Session
+/// rotated away from, to the Session it names. Unpublished launches are
+/// indexed temporarily by their launch ID until they bind a public ID, at
+/// which point the temporary launch ID is removed. Published IDs are never
+/// removed and never move to another Session: a launch that resumes the
+/// retained Session holding an ID continues under that Session's key instead.
 #[derive(Default)]
 pub(super) struct IdIndex {
     ids: HashMap<String, SessionKey>,
@@ -131,6 +131,15 @@ impl Store {
         }
         let unpublished = !session.published;
         let previous_id = session.record.id.clone();
+        if state
+            .provider_reservations
+            .get(id)
+            .is_some_and(|&owner| owner != key)
+        {
+            return Err(BindError::Conflict(format!(
+                "provider conversation is already reserved: {id}"
+            )));
+        }
         let retained = match state.ids.get(id) {
             Some(named) if named != key => match state.holder(id) {
                 Some((retained, holder))

@@ -446,6 +446,9 @@ pub struct ClaudeTurns {
     usage: Option<Value>,
     denials: u32,
     tools: HashMap<String, String>,
+    /// Provider session ID observed in `system/init` before the launch was
+    /// published, so initial publication binds what Claude actually reported.
+    reported_session_id: Option<String>,
 }
 
 /// Something only the process owner can do in response to an event.
@@ -466,13 +469,23 @@ pub enum Action {
 
 impl ClaudeTurns {
     pub fn begin(&mut self, uuid: &str) {
+        let reported_session_id = self.reported_session_id.take();
         *self = Self::default();
+        self.reported_session_id = reported_session_id;
         self.turn_open = true;
         self.unread.push(Unread {
             uuid: uuid.to_owned(),
             steer: None,
             started: false,
         });
+    }
+
+    pub fn set_reported_session_id(&mut self, id: &str) {
+        self.reported_session_id = Some(id.to_owned());
+    }
+
+    pub fn reported_session_id(&self) -> Option<&str> {
+        self.reported_session_id.as_deref()
     }
 
     pub fn add_steer(&mut self, uuid: &str, text: &str) {
@@ -589,11 +602,14 @@ pub fn apply_event(
     let mut actions = Vec::new();
     match (text("type"), text("subtype")) {
         (Some("system"), Some("init")) => {
-            if let Some(provider_id) = text("session_id")
-                && session.id != format!("claude:{provider_id}")
-                && store.is_published(key)
-            {
-                actions.push(Action::Rekey(provider_id.to_owned()));
+            if let Some(provider_id) = text("session_id") {
+                if store.is_published(key) {
+                    if session.id != format!("claude:{provider_id}") {
+                        actions.push(Action::Rekey(provider_id.to_owned()));
+                    }
+                } else {
+                    turns.set_reported_session_id(provider_id);
+                }
             }
             if let Some(model) = text("model") {
                 store.set_resolved_model(key, model);
