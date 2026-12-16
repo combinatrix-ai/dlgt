@@ -1,8 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "transport internals: control waiters, stderr tail, and the write queue"
-)]
-
 //! Claude transport: one long-lived `claude -p` process per Session, driven
 //! over stream-json on stdin and stdout.
 //!
@@ -60,6 +55,10 @@ struct WriteCommand {
 
 impl ClaudeProcess {
     #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the exit and event threads settle control waiters, transport state"
+    )]
     pub fn spawn(
         spec: &CommandSpec,
         on_event: EventHandler,
@@ -184,6 +183,10 @@ impl ClaudeProcess {
         }))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the stderr tail is transport state"
+    )]
     pub fn stderr_tail(&self) -> String {
         self.stderr_tail
             .lock()
@@ -193,6 +196,10 @@ impl ClaudeProcess {
 
     /// The stderr tail of a process that has exited or is about to: waits
     /// briefly for the reader to drain what the process wrote last.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits on the transport's stderr reader"
+    )]
     pub fn final_stderr_tail(&self) -> String {
         if let Ok(done) = self.stderr_done.lock() {
             let _ = done.recv_timeout(STDERR_DRAIN_TIMEOUT);
@@ -255,6 +262,10 @@ impl ClaudeProcess {
 
     /// Send a control request and wait for Claude's response to it. Must not
     /// be called from the event thread, which is what delivers the response.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control waiters are transport state"
+    )]
     pub fn control(&self, request: &Value, timeout: Duration) -> Result<Value> {
         let id = format!("dlgt_{}", self.next_control.fetch_add(1, Ordering::Relaxed));
         let (sender, receiver) = mpsc::channel();
@@ -399,6 +410,10 @@ impl Drop for ClaudeProcess {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the stderr tail is transport state"
+)]
 fn retain_tail(mut stream: impl Read, tail: &Mutex<String>) {
     let mut buffer = [0_u8; 4096];
     while let Ok(read) = stream.read(&mut buffer) {
