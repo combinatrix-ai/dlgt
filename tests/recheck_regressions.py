@@ -1345,6 +1345,41 @@ class RecheckRegressions(unittest.TestCase):
         time.sleep(1.5)
         self.assertLessEqual(threads(), baseline, "provider output readers outlived their exit")
 
+    def test_a_panic_inside_the_hub_aborts_the_daemon_and_the_reaper_stops_its_providers(self) -> None:
+        self.harness.close()
+        h = self.harness = Harness({"DLGT_TEST_PANIC_IN_HUB": "session.cancel"})
+        member_file = h.root / "group-member.pid"
+        session = h.create("claude", "hold", {"DLGT_FAKE_GROUP_MEMBER_PID_FILE": str(member_file)})["result"]["session"]["id"]
+        h.wait_state(session, "busy")
+        # The member ignores stdin, so once the daemon is gone only the
+        # Reaper's kill of the provider's whole process group stops it.
+        provider_group = os.getpgid(int(member_file.read_text()))
+
+        def cli(*args: str) -> dict:
+            done = subprocess.run([str(BIN), *args], env=h.environment, capture_output=True, text=True, timeout=30)
+            return json.loads(done.stdout)
+
+        in_flight = cli("cancel", session)
+        try:
+            status = h.server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the daemon kept serving after a panic inside the Hub: {in_flight}")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(provider_group, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"the provider's process group {provider_group} outlived the daemon")
+        # `answer` never starts a daemon: it calls the socket the aborted one left.
+        later = cli("answer", session, "r1", "--allow")
+
+        self.assertEqual(status, -signal.SIGABRT, (h.root / "daemon.log").read_text())
+        self.assertEqual(in_flight.get("error", {}).get("code"), "RPC_UNAVAILABLE", in_flight)
+        self.assertEqual(later.get("error", {}).get("code"), "RPC_UNAVAILABLE", later)
+
     def test_a_create_never_submits_to_the_restart_that_replaced_it(self) -> None:
         for harness in ("claude", "codex"):
             self.harness.close()

@@ -146,6 +146,12 @@ impl Daemon {
     }
 
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value> {
+        // A panic inside the Hub, for the integration regressions only.
+        #[cfg(debug_assertions)]
+        if std::env::var("DLGT_TEST_PANIC_IN_HUB").is_ok_and(|target| target == method) {
+            self.hub
+                .with(|_| panic!("injected panic inside the Hub while serving {method}"));
+        }
         match method {
             "server.ping" => Ok(json!({
                 "ok": true,

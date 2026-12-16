@@ -21,6 +21,12 @@ fi
 if [ -n "${DLGT_FAKE_PID_FILE:-}" ]; then
   printf '%s\n' "$$" >"$DLGT_FAKE_PID_FILE"
 fi
+# A member of the provider's process group that ignores stdin, so only a kill
+# of the whole group stops it.
+if [ -n "${DLGT_FAKE_GROUP_MEMBER_PID_FILE:-}" ]; then
+  sleep 300 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" >"$DLGT_FAKE_GROUP_MEMBER_PID_FILE"
+fi
 
 session=
 mode=default
