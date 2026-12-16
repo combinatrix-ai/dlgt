@@ -307,6 +307,7 @@ dlgt new
   [--effort <LEVEL>]
   [--cwd <DIR>]
   [--approvals auto|ask|bypass]
+  [--home <DIR|default>]
   [--harness-option <KEY[=VALUE]>]...
   [--startup-timeout <DURATION>]
   [--clean-env]
@@ -447,6 +448,7 @@ dlgt fetch codex:019f6307-341e-7e81-8a33-7ab61e804345 \
 ```text
 dlgt restart <SESSION_ID>
   [--startup-timeout <DURATION>]
+  [--home <DIR|default>]
   [--clean-env]
   [--pass-env <KEY>]...
   [--env <KEY=VALUE>]...
@@ -479,7 +481,8 @@ Rules:
   replacement.
 - Startup is bounded by `--startup-timeout`, which defaults to 60 seconds.
 - Launch environment values are freshly supplied by the invoking client and
-  are not retained for replay.
+  are not retained for replay. A Session's resolved `home` is retained and
+  re-applied across `restart` unless overridden with `--home`.
 - Existing results, events, and messages remain readable; new executions
   continue the same monotonic `execution_seq`.
 - Pending Requests of the replaced process are closed as `canceled`.
@@ -504,6 +507,7 @@ dlgt send <codex:PROVIDER_THREAD_ID|claude:PROVIDER_SESSION_ID> --resume
   [--effort <LEVEL>]
   [--cwd <DIR>]
   [--approvals auto|ask|bypass]
+  [--home <DIR|default>]
   [--harness-option <KEY[=VALUE]>]...
   [--startup-timeout <DURATION>]
   [--clean-env]
@@ -1231,6 +1235,7 @@ command = ["goose", "acp"]
 command = ["x", "acp"]
 approvals = { auto = "auto", ask = "default" }   # optional; see Approvals below
 resume = ["x", "--conversation", "{id}"]         # optional; show's resume_command
+home_env = "X_HOME"                              # optional; enables `home` / `--home`
 ```
 
 A table for a built-in name replaces only the keys it sets.
@@ -1242,12 +1247,14 @@ Rules:
   the launch environment's `PATH`.
 - `approvals` is a table from `auto`, `ask`, or `bypass` to a value of the
   agent's `mode` config option. `resume` is a non-empty argv array; `{id}` in
-  it is replaced by the ACP sessionId.
+  it is replaced by the ACP sessionId. `home_env` names the environment
+  variable controlled by `home` and `--home`.
 - `[defaults.<name>]` and Profiles accept ACP Harness names. For an ACP
   Harness they accept `model`, `effort`, `clean_env`, `pass_env`, `unset_env`,
-  and `env`, and `approvals` when the Harness has an approvals mapping.
-  `harness_options`, and `approvals` without a mapping, are configuration
-  errors there.
+  and `env`, plus `approvals` when the Harness has an approvals mapping and
+  `home` when the Harness defines `home_env`.
+  `harness_options`, `approvals` without a mapping, and `home` without
+  `home_env` are configuration errors there.
 - The Session ID is `<name>:<ACP sessionId>`, for example
   `opencode:ses_e14d64bd6ffe0CYTccyopWRmcw`. The provider ID limits in
   [`new`](#new) apply.
@@ -1449,9 +1456,10 @@ signed in, so the list alone says nothing.
 
 ```text
 dlgt models [--include-hidden]
-dlgt models --harness codex [--include-hidden]
+dlgt models --harness codex [--home <DIR|default>] [--include-hidden]
 dlgt models --harness claude
-dlgt models --harness <ACP-NAME>
+dlgt models --harness <ACP-NAME> [--home <DIR|default>]
+dlgt models --profile <PROFILE> [--home <DIR|default>] [--include-hidden]
 ```
 
 Without `--harness`, `dlgt models` queries every Harness and returns
@@ -1598,8 +1606,8 @@ harness_options = ['web_search="live"']
 ```
 
 `[defaults]` accepts only `approvals`. A harness subtable or Profile accepts
-`model`, `effort`, `approvals`, `clean_env`, `pass_env`, `unset_env`, `env`,
-and `harness_options`; ACP Harnesses accept the subset listed in
+`model`, `effort`, `approvals`, `home`, `clean_env`, `pass_env`, `unset_env`,
+`env`, and `harness_options`; ACP Harnesses accept the subset listed in
 [ACP Harnesses](#selecting-an-acp-harness). `env` accepts a TOML table or an
 array of `KEY=VALUE` strings. Unknown keys and harness names are configuration
 errors, and `doctor` reports them in its config check.
@@ -1610,10 +1618,25 @@ Launch precedence:
 built-in < [defaults] < [defaults.<harness>] < Profile < explicit CLI flag
 ```
 
-`pass_env`, `unset_env`, and `harness_options` lists concatenate in
-precedence order. Scalars are replaced by each higher layer. Environment
-assignments merge by key, with higher layers replacing the same key.
-`dlgt profiles defaults` shows the resolved defaults for both harnesses.
+`pass_env` and `harness_options` lists concatenate in precedence order.
+Scalars (`model`, `effort`, `approvals`, `home`, `clean_env`) are replaced by
+each higher layer. `home`, `env`, and `unset_env` apply layer by layer in
+precedence order (`[defaults.<harness>]`, then Profile, then explicit CLI
+flags), so a higher layer's `home` or `env` overrides a lower layer's
+`unset_env`, and a higher layer's `unset_env` overrides a lower layer's `env`.
+`dlgt profiles defaults` shows the resolved defaults for all configured
+harnesses.
+
+- `home` / `--home <DIR|default>` selects the provider's account home directory
+  without changing `HOME`: `CODEX_HOME` for Codex, `CLAUDE_CONFIG_DIR` for
+  Claude, or `home_env` for an ACP Harness that defines one. A leading `~` or
+  `~/` expands against the invoking client's `HOME` (even with `clean_env`),
+  and relative paths resolve against the client's working directory without
+  resolving symlinks. `home = "default"` explicitly removes that variable so
+  the provider uses its default home (important on macOS where Claude stores
+  default Keychain credentials separately from an explicit `CLAUDE_CONFIG_DIR`).
+  When `home` resolves to a directory, `show` includes `home` and prefixes
+  `resume_command` with `CODEX_HOME=<dir>` / `CLAUDE_CONFIG_DIR=<dir>`.
 
 Profile and default `harness_options` are followed by explicit
 `--harness-option` values.
@@ -1634,9 +1657,11 @@ scalar Profile and default values.
 - Environment options apply when creating or restarting a Session. Values are
   freshly snapshotted for each process launch and are never stored for replay.
 - dlgt applies final lifecycle safety overrides to owned Harness children:
-  `check_for_update_on_startup=false` for Codex and `DISABLE_AUTOUPDATER=1` for
-  Claude. They cannot be overridden per Session and do not change provider
-  global configuration.
+  `check_for_update_on_startup=false` for Codex, and `DISABLE_AUTOUPDATER=1`
+  plus stripping inherited parent Claude session variables (`CLAUDECODE`,
+  `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_EFFORT`,
+  `CLAUDE_PID`, `ELECTRON_RUN_AS_NODE`, etc.) for Claude. They cannot be
+  overridden per Session and do not change provider global configuration.
 - dlgt never refuses a launch because of how a Harness authenticates. It
   shows which credential-related environment variables the Harness process
   receives, by name only, so an inherited API key is visible rather than

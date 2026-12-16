@@ -174,11 +174,18 @@ fn command_new(args: &[String]) -> Result<()> {
         .context("missing --harness or profile harness")?;
     let explicit = explicit_launch(&parsed)?;
     let client_environment = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
-    let launch =
-        configuration.resolve(harness, profile.as_ref(), &explicit, &client_environment)?;
+    let invocation_dir = std::env::current_dir().ok();
+    let launch = configuration.resolve_in(
+        harness,
+        profile.as_ref(),
+        &explicit,
+        &client_environment,
+        invocation_dir.as_deref(),
+    )?;
     let cwd = launch_cwd(&parsed)?;
     let prompt = prompt_from(&parsed, 0)?
         .context("missing initial prompt; use --prompt-file, --stdin, or -- PROMPT")?;
+    let home = launch.home.as_ref().map(config::ResolvedHome::as_param);
     let result = client::call(
         "session.create",
         json!({
@@ -191,6 +198,7 @@ fn command_new(args: &[String]) -> Result<()> {
             "effort": launch.effort,
             "harness_options": launch.harness_options,
             "approvals": launch.approvals,
+            "home": home,
             "harness_spec": launch.harness_spec,
             "prompt": prompt,
             "startup_timeout_ms": parsed.one("--startup-timeout")
@@ -216,6 +224,10 @@ fn explicit_launch(parsed: &Args) -> Result<config::PartialLaunch> {
         effort: parsed.one("--effort").map(str::to_owned),
         approvals: approvals_option(parsed)?
             .map(protocol::ApprovalsMode::parse)
+            .transpose()?,
+        home: parsed
+            .one("--home")
+            .map(config::HomeSetting::parse)
             .transpose()?,
         clean_env: parsed.flag("--clean-env").then_some(true),
         pass_env: parsed.many("--pass-env").map(str::to_owned).collect(),
@@ -322,8 +334,14 @@ fn apply_resume_launch_options(parsed: &Args, params: &mut Value, harness: &str)
     }
     let explicit = explicit_launch(parsed)?;
     let client_environment = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
-    let launch =
-        configuration.resolve(harness, profile.as_ref(), &explicit, &client_environment)?;
+    let invocation_dir = std::env::current_dir().ok();
+    let launch = configuration.resolve_in(
+        harness,
+        profile.as_ref(),
+        &explicit,
+        &client_environment,
+        invocation_dir.as_deref(),
+    )?;
     let prompt = prompt_from(parsed, 1)?
         .context("missing prompt; use --prompt-file, --stdin, or -- PROMPT")?;
     let object = params.as_object_mut().context("invalid send parameters")?;
@@ -354,6 +372,11 @@ fn apply_resume_launch_options(parsed: &Args, params: &mut Value, harness: &str)
     if approvals_option(parsed)?.is_some() || profile_has("approvals") {
         object.insert("approvals".to_owned(), json!(launch.approvals));
     }
+    if (parsed.one("--home").is_some() || profile_has("home"))
+        && let Some(home) = &launch.home
+    {
+        object.insert("home".to_owned(), json!(home.as_param()));
+    }
     object.insert("harness_spec".to_owned(), json!(launch.harness_spec));
     object.insert(
         "startup_timeout_ms".to_owned(),
@@ -379,11 +402,29 @@ fn command_restart(args: &[String]) -> Result<()> {
     )?;
     let session = parsed.one_positional("Session selector")?;
     let environment = launch_environment(&parsed)?;
+    let home = parsed
+        .one("--home")
+        .map(|raw| -> Result<String> {
+            match config::HomeSetting::parse(raw)? {
+                config::HomeSetting::Default => Ok("default".to_owned()),
+                config::HomeSetting::Path(path) => {
+                    let client_home = std::env::var("HOME").ok();
+                    let invocation_dir = std::env::current_dir().ok();
+                    config::expand_home_path(
+                        &path,
+                        client_home.as_deref(),
+                        invocation_dir.as_deref(),
+                    )
+                }
+            }
+        })
+        .transpose()?;
     let result = client::call_for_session(
         session,
         "session.restart",
         json!({
             "session": session,
+            "home": home,
             "startup_timeout_ms": parsed.one("--startup-timeout")
                 .map(parse_duration).transpose()?.unwrap_or(Duration::from_mins(1)).as_millis(),
             "environment": environment,
@@ -546,31 +587,67 @@ fn command_models(args: &[String]) -> Result<()> {
         "models",
         args,
         &["--include-hidden", "--pretty"],
-        &["--harness"],
+        &["--harness", "--profile", "--home"],
     )?;
     parsed.no_positionals()?;
     let include_hidden = parsed.flag("--include-hidden");
     let configuration = config::load()?;
+    let profile = parsed
+        .one("--profile")
+        .map(|name| configuration.profile(name).cloned())
+        .transpose()?;
+    let explicit_home = parsed
+        .one("--home")
+        .map(config::HomeSetting::parse)
+        .transpose()?;
     let client_environment = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
-    // An ACP agent lists models only inside a session, so its discovery
-    // starts the agent here, with the launch environment a `new` would use.
-    let list = |harness: &str| -> Result<Value> {
+    let invocation_dir = std::env::current_dir().ok();
+    let list = |harness: &str,
+                profile: Option<&config::Profile>,
+                explicit_home: Option<&config::HomeSetting>|
+     -> Result<Value> {
         let mut params = json!({"harness":harness,"include_hidden":include_hidden});
-        if config::is_acp_harness(harness) {
-            let launch = configuration.resolve(
+        if harness == "codex" || config::is_acp_harness(harness) {
+            let explicit = config::PartialLaunch {
+                home: explicit_home.cloned(),
+                ..config::PartialLaunch::default()
+            };
+            let launch = configuration.resolve_in(
                 harness,
-                None,
-                &config::PartialLaunch::default(),
+                profile,
+                &explicit,
                 &client_environment,
+                invocation_dir.as_deref(),
             )?;
-            params["harness_spec"] = json!(launch.harness_spec);
-            params["cwd"] = json!(std::env::current_dir()?);
+            if config::is_acp_harness(harness) {
+                params["harness_spec"] = json!(launch.harness_spec);
+                params["cwd"] = json!(std::env::current_dir()?);
+            }
             params["environment"] = json!(launch.environment);
+        } else if let Some(home) = explicit_home {
+            // Validate --home on claude even though Claude model list is static.
+            let _ = home;
         }
         client::call("model.list", params)
     };
-    if let Some(harness) = parsed.one("--harness") {
-        return print_success(list(harness)?, parsed.flag("--pretty"));
+    let selected_harness = parsed
+        .one("--harness")
+        .or_else(|| profile.as_ref().and_then(|value| value.harness.as_deref()));
+    if let (Some(harness), Some(profile_harness)) = (
+        parsed.one("--harness"),
+        profile.as_ref().and_then(|value| value.harness.as_deref()),
+    ) && harness != profile_harness
+    {
+        bail!("Profile harness {profile_harness:?} does not match --harness {harness:?}");
+    }
+    if let Some(harness) = selected_harness {
+        return print_success(
+            list(harness, profile.as_ref(), explicit_home.as_ref())?,
+            parsed.flag("--pretty"),
+        );
+    }
+    if profile.is_some() || explicit_home.is_some() {
+        bail!("--profile or --home requires --harness (or a Profile with a harness)");
     }
     // Bare `dlgt models` is a discovery request, not an assertion that every
     // Harness is reachable: one unavailable provider must not hide the other.
@@ -590,7 +667,7 @@ fn command_models(args: &[String]) -> Result<()> {
                 .filter(installed),
         )
         .map(|harness| {
-            list(&harness).unwrap_or_else(|error| {
+            list(&harness, None, None).unwrap_or_else(|error| {
                 json!({
                     "harness": harness,
                     "discovery": "unavailable",
@@ -671,6 +748,7 @@ const LAUNCH_OPTIONS: &[&str] = &[
     "--effort",
     "--cwd",
     "--approvals",
+    "--home",
     "--harness-option",
     "--startup-timeout",
     "--request-id",
@@ -965,13 +1043,13 @@ fn command_usage(command: &str) -> Result<&'static str> {
             "dlgt update - install the latest release and embedded Skills\n\nUSAGE\n  dlgt update [--pretty]\n\nOPTIONS\n  --pretty     Pretty-print JSON output\n  -h, --help   Print this help"
         }
         "new" => {
-            "dlgt new - create a Session and submit its first prompt\n\nUSAGE\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] -- <PROMPT>\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] --prompt-file <PATH>\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] --stdin\n\nOPTIONS\n  --title <TITLE>                 Human-readable Session title (required)\n  --alias <@ALIAS>               Exact active Session alias\n  --profile <PROFILE>            Reusable launch Profile\n  --harness <NAME>               codex, claude, or an ACP Harness (required without a Profile)\n  --model <MODEL>                Provider model\n  --effort <LEVEL>               Provider reasoning effort\n  --cwd <DIR>                    Working directory (default: current directory)\n  --approvals <auto|ask|bypass>  Who approves what the worker does (default: auto)\n  --harness-option <KEY[=VALUE]> Harness option (repeatable)\n  --startup-timeout <DURATION>   Startup timeout (default: 60s)\n  --clean-env                    Start with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --request-id <ID>              Idempotency key (required); a retry replays the receipt\n  --prompt-file <PATH>           Read the required prompt from a file\n  --stdin                        Read the required prompt from stdin\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help\n\nAPPROVALS\n  auto     The provider's own reviewer decides; only what it does not settle is asked\n  ask      Every approval becomes a Request for `dlgt answer`\n  bypass   Nothing is asked and the provider sandbox is off\n\nAn ACP Harness takes --approvals only when its approvals mapping names the\nmode; agy maps auto and ask."
+            "dlgt new - create a Session and submit its first prompt\n\nUSAGE\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] -- <PROMPT>\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] --prompt-file <PATH>\n  dlgt new --title <TITLE> --request-id <ID> [OPTIONS] --stdin\n\nOPTIONS\n  --title <TITLE>                 Human-readable Session title (required)\n  --alias <@ALIAS>               Exact active Session alias\n  --profile <PROFILE>            Reusable launch Profile\n  --harness <NAME>               codex, claude, or an ACP Harness (required without a Profile)\n  --model <MODEL>                Provider model\n  --effort <LEVEL>               Provider reasoning effort\n  --cwd <DIR>                    Working directory (default: current directory)\n  --approvals <auto|ask|bypass>  Who approves what the worker does (default: auto)\n  --home <DIR|default>           Provider home directory (CODEX_HOME / CLAUDE_CONFIG_DIR; ~ expands)\n  --harness-option <KEY[=VALUE]> Harness option (repeatable)\n  --startup-timeout <DURATION>   Startup timeout (default: 60s)\n  --home <DIR|default>           Override the Session's provider home directory\n  --clean-env                    Start with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --request-id <ID>              Idempotency key (required); a retry replays the receipt\n  --prompt-file <PATH>           Read the required prompt from a file\n  --stdin                        Read the required prompt from stdin\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help\n\nAPPROVALS\n  auto     The provider's own reviewer decides; only what it does not settle is asked\n  ask      Every approval becomes a Request for `dlgt answer`\n  bypass   Nothing is asked and the provider sandbox is off\n\nAn ACP Harness takes --approvals only when its approvals mapping names the\nmode; agy maps auto and ask."
         }
         "restart" => {
-            "dlgt restart - replace a Session process and resume its provider conversation\n\nUSAGE\n  dlgt restart <SESSION_ID> [OPTIONS]\n\nOPTIONS\n  --startup-timeout <DURATION>   Startup timeout (default: 60s)\n  --clean-env                    Start with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help"
+            "dlgt restart - replace a Session process and resume its provider conversation\n\nUSAGE\n  dlgt restart <SESSION_ID> [OPTIONS]\n\nOPTIONS\n  --startup-timeout <DURATION>   Startup timeout (default: 60s)\n  --home <DIR|default>           Override the Session's provider home directory\n  --clean-env                    Start with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help"
         }
         "send" => {
-            "dlgt send - send work to an idle Session, steer a busy one, or resume a provider conversation\n\nUSAGE\n  dlgt send <SESSION_ID|@ALIAS> --request-id <ID> [OPTIONS] -- <PROMPT>\n  dlgt send <SESSION_ID|@ALIAS> --request-id <ID> [OPTIONS] --prompt-file <PATH>\n  dlgt send <SESSION_ID|@ALIAS> --steer [--interrupt] --request-id <ID> -- <PROMPT>\n  dlgt send <HARNESS:ID> --resume --request-id <ID> [OPTIONS] -- <PROMPT>\n\nOPTIONS\n  --steer                        Add the prompt to the execution that is already running\n  --interrupt                    With --steer: cancel that execution, then send the prompt\n  --resume                       Resume a stopped provider conversation\n  --profile <PROFILE>            Reusable launch Profile for resume\n  --model <MODEL>                Model override for resume\n  --effort <LEVEL>               Reasoning effort override for resume\n  --cwd <DIR>                    Working directory for resume (default: current directory)\n  --approvals <auto|ask|bypass>  Approvals mode for resume (default: auto)\n  --harness-option <KEY[=VALUE]> Harness option for resume (repeatable)\n  --startup-timeout <DURATION>   Resume startup timeout (default: 60s)\n  --clean-env                    Resume with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --request-id <ID>              Idempotency key (required); a retry replays the receipt\n  --prompt-file <PATH>           Read the required prompt from a file\n  --stdin                        Read the required prompt from stdin\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help\n\nA busy Session rejects a plain send with SESSION_BUSY; --steer needs a busy\nSession and never creates an execution, unless --interrupt replaces the running\none. ACP Harnesses accept only --steer --interrupt. Launch options need --resume."
+            "dlgt send - send work to an idle Session, steer a busy one, or resume a provider conversation\n\nUSAGE\n  dlgt send <SESSION_ID|@ALIAS> --request-id <ID> [OPTIONS] -- <PROMPT>\n  dlgt send <SESSION_ID|@ALIAS> --request-id <ID> [OPTIONS] --prompt-file <PATH>\n  dlgt send <SESSION_ID|@ALIAS> --steer [--interrupt] --request-id <ID> -- <PROMPT>\n  dlgt send <HARNESS:ID> --resume --request-id <ID> [OPTIONS] -- <PROMPT>\n\nOPTIONS\n  --steer                        Add the prompt to the execution that is already running\n  --interrupt                    With --steer: cancel that execution, then send the prompt\n  --resume                       Resume a stopped provider conversation\n  --profile <PROFILE>            Reusable launch Profile for resume\n  --model <MODEL>                Model override for resume\n  --effort <LEVEL>               Reasoning effort override for resume\n  --cwd <DIR>                    Working directory for resume (default: current directory)\n  --approvals <auto|ask|bypass>  Approvals mode for resume (default: auto)\n  --home <DIR|default>           Provider home directory for resume (CODEX_HOME / CLAUDE_CONFIG_DIR)\n  --harness-option <KEY[=VALUE]> Harness option for resume (repeatable)\n  --startup-timeout <DURATION>   Resume startup timeout (default: 60s)\n  --clean-env                    Resume with an empty environment\n  --pass-env <KEY>               Pass a host variable with --clean-env (repeatable)\n  --env <KEY=VALUE>              Set an environment variable (repeatable)\n  --unset-env <KEY>              Remove an environment variable (repeatable)\n  --request-id <ID>              Idempotency key (required); a retry replays the receipt\n  --prompt-file <PATH>           Read the required prompt from a file\n  --stdin                        Read the required prompt from stdin\n  --pretty                       Pretty-print JSON output\n  -h, --help                     Print this help\n\nA busy Session rejects a plain send with SESSION_BUSY; --steer needs a busy\nSession and never creates an execution, unless --interrupt replaces the running\none. ACP Harnesses accept only --steer --interrupt. Launch options need --resume."
         }
         "fetch" => {
             "dlgt fetch - read one Session since a cursor in one call\n\nUSAGE\n  dlgt fetch <SESSION_ID|@ALIAS> [OPTIONS]\n\nOPTIONS\n  --cursor <N>            Observation position from a previous response\n  --wait <DURATION>       Wait for the active/latest execution's terminal result (max 24h)\n  --messages[=<MAX>]      Messages per response (default: 64, max: 512)\n  --no-messages           Omit messages\n  --max-bytes <BYTES>     Serialized response budget (default: 32768, max: 262144)\n  --pretty                Pretty-print JSON output\n  -h, --help              Print this help\n\nEvery observation exits 0. Omit --cursor to recover a bounded baseline.\nA pending Request returns at once with reason \"blocked\"; answer it with dlgt answer."
@@ -995,7 +1073,7 @@ fn command_usage(command: &str) -> Result<&'static str> {
             "dlgt watch - follow a Session's messages as text\n\nUSAGE\n  dlgt watch <SESSION_ID|@ALIAS> [--from-start] [--until-idle]\n\nOPTIONS\n  --from-start   Replay the retained messages before following new ones\n  --until-idle   Exit when the current execution ends\n  -h, --help     Print this help\n\nRead-only: it sends nothing to the worker. The text is for humans and is not a\nstable format; agents use dlgt fetch."
         }
         "models" => {
-            "dlgt models - discover models supported by a Harness\n\nUSAGE\n  dlgt models [OPTIONS]\n  dlgt models --harness <NAME> [OPTIONS]\n\nOPTIONS\n  --harness <NAME>           Query one Harness; omitted queries all installed\n  --include-hidden           Include hidden models\n  --pretty                   Pretty-print JSON output\n  -h, --help                 Print this help\n\nWithout --harness the response lists every Harness, and one that cannot be\nreached reports discovery: \"unavailable\" instead of failing the command. An\nACP Harness is queried by starting its agent in the current directory."
+            "dlgt models - discover models supported by a Harness\n\nUSAGE\n  dlgt models [OPTIONS]\n  dlgt models --harness <NAME> [OPTIONS]\n  dlgt models --profile <PROFILE> [OPTIONS]\n\nOPTIONS\n  --harness <NAME>           Query one Harness; omitted queries all installed\n  --profile <PROFILE>        Query models with a Profile's launch environment\n  --home <DIR|default>       Provider home directory for model discovery\n  --include-hidden           Include hidden models\n  --pretty                   Pretty-print JSON output\n  -h, --help                 Print this help\n\nWithout --harness the response lists every Harness, and one that cannot be\nreached reports discovery: \"unavailable\" instead of failing the command. An\nACP Harness is queried by starting its agent in the current directory."
         }
         "profiles" => {
             "dlgt profiles - list Profiles or show launch defaults\n\nUSAGE\n  dlgt profiles list [--pretty]\n  dlgt profiles show <NAME> [--pretty]\n  dlgt profiles defaults [--pretty]\n\nOPTIONS\n  --pretty     Pretty-print JSON output\n  -h, --help   Print this help"

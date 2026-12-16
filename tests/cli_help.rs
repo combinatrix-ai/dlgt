@@ -108,11 +108,15 @@ fn launch_help_covers_acp_harnesses_and_drops_the_auth_policy()
     let models_help =
         String::from_utf8(cli_command().arg("models").arg("--help").output()?.stdout)?;
     assert!(new_help.contains("--harness <NAME>"));
+    assert!(new_help.contains("--home <DIR|default>"));
     assert!(new_help.contains("agy maps auto and ask"));
     assert!(send_help.contains("--steer [--interrupt]"));
     assert!(send_help.contains("dlgt send <HARNESS:ID> --resume"));
     assert!(send_help.contains("--profile <PROFILE>"));
+    assert!(send_help.contains("--home <DIR|default>"));
     assert!(models_help.contains("--harness <NAME>"));
+    assert!(models_help.contains("--profile <PROFILE>"));
+    assert!(models_help.contains("--home <DIR|default>"));
     for help in [&new_help, &send_help] {
         assert!(!help.contains("--auth"));
     }
@@ -140,6 +144,7 @@ fn the_removed_gemini_harness_and_unmapped_approvals_are_rejected_before_launch(
     assert!(
         rejected_with(&["--harness", "opencode", "--approvals", "ask"])?.contains("UNSUPPORTED")
     );
+    assert!(rejected_with(&["--harness", "opencode", "--home", "/tmp/x"])?.contains("UNSUPPORTED"));
     assert!(!home.path().join("run").exists(), "a daemon was started");
     Ok(())
 }

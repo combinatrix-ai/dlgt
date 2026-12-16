@@ -22,6 +22,25 @@ const CODEX_UPDATE_SUPPRESSION: &str = "check_for_update_on_startup=false";
 const CLAUDE_AUTOUPDATER_ENV: &str = "DISABLE_AUTOUPDATER";
 const CLAUDE_SESSION_MARKER_HEX_LEN: usize = 12;
 
+/// Host-session variables exported by a parent Claude Code process (or Electron
+/// desktop wrapper). Inheriting them causes a spawned `claude -p` child to bind
+/// to or interfere with the parent session.
+const CLAUDE_HOST_SESSION_ENVS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "ELECTRON_RUN_AS_NODE",
+];
+
 fn hex_provider_id(provider_id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(provider_id.len() * 2);
@@ -80,6 +99,27 @@ impl Agent {
             Self::Acp(_) => None,
         }
     }
+
+    /// Built-in environment variable that selects the provider's home directory.
+    pub const fn home_env(&self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Acp(_) => None,
+        }
+    }
+}
+
+pub fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '/' | '.' | '_' | '-' | ':' | '+' | '@' | ',')
+        })
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn valid_harness_name(value: &str) -> bool {
@@ -715,6 +755,9 @@ pub fn validate_harness_options(agent: &Agent, options: &[String]) -> Result<()>
 
 fn claude_environment(environment: &HashMap<String, String>) -> HashMap<String, String> {
     let mut environment = environment.clone();
+    for key in CLAUDE_HOST_SESSION_ENVS {
+        environment.remove(*key);
+    }
     environment.insert(CLAUDE_AUTOUPDATER_ENV.to_owned(), "1".to_owned());
     environment
 }
@@ -1281,5 +1324,46 @@ harness_options = ["approval_policy=never"]
             !message.contains("this is not TOML"),
             "source leaked: {message}"
         );
+    }
+
+    #[test]
+    fn claude_environment_strips_parent_session_variables_and_keeps_config_dir() {
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), "/Users/tester".to_owned());
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            "/Users/tester/.claude-pfn".to_owned(),
+        );
+        for host_var in super::CLAUDE_HOST_SESSION_ENVS {
+            env.insert((*host_var).to_owned(), "inherited".to_owned());
+        }
+        let cleaned = super::claude_environment(&env);
+        for host_var in super::CLAUDE_HOST_SESSION_ENVS {
+            assert!(
+                !cleaned.contains_key(*host_var),
+                "host variable {host_var} was not stripped"
+            );
+        }
+        assert_eq!(
+            cleaned.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/Users/tester/.claude-pfn")
+        );
+        assert_eq!(
+            cleaned.get("DISABLE_AUTOUPDATER").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn shell_quote_preserves_safe_paths_and_escapes_spaces_and_quotes() {
+        assert_eq!(
+            super::shell_quote("/Users/katayama/.codex-pfn"),
+            "/Users/katayama/.codex-pfn"
+        );
+        assert_eq!(
+            super::shell_quote("/Users/me/My Codex"),
+            "'/Users/me/My Codex'"
+        );
+        assert_eq!(super::shell_quote("/tmp/it's/home"), "'/tmp/it'\\''s/home'");
     }
 }

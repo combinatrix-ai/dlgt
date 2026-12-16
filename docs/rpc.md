@@ -73,8 +73,8 @@ it as a `fetch` option.
 
 | Method | Parameters |
 | --- | --- |
-| `session.create` | `title`, optional `alias`, `harness`, optional `cwd`, optional `model`, optional `effort`, optional `approvals` (`auto`, `ask`, or `bypass`; default `auto`), optional `harness_options`, `harness_spec` for an ACP Harness (`command` array, optional `login`, optional `approvals` mapping, optional `resume` argv; see [CLI](cli.md#selecting-an-acp-harness)), required non-empty `prompt`, required `request_id`, optional `startup_timeout_ms`, launch `environment`; `title`, `alias`, `model`, `effort`, and `cwd` are at most 200, 64, 128, 32, and 4,096 characters; a resumed provider ID is at most 128 of `[A-Za-z0-9._-]` |
-| `session.restart` | `session`, optional `startup_timeout_ms`, fresh launch `environment` |
+| `session.create` | `title`, optional `alias`, `harness`, optional `cwd`, optional `model`, optional `effort`, optional `approvals` (`auto`, `ask`, or `bypass`; default `auto`), optional `home` (`"default"` or a directory path), optional `harness_options`, `harness_spec` for an ACP Harness (`command` array, optional `login`, optional `approvals` mapping, optional `resume` argv, optional `home_env`; see [CLI](cli.md#selecting-an-acp-harness)), required non-empty `prompt`, required `request_id`, optional `startup_timeout_ms`, launch `environment`; `title`, `alias`, `model`, `effort`, and `cwd` are at most 200, 64, 128, 32, and 4,096 characters; a resumed provider ID is at most 128 of `[A-Za-z0-9._-]` |
+| `session.restart` | `session`, optional `home` (`"default"` or a directory path), optional `startup_timeout_ms`, fresh launch `environment` |
 | `session.send` | `session`, required non-empty `prompt`, required `request_id`, optional `steer` boolean, optional `interrupt` boolean with `steer`, optional `resume` boolean; with `resume:true`, the launch parameters of `session.create` except `title`, `alias`, and `harness` |
 | `session.answer` | `session`, `request` (a Request ID such as `r3`), `decision` (`allow`, `deny`, `text`, `choice`, or `json`), `message` with `deny`, `text` with `text`, `choice` (1-based) with `choice`, `json` object with `json` |
 | `session.fetch` | `session`, optional `cursor` (a position, as a number or a string of digits), optional `wait_ms` (max 86,400,000), optional `messages` (boolean or a positive count), optional `max_bytes`, optional `from_start` boolean |
@@ -82,7 +82,7 @@ it as a `fetch` option.
 | `session.list` | optional `all` boolean |
 | `session.read` | `session` |
 | `session.stop` | `session`, optional `force` boolean |
-| `model.list` | `harness`, optional `include_hidden`; for an ACP Harness also `harness_spec`, `cwd`, and launch `environment` |
+| `model.list` | `harness`, optional `include_hidden`; optional `environment` (and `home`) for Codex, and `harness_spec`, `cwd`, and launch `environment` for an ACP Harness |
 | `profile.list` | no parameters |
 
 `steer` and `resume` are mutually exclusive. Profiles are expanded by the
@@ -206,7 +206,9 @@ before the decline when the provider turn is available.
 | `model.list` | the Harness's model catalog; see [CLI](cli.md#model-discovery) |
 
 `resume_command` is the provider's own command for opening the conversation
-in its interactive UI, such as `claude --resume <id>` or `codex resume <id>`.
+in its interactive UI, such as `claude --resume <id>` or `codex resume <id>`
+(prefixed with `CODEX_HOME=<dir>` / `CLAUDE_CONFIG_DIR=<dir>` when the Session
+was launched with a custom `home`).
 `session.restart` accepts an active `canceling` Session. If a cancel arrives
 before Codex acknowledges its provider turn ID, dlgt holds it for that same
 execution and applies the interrupt when the ID arrives. The cancellation
@@ -251,6 +253,8 @@ execution row IDs are excluded.
 - `resolved_model` is the model the provider reported, present once known.
 - `approvals.effective` is the mode the provider reports it runs. When it
   differs from `requested`, `approvals.reason` says why.
+- `home` is present when the Session was launched with a custom `home` /
+  `--home` directory path.
 - `auth_env` names the credential-related environment variables the current
   process was launched with, and is empty when there are none. When it is not
   empty, the `session.create`, `session.restart`, and resuming `session.send`

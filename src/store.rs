@@ -133,6 +133,7 @@ impl Store {
                     approvals: Approvals::new(session.approvals),
                     auth: None,
                     auth_env: Vec::new(),
+                    home: None,
                     harness_spec: None,
                     agent_info: None,
                     resolved_model: None,
@@ -1734,6 +1735,12 @@ impl Store {
     pub fn set_auth_env(&self, session_id: &str, names: Vec<String>) {
         if let Some(session) = self.state.borrow_mut().sessions.get_mut(session_id) {
             session.record.auth_env = names;
+        }
+    }
+
+    pub fn set_home(&self, session_id: &str, home: Option<String>) {
+        if let Some(session) = self.state.borrow_mut().sessions.get_mut(session_id) {
+            session.record.home = home;
         }
     }
 
