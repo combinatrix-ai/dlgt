@@ -337,11 +337,16 @@ impl Daemon {
                 Some(runtime.stderr_tail()),
             ));
         }
-        self.sessions
+        let replaced = self
+            .sessions
             .write()
             .map_err(|_| anyhow!("session map lock poisoned"))?
             .insert(store.current_key(key), Arc::clone(&runtime));
         store.ready(key, generation);
+        drop(store);
+        // A displaced runtime stops its process group and writes to the
+        // reaper as it drops, which must not happen under either lock.
+        drop(replaced);
         Ok(runtime)
     }
 

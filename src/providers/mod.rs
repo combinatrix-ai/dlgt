@@ -171,14 +171,20 @@ pub(crate) fn publish_session_id(
         .map_err(|_| anyhow!("session store lock poisoned"))?;
     let launch = store.current_key(key);
     let continued = store.bind_session_id(key, generation, id)?;
-    if continued != launch {
+    let replaced = if continued == launch {
+        None
+    } else {
         let mut sessions = sessions
             .write()
             .map_err(|_| anyhow!("session map lock poisoned"))?;
-        if let Some(runtime) = sessions.remove(&launch) {
-            sessions.insert(continued, runtime);
-        }
-    }
+        sessions
+            .remove(&launch)
+            .and_then(|runtime| sessions.insert(continued, runtime))
+    };
+    drop(store);
+    // The last handle to a runtime stops its process group and writes to the
+    // reaper as it drops, which must not happen under either lock.
+    drop(replaced);
     Ok(continued)
 }
 
