@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 /// Pending Requests published per Session in one response.
 pub const PUBLISHED_REQUEST_LIMIT: usize = 16;
 /// Resolved Requests kept per Session so a repeated answer can be replayed.
-const RESOLVED_RETENTION: usize = 256;
+pub(crate) const RESOLVED_RETENTION: usize = 256;
 /// Leave room for the rest of a `fetch` response when publishing the minimum
 /// answerable Request.
 pub const MINIMUM_REQUEST_LIMIT: usize = 200 * 1024;
@@ -723,7 +723,9 @@ impl RequestTable {
         Some((attempt.state, attempt.resolution.clone()))
     }
 
-    pub fn release_answer_waiter(&mut self, id: &str, attempt_id: u64) {
+    /// Returns whether retention dropped a Request that only its waiters
+    /// had been keeping.
+    pub fn release_answer_waiter(&mut self, id: &str, attempt_id: u64) -> bool {
         if let Some(record) = self.records.iter_mut().find(|record| record.id == id)
             && let Some(attempt) = record
                 .attempts
@@ -732,7 +734,7 @@ impl RequestTable {
         {
             attempt.waiters = attempt.waiters.saturating_sub(1);
         }
-        self.trim();
+        self.trim()
     }
 
     /// Close pending Requests as canceled: every one, or only the one the
@@ -760,13 +762,16 @@ impl RequestTable {
         closed
     }
 
-    fn trim(&mut self) {
+    /// Drop the oldest resolved Requests beyond retention. Returns whether
+    /// it dropped any.
+    fn trim(&mut self) -> bool {
         let resolved = self
             .records
             .iter()
             .filter(|record| !record.pending())
             .count();
         let mut excess = resolved.saturating_sub(resolved_retention());
+        let before = self.records.len();
         self.records.retain(|record| {
             // A duplicate still waiting on an attempt reads its outcome here.
             let awaited = record.attempts.iter().any(|attempt| attempt.waiters > 0);
@@ -776,6 +781,7 @@ impl RequestTable {
             }
             true
         });
+        self.records.len() < before
     }
 }
 

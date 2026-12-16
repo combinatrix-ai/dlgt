@@ -2,14 +2,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{BindError, Hub, NewSession, SessionKey, State};
+use super::{BindError, EVENT_RETENTION, Hub, NewSession, SessionKey, State};
 use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::providers::ProviderProjection;
 use crate::providers::claude::ClaudeTurns;
-use crate::requests::{Answer, Outcome, ProviderRequest, RequestDraft, RequestKind};
+use crate::requests::{
+    Answer, AnswerClaim, Outcome, ProviderRequest, RESOLVED_RETENTION, RequestDraft, RequestKind,
+};
 
 fn ready_store() -> State {
     let mut store = State::default();
@@ -1651,6 +1653,7 @@ fn only_observable_changes_advance_the_change_stamps() {
 
     store.touch_provider(worker);
     store.set_launch_failure(worker, generation, json!({"code": "PROVIDER_ERROR"}));
+    store.record_event(Some(worker), None, "provider.stop_unmatched");
     assert_eq!(
         store.version(),
         version,
@@ -1667,6 +1670,111 @@ fn only_observable_changes_advance_the_change_stamps() {
         other_changed,
         "a change to one Session moved another Session's stamp"
     );
+}
+
+#[test]
+fn an_event_lost_to_retention_is_an_observable_change() {
+    let mut store = ready_store();
+    let worker = store.key("codex:thread-1");
+    let version = store.version();
+    for _ in store.read_events(None, 0).len()..EVENT_RETENTION {
+        store.record_event(Some(worker), None, "provider.stop_unmatched");
+    }
+    assert_eq!(store.version(), version, "a diagnostic woke change waiters");
+
+    // The next diagnostic pushes the worker's oldest event out.
+    let evicted = store.evicted_event_seq();
+    store.record_event(Some(worker), None, "provider.stop_unmatched");
+    assert!(store.evicted_event_seq() > evicted);
+    assert!(store.version() > version, "an evicted event woke no waiter");
+    assert_eq!(store.changed_at(worker), Some(store.version()));
+}
+
+fn mint_cursor(store: &mut State, scope: SessionKey) -> u64 {
+    let number = store.reserve_cursor(scope);
+    store
+        .store_cursor(scope, number, Cursor::new())
+        .unwrap_or_else(|error| panic!("failed to store position {number}: {error}"));
+    number
+}
+
+#[test]
+fn a_cursor_lost_to_retention_is_an_observable_change() {
+    let mut store = ready_store();
+    let worker = store.key("codex:thread-1");
+    let other = insert(&mut store, "claude:other", "@other");
+    let other_changed = store.changed_at(other);
+    let version = store.version();
+
+    let first = mint_cursor(&mut store, worker);
+    let mut minted = 1;
+    while store.resolve_cursor(worker, &first.to_string()).is_ok() {
+        assert_eq!(
+            store.version(),
+            version,
+            "minting position {minted} woke change waiters"
+        );
+        assert!(minted < 10_000, "retention never dropped position {first}");
+        mint_cursor(&mut store, worker);
+        minted += 1;
+    }
+
+    assert!(
+        store.version() > version,
+        "position {first} expired without waking a waiter"
+    );
+    assert_eq!(store.changed_at(worker), Some(store.version()));
+    assert_eq!(store.changed_at(other), other_changed);
+}
+
+#[test]
+fn a_request_retention_kept_for_its_waiter_is_dropped_observably() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    // Each Request has a duplicate answer waiting on it, so retention can drop
+    // none of them until a waiter leaves.
+    let mut awaited = Vec::new();
+    for index in 0..=RESOLVED_RETENTION {
+        let request = store
+            .open_request(key, approval_draft(&format!("p{index}")))
+            .unwrap_or_else(|| panic!("request {index} was not opened"));
+        let Some(AnswerClaim::Started(attempt)) =
+            store.begin_request_answer(key, &request.id, &Answer::Allow)
+        else {
+            panic!("answer {index} did not start");
+        };
+        assert_eq!(
+            store.begin_request_answer(key, &request.id, &Answer::Allow),
+            Some(AnswerClaim::Waiting(attempt))
+        );
+        assert!(store.finish_request_answer(
+            key,
+            &request.id,
+            attempt,
+            &Answer::Allow,
+            Outcome::Allowed,
+            json!({}),
+        ));
+        awaited.push((request.id, attempt));
+    }
+
+    let (oldest, attempt) = &awaited[0];
+    assert!(store.request(key, oldest).is_some());
+    let version = store.version();
+    store.release_answer_waiter(key, oldest, *attempt);
+    assert!(store.request(key, oldest).is_none());
+    assert!(
+        store.version() > version,
+        "retention dropped {oldest} without waking a waiter"
+    );
+    assert_eq!(store.changed_at(key), Some(store.version()));
+
+    // Back within retention, the next release drops nothing.
+    let version = store.version();
+    let (next, attempt) = &awaited[1];
+    store.release_answer_waiter(key, next, *attempt);
+    assert!(store.request(key, next).is_some());
+    assert_eq!(store.version(), version);
 }
 
 #[test]

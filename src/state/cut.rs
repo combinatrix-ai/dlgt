@@ -54,16 +54,25 @@ impl State {
             execution_seq,
             result_status,
         });
+        // A diagnostic is recorded for the daemon's own record only: no
+        // reader sees it, but every reader sees the eviction it can force.
+        if crate::lifecycle::public_event(kind).is_some() {
+            self.event_log_changed(session);
+        }
         while self.events.len() > EVENT_RETENTION {
             if let Some(evicted) = self.events.pop_front() {
                 self.evicted_event_seq = self.evicted_event_seq.max(evicted.seq);
+                self.event_log_changed(evicted.session);
             }
         }
+        seq
+    }
+
+    fn event_log_changed(&mut self, session: Option<SessionKey>) {
         match session {
             Some(key) => self.changed(key),
             None => self.version += 1,
         }
-        seq
     }
 
     /// Events after `after`, optionally scoped to one Session. Scoping by
@@ -98,7 +107,9 @@ impl State {
                 "session not found: cursor no longer addresses a live Session"
             );
         }
-        self.cursors.store(scope, number, cursor);
+        for evicted in self.cursors.store(scope, number, cursor) {
+            self.changed(evicted);
+        }
         Ok(())
     }
 

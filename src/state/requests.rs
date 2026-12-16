@@ -141,8 +141,12 @@ impl State {
 
     pub fn release_answer_waiter(&mut self, key: SessionKey, id: &str, attempt_id: u64) {
         let key = self.ids.current(key);
-        if let Some(table) = self.requests.get_mut(&key) {
-            table.release_answer_waiter(id, attempt_id);
+        if self
+            .requests
+            .get_mut(&key)
+            .is_some_and(|table| table.release_answer_waiter(id, attempt_id))
+        {
+            self.changed(key);
         }
     }
 
