@@ -183,6 +183,8 @@ impl State {
         launch.meta.created_at_ms = launch.meta.created_at_ms.min(previous.meta.created_at_ms);
         launch.meta.updated_at_ms = now_ms();
         self.slots.insert(retained, launch);
+        // A failed process can outlive its Session's end until it exits.
+        self.retired.extend(previous.runtime);
         if let Some(launched) = self.messages.remove(&key) {
             self.messages.entry(retained).or_default().absorb(launched);
         }

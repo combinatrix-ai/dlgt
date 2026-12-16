@@ -6,9 +6,8 @@ mod send;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config;
@@ -19,7 +18,7 @@ use crate::providers::AgentRuntime;
 use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
-use crate::state::{SessionKey, State, now_ms};
+use crate::state::{LiveRuntime, SessionKey, State, now_ms};
 
 impl Daemon {
     fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Value {
@@ -67,25 +66,22 @@ impl Daemon {
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.answer_pending_acp_permissions(key, &runtime)?;
+        self.answer_pending_acp_permissions(key, &runtime.handle)?;
         // Stop the generation this request found; a restart in between owns
         // the Session now. A stop already in progress can still be forced.
         self.hub
-            .with(|state| state.begin_stop(key, runtime.generation(), force))
+            .with(|state| state.begin_stop(key, runtime.generation, force))
             .map_err(|refusal| refusal.into_error(&session.id))?;
         if force {
-            runtime.force_stop();
+            runtime.handle.force_stop();
         } else {
-            runtime.stop();
+            runtime.handle.stop();
         }
         Ok(json!({"stopping": true, "force": force, "session_id": session.id}))
     }
 
     /// Resolve a selector to a Session whose provider process is live.
-    fn live_session(
-        &self,
-        selector: &str,
-    ) -> Result<(SessionKey, SessionRecord, Arc<AgentRuntime>)> {
+    fn live_session(&self, selector: &str) -> Result<(SessionKey, SessionRecord, LiveRuntime)> {
         let (key, session) = self.resolve_session(selector).map_err(|_| {
             coded(
                 Code::SessionNotRunning,
@@ -99,14 +95,8 @@ impl Daemon {
     }
 
     /// The provider process of a Session that can take work.
-    fn live_runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<Arc<AgentRuntime>> {
-        let runtime = self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(&key)
-            .cloned();
-        match runtime {
+    fn live_runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<LiveRuntime> {
+        match self.hub.with(|state| state.live_runtime(key)) {
             Some(runtime)
                 if !matches!(
                     session.state,

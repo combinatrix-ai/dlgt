@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,7 +12,7 @@ use crate::requests::{
 };
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::{SessionKey, State};
+use crate::state::{LiveRuntime, SessionKey, State};
 
 /// How long a duplicate answer waits for the delivery already in flight.
 const ANSWER_ATTEMPT_WAIT: Duration = Duration::from_mins(1);
@@ -31,7 +30,7 @@ impl Daemon {
             .with_context(|| format!("Session {} has no Request {request_id}", session.id))
             .code(Code::RequestNotFound)?;
         let (outcome, payload) = record.reply(&answer)?;
-        let codex_request_id = if matches!(runtime.as_ref(), AgentRuntime::Codex { .. }) {
+        let codex_request_id = if matches!(*runtime.handle, AgentRuntime::Codex { .. }) {
             Some(
                 serde_json::from_str::<Value>(&record.draft.provider_key)
                     .context("retained Codex request ID is not valid JSON")?,
@@ -62,7 +61,7 @@ impl Daemon {
                     self.hub.with(|state| {
                         if state.answer_attempt_owns_execution(
                             key,
-                            runtime.generation(),
+                            runtime.generation,
                             &record.id,
                             attempt_id,
                             turn_id,
@@ -77,7 +76,7 @@ impl Daemon {
         let receipt_extra = match self.deliver_answer(
             key,
             &session,
-            runtime.as_ref(),
+            &runtime.handle,
             &record,
             &answer,
             &payload,
@@ -298,23 +297,18 @@ impl Daemon {
         &self,
         key: SessionKey,
         session: &SessionRecord,
-        runtime: &Arc<AgentRuntime>,
+        runtime: &LiveRuntime,
         record: &RequestRecord,
         answer: &Answer,
         attempt_id: u64,
         failure: &crate::provider::DeliveryFailure,
     ) {
-        let runtime_is_current = self.sessions.read().is_ok_and(|sessions| {
-            sessions
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, runtime))
-        });
         let stop = self.hub.with(|state| {
-            let owns_execution = runtime_is_current
+            let owns_execution = state.runtime_is_current(key, runtime.generation)
                 && session.active_turn_id.as_deref().is_some_and(|turn_id| {
                     state.answer_attempt_owns_execution(
                         key,
-                        runtime.generation(),
+                        runtime.generation,
                         &record.id,
                         attempt_id,
                         turn_id,
@@ -340,7 +334,7 @@ impl Daemon {
                     if failed {
                         state.fail_execution(
                             turn_id,
-                            runtime.generation(),
+                            runtime.generation,
                             "REQUEST_DELIVERY_FAILED",
                             &sanitize_message(&failure.to_string()),
                         );
@@ -353,7 +347,7 @@ impl Daemon {
         // trusted with the execution any more. Stopping it is I/O, so it
         // happens after the critical section.
         if stop {
-            runtime.force_stop();
+            runtime.handle.force_stop();
         }
     }
 

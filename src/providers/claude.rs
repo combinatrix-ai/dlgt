@@ -445,6 +445,9 @@ pub struct ClaudeTurns {
     /// Provider session ID observed in `system/init` before the launch was
     /// published, so initial publication binds what Claude actually reported.
     reported_session_id: Option<String>,
+    /// A cancel took its snapshot of the unread messages and has not been
+    /// recorded yet.
+    cancel_claimed: bool,
 }
 
 /// Something only the process owner can do in response to an event.
@@ -494,6 +497,22 @@ impl ClaudeTurns {
 
     pub fn unread(&self) -> Vec<Unread> {
         self.unread.clone()
+    }
+
+    /// Snapshot the unread messages a cancel must withdraw, and hold off
+    /// steers until the cancel is recorded: a steer accepted in between would
+    /// miss the snapshot and run after the interrupt.
+    pub fn claim_cancel(&mut self) -> Vec<Unread> {
+        self.cancel_claimed = true;
+        self.unread()
+    }
+
+    pub const fn release_cancel(&mut self) {
+        self.cancel_claimed = false;
+    }
+
+    pub const fn cancel_claimed(&self) -> bool {
+        self.cancel_claimed
     }
 
     /// Drop a message the provider confirmed it will never read.

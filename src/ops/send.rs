@@ -1,7 +1,7 @@
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -11,10 +11,10 @@ use crate::providers::acp_runtime::AcpPrompt;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
 use crate::providers::codex_runtime::CodexStart;
-use crate::providers::{AgentRuntime, sanitize_message};
+use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
 use crate::server::rpc::{ActionHint, params_string};
 use crate::server::{Daemon, test_pause};
-use crate::state::{SessionKey, State};
+use crate::state::{LiveRuntime, SessionKey, State};
 
 /// A short confirmation window covers the normal provider acknowledgement
 /// without turning submission into observation. Expiry is a successful
@@ -28,6 +28,18 @@ struct SteerDelivery<'a> {
     runtime_generation: u64,
     attempt_id: &'a str,
     text: &'a str,
+}
+
+impl SteerDelivery<'_> {
+    fn ended(&self) -> anyhow::Error {
+        crate::error::coded(
+            Code::NoActiveExecution,
+            format!(
+                "execution on Session {} ended before steer delivery",
+                self.session.id
+            ),
+        )
+    }
 }
 
 impl Daemon {
@@ -46,7 +58,7 @@ impl Daemon {
     ) -> Result<Value> {
         let session = self.session(key)?;
         let runtime = self.live_runtime(key, &session)?;
-        if generation != runtime.generation() {
+        if generation != runtime.generation {
             return Err(crate::lifecycle::Refusal::Stale.into_error(&session.id));
         }
         self.submit_turn_to(key, &session, &runtime, params)
@@ -57,7 +69,7 @@ impl Daemon {
         &self,
         key: SessionKey,
         session: &SessionRecord,
-        runtime: &Arc<AgentRuntime>,
+        runtime: &LiveRuntime,
         params: &Value,
     ) -> Result<Value> {
         if session.state == SessionState::Blocked {
@@ -80,55 +92,28 @@ impl Daemon {
             fail!(InvalidArgument, "prompt must not be empty");
         }
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
-        let claude_uuid = matches!(runtime.as_ref(), AgentRuntime::Claude { .. })
+        let claude_uuid = matches!(*runtime.handle, AgentRuntime::Claude { .. })
             .then(|| Uuid::new_v4().to_string());
         test_pause("DLGT_TEST_PAUSE_BEFORE_SUBMIT_RESERVATION_MS");
-        // A restart may have replaced the runtime captured above. Reserve the
-        // execution only for the generation this prompt will be written to.
-        let (turn, acceptance_cursor) = match runtime.as_ref() {
-            AgentRuntime::Codex { .. } => {
-                // The reservation is for the runtime captured above; a
-                // restart in between makes the lifecycle refuse it as stale.
-                self.hub.with(|state| -> Result<_> {
-                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-                    let turn =
-                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
-                    Ok((turn, acceptance_cursor))
-                })?
+        // A restart may have replaced the runtime captured above; the
+        // lifecycle refuses a reservation for any generation but the one this
+        // prompt will be written to. The execution and the provider's record
+        // of the prompt it waits for become visible as one step, before the
+        // transport write can begin.
+        let (turn, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
+            let acceptance_cursor = Self::acceptance_cursor(state, key)?;
+            let turn = state.submit_turn(&turn_id, key, runtime.generation, prompt, false)?;
+            match state.projection_mut(key, runtime.generation) {
+                Some(ProviderProjection::Claude(turns)) => {
+                    turns.begin(claude_uuid.as_deref().unwrap_or_default());
+                }
+                Some(ProviderProjection::Acp(acp_turn)) => {
+                    acp_turn.begin(&turn_id, turn.execution_seq);
+                }
+                _ => {}
             }
-            AgentRuntime::Claude { turns, .. } => {
-                // Keep the established turns-then-Hub lock order. The unread
-                // prompt reservation and active execution become visible as a
-                // single operation before the transport write can begin.
-                let mut turns = turns
-                    .lock()
-                    .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
-                // The reservation is for the runtime captured above; a
-                // restart in between makes the lifecycle refuse it as stale.
-                let reserved = self.hub.with(|state| -> Result<_> {
-                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-                    let turn =
-                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
-                    Ok((turn, acceptance_cursor))
-                })?;
-                test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_RESERVATION_MS");
-                turns.begin(claude_uuid.as_deref().unwrap_or_default());
-                reserved
-            }
-            AgentRuntime::Acp { turn: acp_turn, .. } => {
-                let mut acp_turn = acp_turn
-                    .lock()
-                    .map_err(|_| anyhow!("ACP turn state lock poisoned"))?;
-                let (turn, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
-                    let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-                    let turn =
-                        state.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
-                    Ok((turn, acceptance_cursor))
-                })?;
-                acp_turn.begin(&turn_id, turn.execution_seq);
-                (turn, acceptance_cursor)
-            }
-        };
+            Ok((turn, acceptance_cursor))
+        })?;
         // Build a receipt-safe snapshot before provider delivery. After the
         // delivery boundary, internal observation failures must degrade to a
         // pending receipt rather than erase idempotency and invite a retry.
@@ -138,10 +123,8 @@ impl Daemon {
         // One receipt window covers delivery and acknowledgement together.
         let receipt_deadline = Instant::now() + SUBMISSION_CONFIRM_TIMEOUT;
         let remaining = || receipt_deadline.saturating_duration_since(Instant::now());
-        match runtime.as_ref() {
-            AgentRuntime::Codex {
-                control, thread_id, ..
-            } => {
+        match runtime.handle.as_ref() {
+            AgentRuntime::Codex { control, thread_id } => {
                 // turn/start is answered only when Codex acknowledges the turn,
                 // which can take longer than the receipt window. The request
                 // runs on its own thread; past the window the receipt is
@@ -152,7 +135,7 @@ impl Daemon {
                     control: Arc::clone(control),
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
-                    generation: runtime.generation(),
+                    generation: runtime.generation,
                     prompt: prompt.to_owned(),
                 };
                 std::thread::Builder::new()
@@ -167,7 +150,8 @@ impl Daemon {
                     Err(_) => window_spent = true,
                 }
             }
-            AgentRuntime::Claude { process, .. } => {
+            AgentRuntime::Claude { process } => {
+                test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_RESERVATION_MS");
                 let uuid = claude_uuid.as_deref().unwrap_or_default();
                 let delivered = process.send_user_within(uuid, prompt, remaining());
                 if matches!(delivered, Ok(false)) {
@@ -177,7 +161,7 @@ impl Daemon {
                     self.hub.with(|state| {
                         state.fail_execution(
                             &turn_id,
-                            runtime.generation(),
+                            runtime.generation,
                             "provider_error",
                             &sanitize_message(&error.to_string()),
                         )
@@ -188,7 +172,6 @@ impl Daemon {
             AgentRuntime::Acp {
                 control,
                 session_id: provider_session_id,
-                turn: acp_turn,
                 ..
             } => {
                 let worker = AcpPrompt {
@@ -197,8 +180,7 @@ impl Daemon {
                     provider_session_id: provider_session_id.clone(),
                     session: key,
                     turn_id: turn_id.clone(),
-                    generation: runtime.generation(),
-                    turn: Arc::clone(acp_turn),
+                    generation: runtime.generation,
                     prompt: prompt.to_owned(),
                 };
                 std::thread::Builder::new()
@@ -256,7 +238,7 @@ impl Daemon {
                 other.public_name()
             ),
         }
-        if matches!(runtime.as_ref(), AgentRuntime::Acp { .. }) {
+        if matches!(*runtime.handle, AgentRuntime::Acp { .. }) {
             return Err(ActionHint {
                 message: "this harness cannot steer a running turn".to_owned(),
                 action: format!(
@@ -272,7 +254,7 @@ impl Daemon {
             .and_then(|id| self.hub.with(|state| state.get_turn(id).cloned()))
             .with_context(|| format!("Session {} has no running execution to steer", session.id))
             .code(Code::NoActiveExecution)?;
-        let runtime_generation = runtime.generation();
+        let runtime_generation = runtime.generation;
         let attempt_id = Uuid::new_v4().to_string();
         let delivery = SteerDelivery {
             key,
@@ -282,15 +264,11 @@ impl Daemon {
             attempt_id: &attempt_id,
             text,
         };
-        let cursor = match runtime.as_ref() {
-            AgentRuntime::Codex {
-                control, thread_id, ..
-            } => self.steer_codex(&delivery, control, thread_id)?,
-            AgentRuntime::Claude {
-                process,
-                turns: turn_state,
-                ..
-            } => self.steer_claude(&delivery, process, turn_state)?,
+        let cursor = match runtime.handle.as_ref() {
+            AgentRuntime::Codex { control, thread_id } => {
+                self.steer_codex(&delivery, control, thread_id)?
+            }
+            AgentRuntime::Claude { process } => self.steer_claude(&delivery, process)?,
             AgentRuntime::Acp { .. } => unreachable!("ACP steering returned UNSUPPORTED above"),
         };
         let current = self.session(key)?;
@@ -380,18 +358,25 @@ impl Daemon {
         &self,
         delivery: &SteerDelivery<'_>,
         process: &ClaudeProcess,
-        turn_state: &Arc<Mutex<ClaudeTurns>>,
     ) -> Result<String> {
-        let mut turns = turn_state
-            .lock()
-            .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
-        let cursor = self.hub.with(|state| Self::begin_steer(state, delivery))?;
-        turns.add_steer(delivery.attempt_id, delivery.text);
-        drop(turns);
+        let cursor = self.hub.with(|state| {
+            let claimed = state
+                .projection(delivery.key, delivery.runtime_generation)
+                .and_then(ProviderProjection::as_claude)
+                .is_some_and(ClaudeTurns::cancel_claimed);
+            if claimed {
+                return Err(delivery.ended());
+            }
+            let cursor = Self::begin_steer(state, delivery)?;
+            if let Some(turns) = state
+                .projection_mut(delivery.key, delivery.runtime_generation)
+                .and_then(ProviderProjection::as_claude_mut)
+            {
+                turns.add_steer(delivery.attempt_id, delivery.text);
+            }
+            Ok(cursor)
+        })?;
         if let Err(error) = process.send_user(delivery.attempt_id, delivery.text) {
-            let mut turns = turn_state
-                .lock()
-                .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
             self.hub.with(|state| {
                 state.finish_steer_attempt(
                     delivery.key,
@@ -399,9 +384,14 @@ impl Daemon {
                     delivery.attempt_id,
                     delivery.text,
                     false,
-                )
+                );
+                if let Some(turns) = state
+                    .projection_mut(delivery.key, delivery.runtime_generation)
+                    .and_then(ProviderProjection::as_claude_mut)
+                {
+                    turns.discard_without_record(delivery.attempt_id);
+                }
             });
-            turns.discard_without_record(delivery.attempt_id);
             return Err(crate::error::with_code(error, Code::SessionUnavailable));
         }
         Ok(cursor)
@@ -410,22 +400,13 @@ impl Daemon {
     /// Claim the running execution for a steer and position the caller's
     /// cursor before it.
     fn begin_steer(state: &mut State, delivery: &SteerDelivery<'_>) -> Result<String> {
-        let ended = || {
-            crate::error::coded(
-                Code::NoActiveExecution,
-                format!(
-                    "execution on Session {} ended before steer delivery",
-                    delivery.session.id
-                ),
-            )
-        };
         if !state.execution_is_current(
             delivery.key,
             delivery.runtime_generation,
             &delivery.turn.id,
             delivery.turn.execution_seq,
         ) {
-            return Err(ended());
+            return Err(delivery.ended());
         }
         let cursor = Self::acceptance_cursor(state, delivery.key)?;
         if !state.begin_steer_attempt(
@@ -436,7 +417,7 @@ impl Daemon {
             delivery.attempt_id,
             delivery.text,
         ) {
-            return Err(ended());
+            return Err(delivery.ended());
         }
         Ok(cursor)
     }

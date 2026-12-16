@@ -2,6 +2,7 @@ mod cut;
 mod exec;
 mod ids;
 mod requests;
+mod runtime;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -21,6 +22,8 @@ use crate::protocol::{
 use crate::requests::RequestTable;
 use ids::IdIndex;
 pub use ids::{BindError, SessionKey};
+pub use runtime::LiveRuntime;
+use runtime::Runtime;
 
 /// The only owner of Session facts. Every read and change happens inside
 /// one `with` closure, so a critical section cannot span I/O by accident, a
@@ -48,10 +51,14 @@ impl Hub {
             f(&mut state)
         };
         let changed = state.version != version;
+        let retired = state.take_retired();
         drop(state);
         if changed {
             self.changed.notify_all();
         }
+        // The last handle to a provider process stops its process group and
+        // writes to the Reaper as it drops: I/O that must not hold the lock.
+        drop(retired);
         result
     }
 
@@ -154,6 +161,9 @@ pub struct State {
     /// Advances with every change a reader or waiter can observe.
     version: u64,
     shutting_down: bool,
+    /// Provider runtimes that left their Session, for `Hub::with` to drop
+    /// once the lock is released.
+    retired: Vec<Runtime>,
 }
 
 struct SessionSlot {
@@ -173,6 +183,9 @@ struct SessionSlot {
     /// The `State::version` of this Session's latest observable change.
     #[allow(dead_code, reason = "a per-Session change wait reads it")]
     changed_at: u64,
+    /// The provider process of the generation that owns this Session, from
+    /// the start of its launch until it exits.
+    runtime: Option<Runtime>,
 }
 
 impl SessionSlot {
@@ -308,6 +321,7 @@ impl State {
                 last_provider_event_ms: None,
                 launch_failure: None,
                 changed_at: 0,
+                runtime: None,
             },
         );
         self.changed(key);
@@ -333,7 +347,8 @@ impl State {
     }
 
     /// The provider process for `generation` exited. An execution it was
-    /// running gets a result carrying `reason`.
+    /// running gets a result carrying `reason`, and the process leaves the
+    /// Session.
     pub fn exited(&mut self, key: SessionKey, generation: Generation, reason: &str) {
         let _ = self.transition(
             key,
@@ -341,6 +356,7 @@ impl State {
             &Event::Exited,
             Some(("provider_exit", reason)),
         );
+        self.retire_runtime(key, generation);
     }
 
     /// The provider or its transport failed for `generation`. An active

@@ -1,16 +1,16 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{AgentRuntime, LaunchError, record_session_exit, sanitize_message};
+use super::{AgentRuntime, LaunchError, ProviderProjection, record_session_exit, sanitize_message};
 use crate::error::{Code, WithCode};
 use crate::provider::{
     LaunchOptions, codex_session_args, codex_thread_params, provider_display_name,
 };
 use crate::providers::codex::CodexConnection;
-use crate::providers::codex_events::{self, CodexItems};
+use crate::providers::codex_events;
 use crate::server::Daemon;
 use crate::state::{Hub, SessionKey};
 
@@ -24,9 +24,7 @@ impl Daemon {
         generation: u64,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
         let event_hub = Arc::clone(&self.hub);
-        let event_sessions = Arc::clone(&self.sessions);
         let event_generation = generation;
-        let items = Mutex::new(CodexItems::default());
         let handler = Arc::new(move |message: Value| {
             let request =
                 message.get("method").and_then(Value::as_str) == Some("dlgt/server/request");
@@ -36,19 +34,17 @@ impl Daemon {
                     .pointer("/params/message")
                     .and_then(Value::as_str)
                     .unwrap_or("Codex app-server connection closed");
-                record_session_exit(
-                    &event_hub,
-                    &event_sessions,
-                    key,
-                    event_generation,
-                    reason,
-                    None,
-                );
-            } else if let Ok(mut items) = items.lock() {
+                record_session_exit(&event_hub, key, event_generation, reason, None);
+            } else {
                 let applied = event_hub.with(|state| {
-                    state
-                        .runtime_generation_is_current(key, event_generation)
-                        .then(|| codex_events::apply_notification(state, key, &mut items, &message))
+                    state.with_projection(
+                        key,
+                        event_generation,
+                        ProviderProjection::as_codex_mut,
+                        |state, items| {
+                            codex_events::apply_notification(state, key, items, &message)
+                        },
+                    )
                 });
                 match applied {
                     None => return !request,
@@ -58,8 +54,6 @@ impl Daemon {
                         accepted = !request;
                     }
                 }
-            } else if request {
-                accepted = false;
             }
             accepted
         });
@@ -107,11 +101,7 @@ impl Daemon {
                     Code::LaunchFailed,
                 ))
             })?;
-        Ok(Arc::new(AgentRuntime::Codex {
-            control,
-            thread_id,
-            generation,
-        }))
+        Ok(Arc::new(AgentRuntime::Codex { control, thread_id }))
     }
 }
 

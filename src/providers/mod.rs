@@ -7,38 +7,82 @@ mod codex_events;
 pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use anyhow::anyhow;
 use serde_json::Value;
+
+pub(crate) use codex_events::CodexItems;
 
 use crate::lifecycle::Phase;
 use crate::messages::MessageBody;
+use crate::provider::Agent;
 use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
-use crate::server::SessionMap;
-use crate::state::{BindError, Hub, SessionKey};
+use crate::state::{Hub, SessionKey};
 
-/// The provider process behind one Session and its structured channel.
+/// The provider process behind one Session generation and its structured
+/// channel.
 pub(crate) enum AgentRuntime {
     Codex {
         control: Arc<CodexConnection>,
         thread_id: String,
-        generation: u64,
     },
     Claude {
         process: Arc<ClaudeProcess>,
-        turns: Arc<Mutex<ClaudeTurns>>,
-        generation: u64,
     },
     Acp {
         control: Arc<AcpConnection>,
         session_id: String,
         close_supported: bool,
-        turn: Arc<Mutex<AcpTurnState>>,
-        generation: u64,
     },
+}
+
+/// What dlgt carries from one provider event to the next for a generation:
+/// the parts of its stream that a single event cannot say on its own.
+pub(crate) enum ProviderProjection {
+    Codex(CodexItems),
+    Claude(ClaudeTurns),
+    Acp(AcpTurnState),
+}
+
+impl ProviderProjection {
+    /// An empty projection for a provider that has not emitted anything.
+    pub(crate) fn new(agent: &Agent) -> Self {
+        match agent {
+            Agent::Codex => Self::Codex(CodexItems::default()),
+            Agent::Claude => Self::Claude(ClaudeTurns::default()),
+            Agent::Acp(_) => Self::Acp(AcpTurnState::default()),
+        }
+    }
+
+    pub(crate) fn as_codex_mut(&mut self) -> Option<&mut CodexItems> {
+        match self {
+            Self::Codex(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_claude(&self) -> Option<&ClaudeTurns> {
+        match self {
+            Self::Claude(turns) => Some(turns),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_claude_mut(&mut self) -> Option<&mut ClaudeTurns> {
+        match self {
+            Self::Claude(turns) => Some(turns),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_acp_mut(&mut self) -> Option<&mut AcpTurnState> {
+        match self {
+            Self::Acp(turn) => Some(turn),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,29 +117,12 @@ impl AcpTurnState {
     }
 
     fn end(&mut self) -> (Option<i64>, String, String) {
-        let result = (
-            self.execution_seq,
-            self.final_text.clone(),
-            std::mem::take(&mut self.pending_chunks),
-        );
-        self.turn_id = None;
-        self.execution_seq = None;
-        self.final_text.clear();
-        self.pending_chunks.clear();
-        self.tool_titles.clear();
-        result
+        let ended = std::mem::take(self);
+        (ended.execution_seq, ended.final_text, ended.pending_chunks)
     }
 }
 
 impl AgentRuntime {
-    pub(crate) fn generation(&self) -> u64 {
-        match self {
-            Self::Codex { generation, .. }
-            | Self::Claude { generation, .. }
-            | Self::Acp { generation, .. } => *generation,
-        }
-    }
-
     pub(crate) fn stop(&self) {
         match self {
             Self::Codex { control, .. } => control.stop(),
@@ -147,64 +174,6 @@ impl From<anyhow::Error> for LaunchError {
     }
 }
 
-/// Why publishing a provider Session ID failed.
-#[derive(Debug)]
-pub(crate) enum PublishError {
-    Stale(String),
-    Conflict(String),
-    Lock(anyhow::Error),
-}
-
-impl std::fmt::Display for PublishError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stale(message) | Self::Conflict(message) => formatter.write_str(message),
-            Self::Lock(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl std::error::Error for PublishError {}
-
-/// Publish `id` for the Session `key` names, provided the runtime of
-/// `generation` still owns a bindable phase: a late rotation from a replaced,
-/// restarting, stopping, or ended process must not rename its replacement. A
-/// launch that resumes a retained Session continues under the retained key,
-/// and its runtime moves there with it.
-pub(crate) fn publish_session_id(
-    hub: &Hub,
-    sessions: &SessionMap,
-    key: SessionKey,
-    generation: u64,
-    id: &str,
-) -> std::result::Result<SessionKey, PublishError> {
-    let (continued, replaced) = hub.with(|state| {
-        let launch = state.current_key(key);
-        let continued =
-            state
-                .bind_session_id(key, generation, id)
-                .map_err(|error| match error {
-                    BindError::Stale(message) => PublishError::Stale(message),
-                    BindError::Conflict(message) => PublishError::Conflict(message),
-                })?;
-        let replaced = if continued == launch {
-            None
-        } else {
-            let mut sessions = sessions
-                .write()
-                .map_err(|_| PublishError::Lock(anyhow!("session map lock poisoned")))?;
-            sessions
-                .remove(&launch)
-                .and_then(|runtime| sessions.insert(continued, runtime))
-        };
-        Ok((continued, replaced))
-    })?;
-    // The last handle to a runtime stops its process group and writes to the
-    // reaper as it drops, which must not happen under either lock.
-    drop(replaced);
-    Ok(continued)
-}
-
 fn usage_to_snake(value: &Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -239,13 +208,12 @@ pub(crate) fn sanitize_message(message: &str) -> String {
 /// for fails the Session and whatever it was executing.
 fn record_session_exit(
     hub: &Hub,
-    sessions: &SessionMap,
     key: SessionKey,
     runtime_generation: u64,
     reason: &str,
     detail: Option<&str>,
 ) {
-    let key = hub.with(|state| {
+    hub.with(|state| {
         let key = state.current_key(key);
         // An exit is a crash only while this generation still expected to
         // run; stop and restart own the exits they cause.
@@ -267,13 +235,5 @@ fn record_session_exit(
             );
         }
         state.exited(key, runtime_generation, reason);
-        key
     });
-    if let Ok(mut sessions) = sessions.write()
-        && sessions
-            .get(&key)
-            .is_some_and(|runtime| runtime.generation() == runtime_generation)
-    {
-        sessions.remove(&key);
-    }
 }

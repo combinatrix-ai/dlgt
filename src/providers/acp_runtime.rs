@@ -1,12 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::{
-    AcpTurnState, AgentRuntime, LaunchError, record_session_exit, sanitize_message, usage_to_snake,
+    AcpTurnState, AgentRuntime, LaunchError, ProviderProjection, record_session_exit,
+    sanitize_message, usage_to_snake,
 };
 use crate::error::{Code, WithCode, coded, fail};
 use crate::messages::MessageBody;
@@ -35,12 +36,9 @@ impl Daemon {
             ),
             detail: None,
         })?;
-        let turn = Arc::new(Mutex::new(AcpTurnState::default()));
         let discard_replay = Arc::new(AtomicBool::new(false));
         let connection_slot: Arc<OnceLock<Weak<AcpConnection>>> = Arc::new(OnceLock::new());
         let event_hub = Arc::clone(&self.hub);
-        let event_sessions = Arc::clone(&self.sessions);
-        let event_turn = Arc::clone(&turn);
         let event_connection = Arc::clone(&connection_slot);
         let event_discard_replay = Arc::clone(&discard_replay);
         let on_event: acp::NotificationHandler = Arc::new(move |message: Value| {
@@ -55,34 +53,21 @@ impl Daemon {
                         .get()
                         .and_then(Weak::upgrade)
                         .map(|connection| connection.stderr_tail());
-                    record_session_exit(
-                        &event_hub,
-                        &event_sessions,
-                        key,
-                        generation,
-                        reason,
-                        detail.as_deref(),
-                    );
+                    record_session_exit(&event_hub, key, generation, reason, detail.as_deref());
                     true
                 }
                 "session/update" if event_discard_replay.load(Ordering::Acquire) => true,
                 "session/update" => {
-                    handle_acp_update(&event_hub, key, generation, &event_turn, &message)
+                    handle_acp_update(&event_hub, key, generation, &message);
+                    true
                 }
                 "session/request_permission" | "elicitation/create" => event_connection
                     .get()
                     .and_then(Weak::upgrade)
                     .is_some_and(|connection| {
-                        handle_acp_request(
-                            &event_hub,
-                            key,
-                            generation,
-                            &event_turn,
-                            &message,
-                            |id, response| {
-                                let _ = connection.respond_server_request(id, response);
-                            },
-                        )
+                        handle_acp_request(&event_hub, key, generation, &message, |id, response| {
+                            let _ = connection.respond_server_request(id, response);
+                        })
                     }),
                 _ => message.get("id").is_none(),
             }
@@ -196,8 +181,6 @@ impl Daemon {
             control,
             session_id: provider_session_id,
             close_supported: acp::session_capability(&initialized, "close"),
-            turn,
-            generation,
         }))
     }
 }
@@ -342,35 +325,29 @@ pub(crate) fn check_acp_approvals(
     Ok(())
 }
 
-fn handle_acp_update(
-    hub: &Hub,
-    key: SessionKey,
-    generation: u64,
-    turn: &Mutex<AcpTurnState>,
-    message: &Value,
-) -> bool {
+fn handle_acp_update(hub: &Hub, key: SessionKey, generation: u64, message: &Value) {
     let update = message.pointer("/params/update").unwrap_or(&Value::Null);
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let Ok(mut turn) = turn.lock() else {
-        return false;
-    };
-    let Some(turn_id) = turn.turn_id.clone() else {
-        return true;
-    };
     hub.with(|state| {
-        if !state.runtime_generation_is_current(key, generation) {
-            return;
-        }
-        state.touch_provider(key);
-        if acp::update_confirms_prompt(kind) {
-            state.mark_turn_started(&turn_id, None);
-        }
-        apply_acp_update(state, key, &mut turn, update, kind);
+        state.with_projection(
+            key,
+            generation,
+            ProviderProjection::as_acp_mut,
+            |state, turn| {
+                let Some(turn_id) = turn.turn_id.clone() else {
+                    return;
+                };
+                state.touch_provider(key);
+                if acp::update_confirms_prompt(kind) {
+                    state.mark_turn_started(&turn_id, None);
+                }
+                apply_acp_update(state, key, turn, update, kind);
+            },
+        )
     });
-    true
 }
 
 /// Record what one `session/update` says about the running execution.
@@ -481,13 +458,12 @@ enum AgentRequest {
 
 /// Open an agent's permission or elicitation request as a Request, or refuse
 /// it through `respond`. The reply write can stall for the ACP write timeout,
-/// so `respond` runs only after the Hub and turn locks are released: a
-/// stalled agent must not freeze every other Session.
+/// so `respond` runs only after the Hub lock is released: a stalled agent
+/// must not freeze every other Session.
 fn handle_acp_request(
     hub: &Hub,
     key: SessionKey,
     generation: u64,
-    turn: &Mutex<AcpTurnState>,
     message: &Value,
     respond: impl FnOnce(&str, &Value),
 ) -> bool {
@@ -497,25 +473,25 @@ fn handle_acp_request(
     let id = id.to_string();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    let Ok(mut turn) = turn.lock() else {
-        return false;
-    };
-    let Some(turn_id) = turn.turn_id.clone() else {
-        return false;
-    };
     let handled = hub.with(|state| {
-        if !state.runtime_generation_is_current(key, generation) {
-            return AgentRequest::Ignored;
-        }
-        state.mark_turn_started(&turn_id, None);
-        state.touch_provider(key);
-        if let Some((seq, text)) = turn.flush_chunks() {
-            state.append_execution_message(key, seq, MessageBody::assistant(&text));
-        }
-        open_acp_request(state, key, &turn, &id, method, &params)
+        state.with_projection(
+            key,
+            generation,
+            ProviderProjection::as_acp_mut,
+            |state, turn| {
+                let Some(turn_id) = turn.turn_id.clone() else {
+                    return AgentRequest::Ignored;
+                };
+                state.mark_turn_started(&turn_id, None);
+                state.touch_provider(key);
+                if let Some((seq, text)) = turn.flush_chunks() {
+                    state.append_execution_message(key, seq, MessageBody::assistant(&text));
+                }
+                open_acp_request(state, key, turn, &id, method, &params)
+            },
+        )
     });
-    drop(turn);
-    match handled {
+    match handled.unwrap_or(AgentRequest::Ignored) {
         AgentRequest::Ignored => false,
         AgentRequest::Opened => true,
         AgentRequest::Refused(reply) => {
@@ -595,32 +571,31 @@ pub(crate) struct AcpPrompt {
     pub(crate) session: SessionKey,
     pub(crate) turn_id: String,
     pub(crate) generation: u64,
-    pub(crate) turn: Arc<Mutex<AcpTurnState>>,
     pub(crate) prompt: String,
 }
 
 impl AcpPrompt {
     pub(crate) fn run(self) {
         let response = self.control.prompt(&self.provider_session_id, &self.prompt);
-        let (execution_seq, final_text, pending_chunks) = self
-            .turn
-            .lock()
-            .map(|mut turn| turn.end())
-            .unwrap_or_default();
         self.hub.with(|state| {
-            if !state.runtime_generation_is_current(self.session, self.generation) {
-                return;
-            }
-            state.mark_turn_started(&self.turn_id, None);
-            if !pending_chunks.is_empty() {
-                state.append_execution_message(
-                    self.session,
-                    execution_seq,
-                    MessageBody::assistant(&pending_chunks),
-                );
-            }
-            let final_message = (!final_text.is_empty()).then_some(final_text.as_str());
-            self.finish(state, &response, final_message);
+            state.with_projection(
+                self.session,
+                self.generation,
+                ProviderProjection::as_acp_mut,
+                |state, turn| {
+                    let (execution_seq, final_text, pending_chunks) = turn.end();
+                    state.mark_turn_started(&self.turn_id, None);
+                    if !pending_chunks.is_empty() {
+                        state.append_execution_message(
+                            self.session,
+                            execution_seq,
+                            MessageBody::assistant(&pending_chunks),
+                        );
+                    }
+                    let final_message = (!final_text.is_empty()).then_some(final_text.as_str());
+                    self.finish(state, &response, final_message);
+                },
+            )
         });
     }
 
@@ -679,7 +654,7 @@ impl AcpPrompt {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -687,7 +662,7 @@ mod tests {
     use super::{check_acp_approvals, handle_acp_request, handle_acp_update};
     use crate::ops::{public_session, resume_command};
     use crate::protocol::{ApprovalsMode, HarnessSpec, TurnState};
-    use crate::providers::AcpTurnState;
+    use crate::providers::{AcpTurnState, ProviderProjection};
     use crate::server::tests::ready_store;
     use crate::state::{Hub, SessionKey};
 
@@ -704,7 +679,7 @@ mod tests {
     }
 
     /// An agy Session with one submitted, unconfirmed execution.
-    fn prompted_agy() -> (Hub, Mutex<AcpTurnState>, u64) {
+    fn prompted_agy() -> (Hub, u64) {
         let mut store = ready_store("agy");
         let turn = store
             .insert_turn("turn_1", store.key(AGY_SESSION), "hello")
@@ -714,7 +689,9 @@ mod tests {
             .unwrap_or_else(|| panic!("generation missing"));
         let mut acp_turn = AcpTurnState::default();
         acp_turn.begin("turn_1", turn.execution_seq);
-        (Hub::new(store), Mutex::new(acp_turn), generation)
+        let key = store.key(AGY_SESSION);
+        store.attach_projection(key, generation, ProviderProjection::Acp(acp_turn));
+        (Hub::new(store), generation)
     }
 
     fn agy_update(update: &Value) -> Value {
@@ -732,45 +709,31 @@ mod tests {
 
     /// Handle an agent request on another thread while its reply write stalls,
     /// as it does when the agent's stdin pipe is full, and return the reply.
-    /// Fails when the Hub or turn lock is still held during that write.
-    fn reply_with_a_stalled_write(
-        hub: &Hub,
-        turn: &Mutex<AcpTurnState>,
-        generation: u64,
-        request: &Value,
-    ) -> (String, Value) {
+    /// Fails when the Hub lock is still held during that write.
+    fn reply_with_a_stalled_write(hub: &Hub, generation: u64, request: &Value) -> (String, Value) {
         std::thread::scope(|scope| {
             let (written, write) = mpsc::channel();
             let agent_reader = scope.spawn(move || {
-                handle_acp_request(
-                    hub,
-                    agy_key(hub),
-                    generation,
-                    turn,
-                    request,
-                    |id, response| {
-                        let (release, released) = mpsc::channel::<()>();
-                        if written
-                            .send((id.to_owned(), response.clone(), release))
-                            .is_ok()
-                        {
-                            let _ = released.recv();
-                        }
-                    },
-                )
+                handle_acp_request(hub, agy_key(hub), generation, request, |id, response| {
+                    let (release, released) = mpsc::channel::<()>();
+                    if written
+                        .send((id.to_owned(), response.clone(), release))
+                        .is_ok()
+                    {
+                        let _ = released.recv();
+                    }
+                })
             });
             let received = write.recv_timeout(Duration::from_secs(5));
             drop(write);
             let (id, response, release) =
                 received.unwrap_or_else(|_| panic!("no reply was written to the agent"));
             let hub_free = hub.is_free();
-            let turn_free = turn.try_lock().is_ok();
             drop(release);
             let handled = agent_reader
                 .join()
                 .unwrap_or_else(|_| panic!("the request handler panicked"));
             assert!(hub_free, "the Hub lock was held during the reply write");
-            assert!(turn_free, "the turn lock was held during the reply write");
             assert!(handled, "the agent request was left unhandled");
             (id, response)
         })
@@ -778,14 +741,14 @@ mod tests {
 
     #[test]
     fn a_declined_url_elicitation_is_written_after_the_locks_are_released() {
-        let (hub, turn, generation) = prompted_agy();
+        let (hub, generation) = prompted_agy();
         let request = json!({
             "jsonrpc": "2.0",
             "id": 7,
             "method": "elicitation/create",
             "params": {"mode": "url", "url": "https://example.com/sign-in", "message": "Sign in"},
         });
-        let (id, response) = reply_with_a_stalled_write(&hub, &turn, generation, &request);
+        let (id, response) = reply_with_a_stalled_write(&hub, generation, &request);
         assert_eq!(id, "7");
         assert_eq!(response, json!({"action": "decline"}));
 
@@ -805,7 +768,7 @@ mod tests {
 
     #[test]
     fn a_permission_request_refused_during_cancel_is_written_after_the_locks_are_released() {
-        let (hub, turn, generation) = prompted_agy();
+        let (hub, generation) = prompted_agy();
         assert!(
             hub.with(|state| state.cancel_turn("turn_1"))
                 .unwrap_or_else(|error| panic!("cancel failed: {error}"))
@@ -819,7 +782,7 @@ mod tests {
                 "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
             },
         });
-        let (id, response) = reply_with_a_stalled_write(&hub, &turn, generation, &request);
+        let (id, response) = reply_with_a_stalled_write(&hub, generation, &request);
         assert_eq!(id, "8");
         assert_eq!(response, json!({"outcome": {"outcome": "cancelled"}}));
 
@@ -830,38 +793,31 @@ mod tests {
 
     #[test]
     fn acp_updates_the_prompt_did_not_cause_leave_the_submission_unconfirmed() {
-        let (hub, turn, generation) = prompted_agy();
+        let (hub, generation) = prompted_agy();
         for update in [
             json!({"sessionUpdate": "config_option_update", "configOptions": []}),
             json!({"sessionUpdate": "available_commands_update", "availableCommands": []}),
             json!({"sessionUpdate": "usage_update", "used": 0, "size": 1_048_576}),
             json!({"sessionUpdate": "session_info_update", "title": "Reply marker"}),
         ] {
-            assert!(handle_acp_update(
-                &hub,
-                agy_key(&hub),
-                generation,
-                &turn,
-                &agy_update(&update)
-            ));
+            handle_acp_update(&hub, agy_key(&hub), generation, &agy_update(&update));
             assert_eq!(turn_state(&hub), TurnState::Submitted, "{update}");
         }
-        assert!(handle_acp_update(
+        handle_acp_update(
             &hub,
             agy_key(&hub),
             generation,
-            &turn,
             &agy_update(&json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "ALPHA-731"},
             })),
-        ));
+        );
         assert_eq!(turn_state(&hub), TurnState::Running);
     }
 
     #[test]
     fn acp_message_chunks_join_until_a_tool_call_interrupts_them() {
-        let (hub, turn, generation) = prompted_agy();
+        let (hub, generation) = prompted_agy();
         let tool = json!({
             "toolCallId": "call_670380651062977068",
             "kind": "execute",
@@ -884,7 +840,7 @@ mod tests {
                    "status": "completed",
                    "content": [{"type": "content", "content": {"type": "text", "text": "Command exited with code 0."}}]}),
         ] {
-            handle_acp_update(&hub, agy_key(&hub), generation, &turn, &agy_update(&update));
+            handle_acp_update(&hub, agy_key(&hub), generation, &agy_update(&update));
         }
         let store = hub.with(std::mem::take);
         let uid = store.key(AGY_SESSION);

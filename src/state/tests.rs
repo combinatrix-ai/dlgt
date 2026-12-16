@@ -7,6 +7,8 @@ use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
+use crate::providers::ProviderProjection;
+use crate::providers::claude::ClaudeTurns;
 use crate::requests::{Answer, Outcome, ProviderRequest, RequestDraft, RequestKind};
 
 fn ready_store() -> State {
@@ -1691,4 +1693,43 @@ fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
             .unwrap_or_else(|_| panic!("the waiter panicked"))
     });
     assert_eq!(started, Some(Some("provider-turn".to_owned())));
+}
+
+#[test]
+fn a_generation_projection_lives_until_its_process_exits() {
+    let mut store = State::default();
+    let key = insert(&mut store, "claude:s1", "@s1");
+    mark_ready(&mut store, "claude:s1");
+    let generation = store.runtime_generation(key).unwrap_or_default();
+    store.attach_projection(
+        key,
+        generation,
+        ProviderProjection::Claude(ClaudeTurns::default()),
+    );
+    let begin = |store: &mut State, generation| {
+        store.with_projection(
+            key,
+            generation,
+            ProviderProjection::as_claude_mut,
+            |_, turns| turns.begin("u-prompt"),
+        )
+    };
+    let unread = |store: &State| {
+        store
+            .projection(key, generation)
+            .and_then(ProviderProjection::as_claude)
+            .map(|turns| turns.unread().len())
+    };
+
+    assert_eq!(
+        begin(&mut store, generation + 1),
+        None,
+        "another generation reached the projection"
+    );
+    assert_eq!(begin(&mut store, generation), Some(()));
+    assert_eq!(unread(&store), Some(1), "the projection left its Session");
+
+    store.exited(key, generation, "provider exited");
+    assert_eq!(unread(&store), None);
+    assert_eq!(begin(&mut store, generation), None);
 }

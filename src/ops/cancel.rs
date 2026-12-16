@@ -1,7 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::public_result;
@@ -10,7 +10,7 @@ use crate::protocol::{SessionRecord, SessionState, TurnRecord, TurnState};
 use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
-use crate::providers::{AgentRuntime, sanitize_message};
+use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
 use crate::requests::ProviderRequest;
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
@@ -80,11 +80,9 @@ impl Daemon {
     ) -> Result<()> {
         let runtime = self.runtime(key, session)?;
         let turn = self.resolve_turn(turn_id)?;
-        let runtime_generation = runtime.generation();
-        match runtime.as_ref() {
-            AgentRuntime::Codex {
-                control, thread_id, ..
-            } => self.interrupt_codex_turn(
+        let runtime_generation = runtime.generation;
+        match runtime.handle.as_ref() {
+            AgentRuntime::Codex { control, thread_id } => self.interrupt_codex_turn(
                 key,
                 session,
                 &turn,
@@ -92,12 +90,11 @@ impl Daemon {
                 thread_id.clone(),
                 runtime_generation,
             ),
-            AgentRuntime::Claude { process, turns, .. } => self.interrupt_claude_turn(
+            AgentRuntime::Claude { process } => self.interrupt_claude_turn(
                 key,
                 session,
                 &turn,
                 Arc::clone(process),
-                Arc::clone(turns),
                 runtime_generation,
             ),
             AgentRuntime::Acp {
@@ -180,27 +177,40 @@ impl Daemon {
         session: &SessionRecord,
         turn: &TurnRecord,
         process: Arc<ClaudeProcess>,
-        turns: Arc<Mutex<ClaudeTurns>>,
         runtime_generation: u64,
     ) -> Result<()> {
         let turn_id = turn.id.as_str();
-        // The unread snapshot and the cancel record are one step under the
-        // turns lock, so a steer is either in the snapshot or refused because
-        // the execution is already canceling.
-        let unread = {
-            let turn_state = turns
-                .lock()
-                .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
-            let unread = turn_state.unread();
-            test_pause("DLGT_TEST_PAUSE_AFTER_CANCEL_SNAPSHOT_MS");
-            if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
-                return Ok(());
+        if turn.state == TurnState::Canceled && session.state == SessionState::Quiescing {
+            return Ok(());
+        }
+        // Steers are refused from the snapshot until the cancel is recorded,
+        // so each one is either withdrawn with the snapshot or never written.
+        let unread = self.hub.with(|state| {
+            if !state.execution_can_cancel(key, runtime_generation, turn_id, turn.execution_seq) {
+                return None;
             }
-            self.hub.with(|state| {
-                claim_cancel(state, key, turn, runtime_generation, unread.len() + 1)
-            })?;
-            unread
+            state
+                .projection_mut(key, runtime_generation)
+                .and_then(ProviderProjection::as_claude_mut)
+                .map(ClaudeTurns::claim_cancel)
+        });
+        let Some(unread) = unread else {
+            fail!(
+                NoActiveExecution,
+                "turn is already terminal or no longer active"
+            );
         };
+        test_pause("DLGT_TEST_PAUSE_AFTER_CANCEL_SNAPSHOT_MS");
+        self.hub.with(|state| {
+            let claimed = claim_cancel(state, key, turn, runtime_generation, unread.len() + 1);
+            if let Some(turns) = state
+                .projection_mut(key, runtime_generation)
+                .and_then(ProviderProjection::as_claude_mut)
+            {
+                turns.release_cancel();
+            }
+            claimed
+        })?;
         let hub = Arc::clone(&self.hub);
         let turn_id = turn_id.to_owned();
         std::thread::Builder::new()
@@ -230,14 +240,21 @@ impl Daemon {
                         process.force_stop();
                         return;
                     };
-                    if response.get("cancelled").and_then(Value::as_bool) == Some(true)
-                        && let Ok(mut turns) = turns.lock()
-                    {
-                        hub.with(|state| {
-                            turns.discard(state, key, runtime_generation, &message.uuid);
-                        });
-                    }
-                    hub.with(|state| state.finish_cancel_control(&turn_id));
+                    let withdrawn =
+                        response.get("cancelled").and_then(Value::as_bool) == Some(true);
+                    hub.with(|state| {
+                        if withdrawn {
+                            state.with_projection(
+                                key,
+                                runtime_generation,
+                                ProviderProjection::as_claude_mut,
+                                |state, turns| {
+                                    turns.discard(state, key, runtime_generation, &message.uuid);
+                                },
+                            );
+                        }
+                        state.finish_cancel_control(&turn_id)
+                    });
                 }
                 if !current() {
                     return;
@@ -255,14 +272,10 @@ impl Daemon {
                     process.force_stop();
                     return;
                 }
-                hub.with(|state| state.finish_cancel_control(&turn_id));
-                if current()
-                    && let Ok(mut turns) = turns.lock()
-                {
-                    hub.with(|state| {
-                        let _ = turns.settle(state, key);
-                    });
-                }
+                hub.with(|state| {
+                    state.finish_cancel_control(&turn_id);
+                    settle_claude_cancel(state, key, &turn_id, runtime_generation);
+                });
             })
             .context("failed to start Claude cancellation worker")?;
         Ok(())
@@ -366,9 +379,29 @@ fn fail_cancelled_turn(hub: &Hub, turn_id: &str, runtime_generation: u64, messag
     });
 }
 
+/// Settle the execution a Claude cancel interrupted, while that cancel still
+/// owns the Session and once nothing is left to wait for.
+fn settle_claude_cancel(
+    state: &mut State,
+    key: SessionKey,
+    turn_id: &str,
+    runtime_generation: u64,
+) {
+    if !cancel_target_is_current(state, key, turn_id, runtime_generation) {
+        return;
+    }
+    state.with_projection(
+        key,
+        runtime_generation,
+        ProviderProjection::as_claude_mut,
+        |state, turns| {
+            let _ = turns.settle(state, key);
+        },
+    );
+}
+
 pub(crate) fn spawn_claude_cancel_control(
     hub: Arc<Hub>,
-    turns: Arc<Mutex<ClaudeTurns>>,
     process: Arc<ClaudeProcess>,
     key: SessionKey,
     turn_id: String,
@@ -391,13 +424,9 @@ pub(crate) fn spawn_claude_cancel_control(
                 process.force_stop();
                 return;
             }
-            hub.with(|state| state.finish_cancel_control(&turn_id));
-            if current()
-                && let Ok(mut turns) = turns.lock()
-            {
-                hub.with(|state| {
-                    let _ = turns.settle(state, key);
-                });
-            }
+            hub.with(|state| {
+                state.finish_cancel_control(&turn_id);
+                settle_claude_cancel(state, key, &turn_id, runtime_generation);
+            });
         });
 }

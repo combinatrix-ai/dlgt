@@ -15,10 +15,10 @@ use crate::error::{Code, WithCode, coded, fail};
 use crate::protocol::{ApprovalsMode, Response, SessionRecord, SessionState};
 use crate::provider::{Agent, LaunchOptions, prepare_workspace};
 use crate::providers::acp_runtime::check_acp_approvals;
-use crate::providers::{AgentRuntime, acp, publish_session_id};
+use crate::providers::{AgentRuntime, ProviderProjection, acp};
 use crate::server::rpc::{params_string, validate_alias, validate_session_metadata};
 use crate::server::{Daemon, test_pause};
-use crate::state::{Hub, NewSession, SessionKey};
+use crate::state::{Hub, LiveRuntime, NewSession, SessionKey};
 
 /// Releases a provider conversation reservation when the launch that took
 /// it ends. Its drop enters the Hub, so it must never drop inside `with`.
@@ -198,55 +198,53 @@ impl Daemon {
         self.hub
             .with(|state| state.record_event(Some(key), None, "session.created"));
         let runtime = self.launch_runtime(key, &options, startup_deadline)?;
-        let provider_id = match runtime.as_ref() {
+        let reported_session_id = |key| {
+            self.hub.with(|state| {
+                state
+                    .projection(key, generation)?
+                    .as_claude()?
+                    .reported_session_id()
+                    .map(str::to_owned)
+            })
+        };
+        let provider_id = match runtime.handle.as_ref() {
             AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
-            AgentRuntime::Claude { turns, .. } => resume_provider_id
+            AgentRuntime::Claude { .. } => resume_provider_id
                 .map(str::to_owned)
-                .or_else(|| {
-                    turns
-                        .lock()
-                        .ok()
-                        .and_then(|turns| turns.reported_session_id().map(str::to_owned))
-                })
+                .or_else(|| reported_session_id(key))
                 .or_else(|| new_provider_id.clone())
                 .context("Claude launch had no provider session ID")?,
             AgentRuntime::Acp { session_id, .. } => session_id.clone(),
         };
         let canonical_id = canonical_session_id(agent.as_str(), &provider_id);
-        let key =
-            match publish_session_id(&self.hub, &self.sessions, key, generation, &canonical_id) {
-                Ok(key) => key,
-                Err(error) => {
-                    runtime.force_stop();
-                    self.fail_unpublished(key, generation, "failed to publish provider Session ID");
-                    return Err(self.session_launch_failure(
-                        generation,
-                        key,
-                        &anyhow::Error::from(error)
-                            .context("failed to publish provider Session ID"),
-                        None,
-                    ));
-                }
-            };
-        // Catch a `system/init` that landed between reading `turns` and
-        // marking the Session published above.
-        if let AgentRuntime::Claude { turns, .. } = runtime.as_ref()
-            && let Some(reported) = turns
-                .lock()
-                .ok()
-                .and_then(|turns| turns.reported_session_id().map(str::to_owned))
+        let key = match self
+            .hub
+            .with(|state| state.bind_session_id(key, generation, &canonical_id))
+        {
+            Ok(key) => key,
+            Err(error) => {
+                runtime.handle.force_stop();
+                self.fail_unpublished(key, generation, "failed to publish provider Session ID");
+                return Err(self.session_launch_failure(
+                    generation,
+                    key,
+                    &anyhow::Error::from(error).context("failed to publish provider Session ID"),
+                    None,
+                ));
+            }
+        };
+        // Catch a `system/init` that landed between reading the reported ID
+        // and marking the Session published above.
+        if matches!(*runtime.handle, AgentRuntime::Claude { .. })
+            && let Some(reported) = reported_session_id(key)
         {
             let reported_canonical = canonical_session_id("claude", &reported);
             if reported_canonical != canonical_id
-                && let Err(error) = publish_session_id(
-                    &self.hub,
-                    &self.sessions,
-                    key,
-                    generation,
-                    &reported_canonical,
-                )
+                && let Err(error) = self
+                    .hub
+                    .with(|state| state.bind_session_id(key, generation, &reported_canonical))
             {
-                runtime.force_stop();
+                runtime.handle.force_stop();
                 self.fail_unpublished(key, generation, "failed to publish provider Session ID");
                 return Err(self.session_launch_failure(
                     generation,
@@ -284,13 +282,13 @@ impl Daemon {
         ) {
             Ok(result) => result,
             Err(error) => {
-                runtime.force_stop();
+                runtime.handle.force_stop();
                 self.fail_unpublished(key, generation, "initial prompt acceptance failed");
                 return Err(self.session_launch_failure(
                     generation,
                     key,
                     &error.context("initial prompt acceptance failed"),
-                    Some(runtime.stderr_tail()),
+                    Some(runtime.handle.stderr_tail()),
                 ));
             }
         };
@@ -310,7 +308,7 @@ impl Daemon {
         key: SessionKey,
         options: &LaunchOptions<'_>,
         startup_deadline: Instant,
-    ) -> Result<Arc<AgentRuntime>> {
+    ) -> Result<LiveRuntime> {
         let generation = self
             .hub
             .with(|state| state.runtime_generation(key))
@@ -331,13 +329,16 @@ impl Daemon {
             });
             return Err(self.session_launch_failure(generation, key, &error, None));
         }
+        self.hub.with(|state| {
+            state.attach_projection(key, generation, ProviderProjection::new(&options.agent));
+        });
         let spawned = match &options.agent {
             Agent::Claude => self.spawn_claude_runtime(key, options, timeout, generation),
             Agent::Codex => self.spawn_codex_runtime(key, options, timeout, generation),
             Agent::Acp(_) => self.spawn_acp_runtime(key, options, timeout, generation),
         };
-        let runtime = match spawned {
-            Ok(runtime) => runtime,
+        let handle = match spawned {
+            Ok(handle) => handle,
             Err(failure) => {
                 self.hub.with(|state| {
                     state.fail_session(
@@ -355,42 +356,32 @@ impl Daemon {
                 ));
             }
         };
-        // Publish the runtime only while its generation owns the Session, as
-        // one step in the Hub (then the runtime map), so a launch that a
-        // restart replaced never displaces the replacement.
+        // Publish the process only while its generation owns the Session, so
+        // a launch that a restart replaced never displaces the replacement.
         let published = self.hub.with(|state| {
-            if !state.spawned(key, generation) {
+            let published = state.publish_runtime(key, generation, Arc::clone(&handle));
+            if !published {
                 state.fail_session(
                     key,
                     generation,
                     "launch_failed",
                     "the provider process exited before the Session became ready",
                 );
-                return Ok(None);
             }
-            let replaced = self
-                .sessions
-                .write()
-                .map_err(|_| anyhow!("session map lock poisoned"))?
-                .insert(state.current_key(key), Arc::clone(&runtime));
-            state.ready(key, generation);
-            Ok::<_, anyhow::Error>(Some(replaced))
-        })?;
-        let Some(replaced) = published else {
-            runtime.force_stop();
+            published
+        });
+        if !published {
+            handle.force_stop();
             return Err(self.session_launch_failure(
                 generation,
                 key,
                 &anyhow!(
                     "launch failed: the provider process exited before the Session became ready"
                 ),
-                Some(runtime.stderr_tail()),
+                Some(handle.stderr_tail()),
             ));
-        };
-        // A displaced runtime stops its process group and writes to the
-        // reaper as it drops, which must not happen under either lock.
-        drop(replaced);
-        Ok(runtime)
+        }
+        Ok(LiveRuntime { generation, handle })
     }
 
     /// Fail the generation a create launched, if it still owns the Session.
@@ -446,12 +437,7 @@ impl Daemon {
             .unwrap_or("");
 
         if let Ok((key, existing)) = self.resolve_session(selector) {
-            let live = self
-                .sessions
-                .read()
-                .map_err(|_| anyhow!("session map lock poisoned"))?
-                .contains_key(&key);
-            if live {
+            if self.hub.with(|state| state.runtime_is_live(key)) {
                 if existing.state == SessionState::Blocked {
                     fail!(SessionBlocked, "session blocked on input");
                 }
@@ -573,14 +559,9 @@ impl Daemon {
                 "session is unavailable because it has no provider conversation to resume"
             );
         }
-        let previous_runtime = self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(&key)
-            .cloned();
+        let previous_runtime = self.hub.with(|state| state.live_runtime(key));
         if let Some(runtime) = &previous_runtime {
-            self.answer_pending_acp_permissions(key, runtime)?;
+            self.answer_pending_acp_permissions(key, &runtime.handle)?;
         }
         let provider_id = provider_id_from_session(&session)
             .context("session is unavailable because it has no provider conversation to resume")
@@ -645,14 +626,9 @@ impl Daemon {
             );
         }
         if let Some(runtime) = previous_runtime {
-            runtime.force_stop();
+            runtime.handle.force_stop();
             loop {
-                let active = self
-                    .sessions
-                    .read()
-                    .map_err(|_| anyhow!("session map lock poisoned"))?
-                    .contains_key(&key);
-                if !active {
+                if !self.hub.with(|state| state.runtime_is_live(key)) {
                     break;
                 }
                 if Instant::now() >= startup_deadline {

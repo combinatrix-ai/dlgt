@@ -1,16 +1,16 @@
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::{AgentRuntime, LaunchError, PublishError, publish_session_id, record_session_exit};
+use super::{AgentRuntime, LaunchError, ProviderProjection, record_session_exit};
 use crate::ops::cancel::spawn_claude_cancel_control;
 use crate::ops::canonical_session_id;
 use crate::provider::{LaunchOptions, claude_command};
-use crate::providers::claude::{self, ClaudeProcess, ClaudeTurns};
+use crate::providers::claude::{self, ClaudeProcess};
 use crate::server::{Daemon, test_pause};
-use crate::state::SessionKey;
+use crate::state::{BindError, SessionKey};
 
 impl Daemon {
     #[allow(clippy::too_many_lines)]
@@ -22,27 +22,20 @@ impl Daemon {
         generation: u64,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
         let spec = claude_command(options)?;
-        let turns = Arc::new(Mutex::new(ClaudeTurns::default()));
         let process_slot: Arc<OnceLock<Weak<ClaudeProcess>>> = Arc::new(OnceLock::new());
 
         let event_hub = Arc::clone(&self.hub);
-        let event_sessions = Arc::clone(&self.sessions);
-        let event_turns = Arc::clone(&turns);
         let event_process = Arc::clone(&process_slot);
         let event_generation = generation;
         let on_event = Arc::new(move |event: Value| {
-            let actions = {
-                let Ok(mut turns) = event_turns.lock() else {
-                    return;
-                };
-                event_hub.with(|state| {
-                    state
-                        .runtime_generation_is_current(key, event_generation)
-                        .then(|| {
-                            claude::apply_event(state, key, event_generation, &mut turns, &event)
-                        })
-                })
-            };
+            let actions = event_hub.with(|state| {
+                state.with_projection(
+                    key,
+                    event_generation,
+                    ProviderProjection::as_claude_mut,
+                    |state, turns| claude::apply_event(state, key, event_generation, turns, &event),
+                )
+            });
             let Some(actions) = actions else {
                 return;
             };
@@ -59,7 +52,6 @@ impl Daemon {
                         if let Some(process) = event_process.get().and_then(Weak::upgrade) {
                             spawn_claude_cancel_control(
                                 Arc::clone(&event_hub),
-                                Arc::clone(&event_turns),
                                 process,
                                 key,
                                 turn_id,
@@ -75,15 +67,11 @@ impl Daemon {
                     claude::Action::Rekey(provider_id) => {
                         test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_REKEY_MS");
                         let canonical = canonical_session_id("claude", &provider_id);
-                        match publish_session_id(
-                            &event_hub,
-                            &event_sessions,
-                            key,
-                            event_generation,
-                            &canonical,
-                        ) {
+                        match event_hub
+                            .with(|state| state.bind_session_id(key, event_generation, &canonical))
+                        {
                             Ok(_) => {}
-                            Err(PublishError::Conflict(reason)) => {
+                            Err(BindError::Conflict(reason)) => {
                                 eprintln!(
                                     "dlgt rejected conflicting Claude session rotation: {reason}"
                                 );
@@ -114,7 +102,6 @@ impl Daemon {
         });
 
         let exit_hub = Arc::clone(&self.hub);
-        let exit_sessions = Arc::clone(&self.sessions);
         let exit_process = Arc::clone(&process_slot);
         let exit_generation = generation;
         let on_exit = Arc::new(move |code: Option<i32>| {
@@ -126,14 +113,7 @@ impl Daemon {
                 .get()
                 .and_then(Weak::upgrade)
                 .map(|process| process.final_stderr_tail());
-            record_session_exit(
-                &exit_hub,
-                &exit_sessions,
-                key,
-                exit_generation,
-                &reason,
-                detail.as_deref(),
-            );
+            record_session_exit(&exit_hub, key, exit_generation, &reason, detail.as_deref());
         });
 
         let process = ClaudeProcess::spawn(&spec, on_event, on_exit, &self.reaper)?;
@@ -155,10 +135,6 @@ impl Daemon {
             self.hub
                 .with(|state| claude::apply_permission_mode(state, key, Some(mode)));
         }
-        Ok(Arc::new(AgentRuntime::Claude {
-            process,
-            turns,
-            generation,
-        }))
+        Ok(Arc::new(AgentRuntime::Claude { process }))
     }
 }

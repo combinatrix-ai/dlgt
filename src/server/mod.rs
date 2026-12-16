@@ -1,7 +1,6 @@
 mod receipts;
 pub(crate) mod rpc;
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{
@@ -19,10 +18,9 @@ use uuid::Uuid;
 
 use crate::error::{Code, WithCode};
 use crate::protocol::{SessionRecord, TurnRecord};
-use crate::providers::AgentRuntime;
 use crate::reaper::Reaper;
 use crate::server::receipts::ReceiptLedger;
-use crate::state::{Hub, SessionKey, State};
+use crate::state::{Hub, LiveRuntime, SessionKey, State};
 use crate::{paths, update};
 
 const EMPTY_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -240,7 +238,6 @@ pub fn run() -> Result<()> {
     let daemon = Arc::new(Daemon {
         receipts: ReceiptLedger::default(),
         hub: Arc::new(Hub::new(state)),
-        sessions: Arc::new(RwLock::new(HashMap::new())),
         update_notice: Arc::new(RwLock::new(None)),
         update_shutdown,
         reaper,
@@ -291,16 +288,10 @@ pub fn run() -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => false,
             Err(error) => return Err(error).context("failed to accept RPC connection"),
         };
-        let empty = daemon
-            .sessions
-            .read()
-            .map_or(true, |sessions| sessions.is_empty());
-        if empty {
-            if empty_since.elapsed() >= EMPTY_DAEMON_IDLE_TIMEOUT {
-                break;
-            }
-        } else {
+        if daemon.hub.with(|state| state.has_live_runtimes()) {
             empty_since = Instant::now();
+        } else if empty_since.elapsed() >= EMPTY_DAEMON_IDLE_TIMEOUT {
+            break;
         }
         // Decide the idle timeout before waiting. A client that connects
         // during this sleep is accepted on the next iteration and can reset
@@ -312,14 +303,12 @@ pub fn run() -> Result<()> {
 
     daemon.request_shutdown();
     let _ = update_thread.join();
-    if let Ok(sessions) = daemon.sessions.read() {
-        for runtime in sessions.values() {
-            // Daemon shutdown is the ownership boundary: no provider process
-            // may outlive the runtime that created it. A graceful child-only
-            // stop can leave descendants alive, so terminate the whole
-            // process group here.
-            runtime.force_stop();
-        }
+    // Daemon shutdown is the ownership boundary: no provider process may
+    // outlive the runtime that created it. A graceful child-only stop can
+    // leave descendants alive, so terminate every whole process group, outside
+    // the Hub.
+    for runtime in daemon.hub.with(|state| state.live_handles()) {
+        runtime.force_stop();
     }
     // Unlink while this listener and the advisory ownership lock are still
     // held. A successor cannot acquire the lock and bind in between this
@@ -339,13 +328,10 @@ pub(crate) struct Daemon {
     /// creating a duplicate Session or execution.
     receipts: ReceiptLedger,
     pub(crate) hub: Arc<Hub>,
-    pub(crate) sessions: SessionMap,
     update_notice: Arc<RwLock<Option<Value>>>,
     update_shutdown: SyncSender<()>,
     pub(crate) reaper: Arc<Reaper>,
 }
-
-pub(crate) type SessionMap = Arc<RwLock<HashMap<SessionKey, Arc<AgentRuntime>>>>;
 
 impl Daemon {
     fn request_shutdown(&self) {
@@ -377,36 +363,16 @@ impl Daemon {
             .code(Code::NotFound)
     }
 
-    pub(crate) fn runtime(
-        &self,
-        key: SessionKey,
-        session: &SessionRecord,
-    ) -> Result<Arc<AgentRuntime>> {
-        self.sessions
-            .read()
-            .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(&key)
-            .cloned()
+    pub(crate) fn runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<LiveRuntime> {
+        self.hub
+            .with(|state| state.live_runtime(key))
             .with_context(|| format!("session is not active: {}", session.id))
             .code(Code::SessionUnavailable)
     }
 
-    pub(crate) fn runtime_is_current(
-        &self,
-        key: SessionKey,
-        candidate: &Arc<AgentRuntime>,
-    ) -> bool {
-        // Release the runtime map before entering the Hub: the order
-        // elsewhere is Hub, then runtime map.
-        let mapped = self.sessions.read().is_ok_and(|sessions| {
-            sessions
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, candidate))
-        });
-        mapped
-            && self
-                .hub
-                .with(|state| state.runtime_generation_is_current(key, candidate.generation()))
+    pub(crate) fn runtime_is_current(&self, key: SessionKey, candidate: &LiveRuntime) -> bool {
+        self.hub
+            .with(|state| state.runtime_is_current(key, candidate.generation))
     }
 }
 
