@@ -1,4 +1,6 @@
 use super::{NewSession, SessionKey, Store};
+use crate::cursor::Cursor;
+use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::requests::{Answer, Outcome, ProviderRequest, RequestDraft, RequestKind};
@@ -36,6 +38,44 @@ fn bind(store: &Store, selector: &str, id: &str) -> SessionKey {
     store
         .bind_session_id(key, generation, id)
         .unwrap_or_else(|error| panic!("failed to bind {id}: {error}"))
+}
+
+fn insert(store: &Store, id: &str, alias: &str) -> SessionKey {
+    store
+        .insert_session(&NewSession {
+            id,
+            alias,
+            title: "worker",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"))
+}
+
+/// Run one execution of the Session `key` names to a completed result.
+fn complete(store: &Store, key: SessionKey, turn_id: &str) {
+    store
+        .insert_turn(turn_id, key, "prompt")
+        .unwrap_or_else(|error| panic!("failed to insert {turn_id}: {error}"));
+    assert!(store.mark_turn_started(turn_id, Some(turn_id)));
+    assert!(
+        store
+            .complete_turn_if_matching(turn_id, Some(turn_id), Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete {turn_id}: {error}"))
+    );
+}
+
+fn execution_seqs(store: &Store, key: SessionKey, after: i64) -> Vec<i64> {
+    store
+        .results_after(key, after, 16)
+        .0
+        .iter()
+        .map(|turn| turn.execution_seq)
+        .collect()
 }
 
 #[test]
@@ -1063,6 +1103,49 @@ fn launch_id_rekeys_every_retained_session_record() {
             (2, Some(1), MessageBody::notice("new")),
         ],
         "the resumed Session continues one message history"
+    );
+}
+
+#[test]
+fn a_position_reserved_by_a_launch_never_replaces_the_resumed_sessions_position() {
+    let store = Store::new();
+    let retained = insert(&store, "claude:retained", "@worker");
+    mark_ready(&store, "claude:retained");
+    let first = store.reserve_cursor(retained);
+    store
+        .store_cursor(retained, first, Cursor::new())
+        .unwrap_or_else(|error| panic!("failed to store position {first}: {error}"));
+    complete(&store, retained, "turn_1");
+    complete(&store, retained, "turn_2");
+    store.set_session_stopped(retained);
+
+    let launch = insert(&store, "internal:LAUNCH01", "@worker");
+    mark_ready(&store, "internal:LAUNCH01");
+    // A fetch that addressed the launch reserved a position in its numbering.
+    let reserved = store.reserve_cursor(launch);
+    assert_eq!(
+        reserved, first,
+        "both Sessions number their positions from 1"
+    );
+    assert_eq!(
+        bind(&store, "internal:LAUNCH01", "claude:retained"),
+        retained
+    );
+    let mut launch_cut = Cursor::new();
+    launch_cut.p.x = 2;
+    let refused = store
+        .store_cursor(launch, reserved, launch_cut)
+        .err()
+        .unwrap_or_else(|| panic!("the launch's position was stored under the retained Session"));
+    assert_eq!(code_of(&refused), Some(Code::NotFound));
+
+    let replayed = store
+        .resolve_cursor(retained, &first.to_string())
+        .unwrap_or_else(|error| panic!("position {first} is gone: {error}"));
+    assert_eq!(
+        execution_seqs(&store, retained, replayed.p.x),
+        [1, 2],
+        "replaying the retained Session's first position lost its results"
     );
 }
 

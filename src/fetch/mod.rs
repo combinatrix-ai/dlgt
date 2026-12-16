@@ -68,7 +68,7 @@ impl Daemon {
             return Ok(value);
         }
         self.lock_store()?
-            .store_cursor(options.scope, options.position, rendered.cursor);
+            .store_cursor(options.scope, options.position, rendered.cursor)?;
         Ok(value)
     }
 
@@ -118,9 +118,11 @@ impl Daemon {
         };
         // Resolve through the ID index so a pre-rekey public ID, which a
         // key-bound cursor implies is still valid, keeps addressing the same
-        // logical Session.
-        let scope = self
-            .lock_store()?
+        // logical Session. The scope, the caller's position in it, and this
+        // response's position are taken under one lock, so a resume cannot
+        // forward the scope between them.
+        let store = self.lock_store()?;
+        let scope = store
             .resolve(selector)
             .with_context(|| format!("session not found: {selector}"))
             .code(Code::NotFound)?;
@@ -154,7 +156,7 @@ impl Daemon {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cursor = match incoming.as_deref() {
-            Some(position) => Some(self.lock_store()?.resolve_cursor(scope, position)?),
+            Some(position) => Some(store.resolve_cursor(scope, position)?),
             // The start of everything this daemon retains for the Session.
             None if from_start => Some(cursor::Cursor::new()),
             None => None,
@@ -162,7 +164,8 @@ impl Daemon {
         // A response that advances the observation takes the scope's next
         // position. It is reserved before rendering so the document can carry
         // its own number while it is being measured.
-        let position = self.lock_store()?.reserve_cursor(scope);
+        let position = store.reserve_cursor(scope);
+        drop(store);
         Ok(FetchOptions {
             scope,
             position,
@@ -180,6 +183,9 @@ impl Daemon {
         let store = self.lock_store()?;
         let session = store
             .session(key)
+            // Once a resume forwards the scope the position was reserved in,
+            // this cut would read the retained Session instead.
+            .filter(|_| store.current_key(key) == key)
             .context("session not found: cursor no longer addresses a live Session")
             .code(Code::NotFound)?;
         let baseline = options.baseline();

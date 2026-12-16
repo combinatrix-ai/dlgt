@@ -26,8 +26,9 @@ impl Daemon {
             px: None,
             po: 0,
         });
-        let position = store.reserve_cursor(key);
-        store.store_cursor(key, position, cursor);
+        let scope = store.current_key(key);
+        let position = store.reserve_cursor(scope);
+        store.store_cursor(scope, position, cursor)?;
         Ok(position.to_string())
     }
 

@@ -2,6 +2,7 @@ use anyhow::Result;
 
 use super::{EVENT_RETENTION, SessionKey, Store};
 use crate::cursor::Cursor;
+use crate::error::fail;
 use crate::messages::{MessageBody, MessageLog, MessagePage};
 use crate::protocol::{EventRecord, TurnRecord};
 
@@ -70,23 +71,33 @@ impl Store {
             .collect()
     }
 
-    /// Take the next observation position for a Session.
-    pub fn reserve_cursor(&self, key: SessionKey) -> u64 {
-        let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state.cursors.reserve(key)
+    // A position names a place in exactly one scope's numbering. These never
+    // follow a resume's forward: the launch and the retained Session it
+    // continues number their positions independently.
+
+    /// Take the next observation position in `scope`'s numbering.
+    pub fn reserve_cursor(&self, scope: SessionKey) -> u64 {
+        self.state.borrow_mut().cursors.reserve(scope)
     }
 
-    /// Bind a reserved position to the watermarks it stands for.
-    pub fn store_cursor(&self, key: SessionKey, number: u64, cursor: Cursor) {
+    /// Bind a position reserved in `scope` to the watermarks it stands for.
+    /// Once a resume forwarded `scope`, the position is refused: storing it
+    /// under the forward would replace the retained Session's position of the
+    /// same number.
+    pub fn store_cursor(&self, scope: SessionKey, number: u64, cursor: Cursor) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        let key = state.ids.current(key);
-        state.cursors.store(key, number, cursor);
+        if state.ids.current(scope) != scope {
+            fail!(
+                NotFound,
+                "session not found: cursor no longer addresses a live Session"
+            );
+        }
+        state.cursors.store(scope, number, cursor);
+        Ok(())
     }
 
-    pub fn resolve_cursor(&self, key: SessionKey, value: &str) -> Result<Cursor> {
-        let state = self.state.borrow();
-        state.cursors.resolve(state.ids.current(key), value)
+    pub fn resolve_cursor(&self, scope: SessionKey, value: &str) -> Result<Cursor> {
+        self.state.borrow().cursors.resolve(scope, value)
     }
 
     /// Highest lifecycle sequence already dropped by event retention.
