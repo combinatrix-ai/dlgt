@@ -757,6 +757,43 @@ class RecheckRegressions(unittest.TestCase):
         followup = h.rpc("session.send", {"session": session, "request_id": "after-restarts", "prompt": "after"})
         self.assertIn("result", followup, followup)
 
+    def test_a_restart_that_saw_the_id_before_a_rotation_never_resumes_it(self) -> None:
+        h = self.harness
+        session = h.create("claude", "hello")["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        # The replacement reports a new Claude session ID on its next prompt.
+        rotating = h.rpc(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_FAKE_ROTATE_AT_START": "1"}),
+                "startup_timeout_ms": 5_000,
+            },
+        )
+        self.assertIn("result", rotating, rotating)
+        stale = h.pending(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_TEST_PAUSE_BEFORE_RESTART_CLAIM_MS": "1500"}),
+                "startup_timeout_ms": 10_000,
+            },
+            timeout=20,
+        )
+        time.sleep(0.2)
+        h.rpc("session.send", {"session": session, "request_id": "rotate", "prompt": "rotate"})
+        rotated = f"{session}-rotated"
+        deadline = time.monotonic() + 5
+        current = h.state(session)["session"]
+        while (current["id"], current["state"]) != (rotated, "idle") and time.monotonic() < deadline:
+            time.sleep(0.01)
+            current = h.state(session)["session"]
+        self.assertEqual((current["id"], current["state"]), (rotated, "idle"), current)
+        stale_response = h.receive(stale)
+        self.assertEqual(stale_response.get("error", {}).get("code"), "SESSION_UNAVAILABLE", stale_response)
+        current = h.state(session)["session"]
+        self.assertEqual((current["id"], current["state"]), (rotated, "idle"), current)
+
     def test_a_provider_exit_is_seen_while_a_descendant_holds_its_output(self) -> None:
         h = self.harness
         for harness in ("claude", "codex"):

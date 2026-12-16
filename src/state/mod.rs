@@ -352,13 +352,24 @@ impl Store {
         self.runtime_generation(key) == Some(generation)
     }
 
-    /// Claim a restart for the runtime generation the caller observed. A
-    /// restart that another one already completed meanwhile is refused.
-    pub fn begin_session_restart(&self, key: SessionKey, expected_generation: u64) -> Result<bool> {
+    /// Claim a restart for the runtime generation and public ID the caller
+    /// observed. A restart that another one already completed meanwhile is
+    /// refused, and so is one across a rotation: it would resume the
+    /// provider conversation the Session rotated away from.
+    pub fn begin_session_restart(
+        &self,
+        key: SessionKey,
+        expected_generation: u64,
+        expected_id: &str,
+    ) -> Result<bool> {
         {
             let state = self.state.borrow();
             let key = state.ids.current(key);
-            let Some(session) = state.sessions.get(&key) else {
+            let Some(session) = state
+                .sessions
+                .get(&key)
+                .filter(|session| session.record.id == expected_id)
+            else {
                 return Ok(false);
             };
             let alias = &session.record.alias;

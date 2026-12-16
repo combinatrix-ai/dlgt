@@ -584,7 +584,7 @@ mod tests {
             .unwrap_or_default();
         assert!(
             store
-                .begin_session_restart(store.key("codex:thread-1"), generation)
+                .begin_session_restart(store.key("codex:thread-1"), generation, "codex:thread-1")
                 .unwrap_or(false)
         );
         let turn = store

@@ -577,7 +577,7 @@ impl Daemon {
         }
         if !self
             .lock_store()?
-            .begin_session_restart(key, expected_generation)?
+            .begin_session_restart(key, expected_generation, &session.id)?
         {
             fail!(
                 SessionUnavailable,

@@ -123,7 +123,8 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
                 store.key("codex:thread-1"),
                 store
                     .runtime_generation(store.key("codex:thread-1"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                "codex:thread-1",
             )
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
@@ -404,7 +405,7 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
 
     assert!(
         store
-            .begin_session_restart(key, first)
+            .begin_session_restart(key, first, "claude:second")
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
     store.exited(key, first, "restarted");
@@ -421,6 +422,34 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
     assert_eq!(
         store.bind_session_id(key, second, "claude:third").ok(),
         Some(key)
+    );
+}
+
+#[test]
+fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
+    let store = Store::new();
+    let key = insert(&store, "claude:first", "@worker");
+    mark_ready(&store, "claude:first");
+    // What a restart observes before it claims the Session.
+    let generation = store.runtime_generation(key).unwrap_or_default();
+    bind(&store, "claude:first", "claude:second");
+
+    assert_eq!(
+        store
+            .begin_session_restart(key, generation, "claude:first")
+            .ok(),
+        Some(false),
+        "a restart claimed the conversation the Session rotated away from"
+    );
+    assert_eq!(
+        store.session(key).map(|session| session.state),
+        Some(SessionState::Idle)
+    );
+    assert_eq!(
+        store
+            .begin_session_restart(key, generation, "claude:second")
+            .ok(),
+        Some(true)
     );
 }
 
@@ -549,7 +578,8 @@ fn terminal_session_can_restart_without_losing_identity() {
                 store.key("claude:provider-thread"),
                 store
                     .runtime_generation(store.key("claude:provider-thread"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                "claude:provider-thread",
             )
             .unwrap_or_else(|error| panic!("failed to restart session: {error}"))
     );
@@ -566,7 +596,8 @@ fn terminal_session_can_restart_without_losing_identity() {
                 store.key("claude:provider-thread"),
                 store
                     .runtime_generation(store.key("claude:provider-thread"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                "claude:provider-thread",
             )
             .unwrap_or(false)
     );
@@ -615,6 +646,7 @@ fn terminal_session_cannot_restart_after_its_alias_is_reused() {
             store
                 .runtime_generation(store.key("codex:old-session"))
                 .unwrap_or_default(),
+            "codex:old-session",
         )
         .err()
         .unwrap_or_else(|| panic!("alias-conflicting restart unexpectedly succeeded"));
@@ -649,7 +681,8 @@ fn active_session_can_enter_restart_without_releasing_its_alias() {
                 store.key("codex:thread-1"),
                 store
                     .runtime_generation(store.key("codex:thread-1"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                "codex:thread-1",
             )
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
