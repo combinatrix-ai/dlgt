@@ -830,7 +830,14 @@ impl Daemon {
             check_acp_approvals(agent.as_str(), spec, requested_approvals)?;
         }
         let approvals = requested_approvals.unwrap_or(ApprovalsMode::Auto);
-        let environment = launch_environment(params)?;
+        let home_setting = home_param(params, &agent, harness_spec.as_ref())?;
+        let mut environment = launch_environment(params)?;
+        let home = apply_home_to_environment(
+            home_setting.as_ref(),
+            home_env_for_session(&agent, harness_spec.as_ref()),
+            &mut environment,
+            &cwd,
+        )?;
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let startup_deadline = Instant::now() + startup_timeout(params);
         let mut id = generate_internal_id();
@@ -868,6 +875,7 @@ impl Daemon {
                 Ok(()) => {
                     let store = self.lock_store()?;
                     store.set_auth_env(&id, auth_env.clone());
+                    store.set_home(&id, home.clone());
                     store.set_harness_spec(&id, harness_spec.clone());
                     break;
                 }
@@ -1201,6 +1209,11 @@ impl Daemon {
                     json!(retained.harness_options),
                 );
             }
+            if object.get("home").is_none_or(Value::is_null)
+                && let Some(retained_home) = &retained.home
+            {
+                object.insert("home".to_owned(), json!(retained_home));
+            }
             // The approvals mode is stored with the Session and reused
             // unless this command supplies a new one. A Harness without an
             // approvals mapping has none to reuse.
@@ -1265,7 +1278,16 @@ impl Daemon {
             );
         }
         let startup_deadline = Instant::now() + startup_timeout(params);
-        let environment = launch_environment(params)?;
+        let requested_home = home_param(params, &agent, session.harness_spec.as_ref())?;
+        let mut environment = launch_environment(params)?;
+        let effective_home_setting =
+            requested_home.or_else(|| session.home.clone().map(config::HomeSetting::Path));
+        let next_home = apply_home_to_environment(
+            effective_home_setting.as_ref(),
+            home_env_for_session(&agent, session.harness_spec.as_ref()),
+            &mut environment,
+            &cwd,
+        )?;
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let options = LaunchOptions {
             agent: agent.clone(),
@@ -1358,6 +1380,7 @@ impl Daemon {
             // The replacement process reports its own effective mode.
             store.set_requested_approvals(&session.id, session.approvals.requested);
             store.set_auth_env(&session.id, auth_env.clone());
+            store.set_home(&session.id, next_home);
         }
         let runtime_session_id = Arc::new(RwLock::new(session.id.clone()));
         self.launch_runtime(&session.id, &runtime_session_id, &options, startup_deadline)
@@ -3448,9 +3471,27 @@ impl Daemon {
         match params_string(params, "harness")? {
             "claude" => Ok(crate::claude_models::list_models()),
             "codex" => {
+                let environment = match params.get("environment") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => {
+                        let mut env = launch_environment(params)?;
+                        let home_setting = home_param(params, &Agent::Codex, None)?;
+                        let cwd = params
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map_or_else(std::env::current_dir, |value| Ok(PathBuf::from(value)))?;
+                        let _ = apply_home_to_environment(
+                            home_setting.as_ref(),
+                            Agent::Codex.home_env(),
+                            &mut env,
+                            &cwd,
+                        )?;
+                        Some(env)
+                    }
+                };
                 let connection = CodexConnection::connect(
                     Arc::new(|_| true),
-                    None,
+                    environment.as_ref(),
                     None,
                     &codex_discovery_args(),
                     Duration::from_mins(1),
@@ -3849,10 +3890,76 @@ fn check_acp_approvals(
 /// hand, when the Harness has one.
 fn resume_command(session: &SessionRecord) -> Option<String> {
     let provider_id = provider_id_from_session(session)?;
-    Agent::parse(&session.agent)
-        .ok()?
+    let agent = Agent::parse(&session.agent).ok()?;
+    let command = agent
         .resume_command(provider_id)
-        .or_else(|| session.harness_spec.as_ref()?.resume_command(provider_id))
+        .or_else(|| session.harness_spec.as_ref()?.resume_command(provider_id))?;
+    if let (Some(home), Some(home_env)) = (
+        session.home.as_deref(),
+        home_env_for_session(&agent, session.harness_spec.as_ref()),
+    ) {
+        return Some(format!(
+            "{home_env}={} {command}",
+            crate::provider::shell_quote(home)
+        ));
+    }
+    Some(command)
+}
+
+fn home_env_for_session<'a>(
+    agent: &Agent,
+    harness_spec: Option<&'a HarnessSpec>,
+) -> Option<&'a str> {
+    agent
+        .home_env()
+        .or_else(|| harness_spec.and_then(|spec| spec.home_env.as_deref()))
+}
+
+fn home_param(
+    params: &Value,
+    agent: &Agent,
+    harness_spec: Option<&HarnessSpec>,
+) -> Result<Option<config::HomeSetting>> {
+    match params.get("home") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            if home_env_for_session(agent, harness_spec).is_none() {
+                fail!(
+                    Unsupported,
+                    "Harness {:?} has no home_env and does not support --home",
+                    agent.as_str()
+                );
+            }
+            Ok(Some(config::HomeSetting::parse(value)?))
+        }
+        Some(_) => fail!(InvalidArgument, "home must be a string"),
+    }
+}
+
+fn apply_home_to_environment(
+    home: Option<&config::HomeSetting>,
+    home_env: Option<&str>,
+    environment: &mut HashMap<String, String>,
+    cwd: &Path,
+) -> Result<Option<String>> {
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    let Some(home_key) = home_env else {
+        return Ok(None);
+    };
+    match home {
+        config::HomeSetting::Default => {
+            environment.remove(home_key);
+            Ok(None)
+        }
+        config::HomeSetting::Path(raw) => {
+            let client_home = environment.get("HOME").map(String::as_str);
+            let expanded = config::expand_home_path(raw, client_home, Some(cwd))?;
+            environment.insert(home_key.to_owned(), expanded.clone());
+            Ok(Some(expanded))
+        }
+    }
 }
 
 /// The approvals part of a Session snapshot. An ACP Harness without an
@@ -4521,6 +4628,9 @@ fn public_session_with_metrics(
         object.insert("auth".to_owned(), json!(auth));
     }
     object.insert("auth_env".to_owned(), json!(session.auth_env));
+    if let Some(home) = &session.home {
+        object.insert("home".to_owned(), json!(home));
+    }
     if let Some(command) = session
         .harness_spec
         .as_ref()
@@ -7444,6 +7554,47 @@ mod tests {
                 Some(ApprovalsMode::Auto)
             )),
             Some(crate::error::Code::Unsupported)
+        );
+    }
+
+    #[test]
+    fn session_home_appears_in_public_snapshot_and_resume_command() {
+        let codex_store = ready_store("codex");
+        codex_store.set_home(
+            "codex:thread-1",
+            Some("/Users/tester/.codex-pfn".to_owned()),
+        );
+        let codex = codex_store
+            .get_session("codex:thread-1")
+            .unwrap_or_else(|| panic!("codex session missing"));
+        assert_eq!(public_session(&codex)["home"], "/Users/tester/.codex-pfn");
+        assert_eq!(
+            resume_command(&codex).as_deref(),
+            Some("CODEX_HOME=/Users/tester/.codex-pfn codex resume thread-1")
+        );
+
+        let claude_store = ready_store("claude");
+        claude_store.set_home(
+            "claude:thread-1",
+            Some("/Users/tester/My Claude".to_owned()),
+        );
+        let claude = claude_store
+            .get_session("claude:thread-1")
+            .unwrap_or_else(|| panic!("claude session missing"));
+        assert_eq!(public_session(&claude)["home"], "/Users/tester/My Claude");
+        assert_eq!(
+            resume_command(&claude).as_deref(),
+            Some("CLAUDE_CONFIG_DIR='/Users/tester/My Claude' claude --resume thread-1")
+        );
+
+        let default_store = ready_store("claude");
+        let default_session = default_store
+            .get_session("claude:thread-1")
+            .unwrap_or_else(|| panic!("default claude session missing"));
+        assert!(public_session(&default_session).get("home").is_none());
+        assert_eq!(
+            resume_command(&default_session).as_deref(),
+            Some("claude --resume thread-1")
         );
     }
 }

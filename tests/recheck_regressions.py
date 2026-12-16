@@ -1173,6 +1173,125 @@ class RecheckRegressions(unittest.TestCase):
                 self.assertTrue(done, watched.stdout)
         self.assertEqual(sum(done for _, done in executions), 7, watched.stdout)
 
+    def test_profile_home_expands_persists_across_restart_and_resume_and_unsets_default(self) -> None:
+        h = self.harness
+        config_path = h.root / "account-homes.toml"
+        config_path.write_text(
+            "\n".join(
+                [
+                    "[defaults.codex]",
+                    'unset_env = ["CODEX_HOME"]',
+                    "",
+                    "[profiles.codex-pfn]",
+                    'harness = "codex"',
+                    'home = "~/.codex-pfn"',
+                    "",
+                    "[profiles.claude-personal]",
+                    'harness = "claude"',
+                    'home = "default"',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cli_env = dict(h.environment)
+        cli_env["DLGT_CONFIG"] = str(config_path)
+        cli_env["CODEX_HOME"] = str(h.root / "inherited-codex")
+        cli_env["CLAUDE_CONFIG_DIR"] = str(h.root / "inherited-claude")
+        cli_env["CLAUDECODE"] = "1"
+        cli_env["CLAUDE_CODE_SESSION_ID"] = "parent-session"
+
+        def run_cli(*args: str, env_override: dict[str, str] | None = None) -> dict:
+            env = dict(cli_env)
+            if env_override is not None:
+                env.update(env_override)
+            completed = subprocess.run(
+                [str(BIN), *args],
+                cwd=h.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, f"{args}: {completed.stdout}\n{completed.stderr}")
+            return json.loads(completed.stdout)
+
+        expected_codex_home = str(h.home / ".codex-pfn")
+        created = run_cli(
+            "new",
+            "--title",
+            "pfn codex",
+            "--profile",
+            "codex-pfn",
+            "--request-id",
+            "home-codex-1",
+            "--",
+            "hello",
+        )
+        codex_id = created["session"]["id"]
+        self.assertEqual(created["session"].get("home"), expected_codex_home)
+        self.assertTrue((h.home / ".codex-pfn" / "config.toml").exists())
+        self.assertFalse((h.root / "inherited-codex" / "config.toml").exists())
+
+        shown = run_cli("show", codex_id)
+        self.assertEqual(
+            shown.get("resume_command"),
+            f"CODEX_HOME={expected_codex_home} codex resume {codex_id.removeprefix('codex:')}",
+        )
+        h.wait_state(codex_id, "idle")
+
+        # Restart from a clean shell without CODEX_HOME; Session retains its custom home.
+        clean_shell = dict(h.environment)
+        clean_shell.pop("CODEX_HOME", None)
+        clean_shell["DLGT_CONFIG"] = str(config_path)
+        restarted = subprocess.run(
+            [str(BIN), "restart", codex_id],
+            cwd=h.root,
+            env=clean_shell,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
+        restarted_json = json.loads(restarted.stdout)
+        self.assertEqual(restarted_json["session"].get("home"), expected_codex_home)
+
+        # Stop and resume without --profile; retained Session still keeps its custom home.
+        run_cli("stop", codex_id)
+        resumed = subprocess.run(
+            [str(BIN), "send", codex_id, "--resume", "--request-id", "home-codex-2", "--", "again"],
+            cwd=h.root,
+            env=clean_shell,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        resumed_json = json.loads(resumed.stdout)
+        self.assertEqual(resumed_json["session"].get("home"), expected_codex_home)
+
+        # `home = "default"` unsets inherited CLAUDE_CONFIG_DIR and uses HOME/.claude.json.
+        claude_created = run_cli(
+            "new",
+            "--title",
+            "personal claude",
+            "--profile",
+            "claude-personal",
+            "--request-id",
+            "home-claude-1",
+            "--",
+            "hello",
+        )
+        claude_id = claude_created["session"]["id"]
+        self.assertNotIn("home", claude_created["session"])
+        self.assertTrue((h.home / ".claude.json").exists())
+        self.assertFalse((h.root / "inherited-claude" / ".claude.json").exists())
+        claude_shown = run_cli("show", claude_id)
+        self.assertEqual(
+            claude_shown.get("resume_command"),
+            f"claude --resume {claude_id.removeprefix('claude:')}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

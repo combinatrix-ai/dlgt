@@ -158,6 +158,10 @@ pub struct HarnessSpec {
     /// Argv of the agent's own resume command; `{id}` is the ACP sessionId.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Vec<String>>,
+    /// Environment variable that selects this Harness's home directory
+    /// (used by `home` / `--home` and `resume_command`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_env: Option<String>,
 }
 
 impl HarnessSpec {
@@ -335,6 +339,9 @@ pub struct SessionRecord {
     pub auth: Option<Auth>,
     /// Credential-related environment variable names received at launch.
     pub auth_env: Vec<String>,
+    /// Resolved provider home directory when configured via `home` / `--home`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
     /// How to run this Session's ACP Harness, retained for restart.
     pub harness_spec: Option<HarnessSpec>,
     /// ACP agent identity, when supplied by initialize.
