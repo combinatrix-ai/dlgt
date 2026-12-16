@@ -5,6 +5,7 @@ mod cursor;
 mod daemon;
 mod doctor;
 mod error;
+mod fetch;
 mod lifecycle;
 mod messages;
 mod paths;
@@ -13,6 +14,7 @@ mod provider;
 mod providers;
 mod reaper;
 mod requests;
+mod server;
 mod skill;
 mod state;
 mod update;
@@ -145,7 +147,7 @@ fn command_server(args: &[String]) -> Result<()> {
     }
     let parsed = Args::parse("server", args, &["--foreground", "--daemon-child"], &[])?;
     parsed.no_positionals()?;
-    daemon::run()
+    server::run()
 }
 
 fn command_new(args: &[String]) -> Result<()> {
