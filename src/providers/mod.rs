@@ -96,14 +96,6 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn pid(&self) -> u32 {
-        match self {
-            Self::Codex { control, .. } => control.pid(),
-            Self::Claude { process, .. } => process.pid(),
-            Self::Acp { control, .. } => control.pid(),
-        }
-    }
-
     pub(crate) fn stop(&self) {
         match self {
             Self::Codex { control, .. } => control.stop(),

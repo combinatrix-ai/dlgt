@@ -34,7 +34,7 @@ impl Store {
         let session_id = session
             .and_then(|key| state.sessions.get(&key))
             .filter(|session| session.published)
-            .map(|session| session.record.id.clone());
+            .map(|session| session.meta.id.clone());
         let turn = turn_id.and_then(|id| state.turns.get(id));
         let execution_seq = turn.map(|turn| turn.execution_seq);
         let result_status = turn
@@ -190,7 +190,7 @@ impl Store {
         let mut state = self.state.borrow_mut();
         let key = state.ids.current(key);
         let session = state.sessions.get(&key)?;
-        let turn_id = session.record.active_turn_id.clone();
+        let turn_id = session.active_turn_id().map(str::to_owned);
         let refuses = body.refuses();
         let execution_seq = turn_id.and_then(|id| {
             let turn = state.turns.get_mut(&id)?;

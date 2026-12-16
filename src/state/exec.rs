@@ -65,7 +65,7 @@ impl Store {
                 completed_at_ms: None,
                 usage: None,
             };
-            (turn, session.record.id.clone())
+            (turn, session.meta.id.clone())
         };
         // The turn must exist before the transition records its events.
         self.state
@@ -437,8 +437,8 @@ impl Store {
             return false;
         };
         if session.lifecycle.generation() != runtime_generation
-            || session.record.state != SessionState::Busy
-            || session.record.active_turn_id.as_deref() != Some(turn_id)
+            || session.state() != SessionState::Busy
+            || session.active_turn_id() != Some(turn_id)
             || !state
                 .turns
                 .get(turn_id)
@@ -482,16 +482,14 @@ impl Store {
             return false;
         };
         let session_generation = session.lifecycle.generation();
-        let session_state = session.record.state;
-        let active_turn_id = session.record.active_turn_id.clone();
+        let execution_is_active = session.state() == SessionState::Busy
+            && session.active_turn_id() == Some(attempt.turn_id.as_str());
         let owned_attempt = attempt.session == key
             && attempt.runtime_generation == runtime_generation
             && state.turns.get(&attempt.turn_id).is_some_and(|turn| {
                 turn.execution_seq == attempt.execution_seq && (delivered || turn.state.is_active())
             });
         let session_owns_generation = session_generation == runtime_generation;
-        let execution_is_active = session_state == SessionState::Busy
-            && active_turn_id.as_deref() == Some(attempt.turn_id.as_str());
         state.steer_attempts.remove(attempt_id);
         if !owned_attempt || !session_owns_generation || !delivered && !execution_is_active {
             return false;
@@ -519,14 +517,14 @@ impl Store {
             state.steer_attempts.remove(attempt_id);
             return false;
         };
-        let session_generation = session.lifecycle.generation();
-        let active_turn_id = session.record.active_turn_id.clone();
-        let session_state = session.record.state;
         let owns_generation = attempt.session == key
             && attempt.runtime_generation == runtime_generation
-            && attempt.runtime_generation == session_generation
-            && active_turn_id.as_deref() == Some(attempt.turn_id.as_str())
-            && matches!(session_state, SessionState::Busy | SessionState::Quiescing)
+            && attempt.runtime_generation == session.lifecycle.generation()
+            && session.active_turn_id() == Some(attempt.turn_id.as_str())
+            && matches!(
+                session.state(),
+                SessionState::Busy | SessionState::Quiescing
+            )
             && state
                 .turns
                 .get(&attempt.turn_id)

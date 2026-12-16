@@ -468,7 +468,7 @@ pub(crate) mod tests {
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
         let key = store.key(&session_id);
-        assert!(store.set_session_running(key, Some(42)));
+        assert!(store.set_session_running(key));
         assert!(store.set_session_state(key, SessionState::Idle));
         store
     }

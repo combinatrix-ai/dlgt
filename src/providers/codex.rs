@@ -207,10 +207,6 @@ impl CodexConnection {
         self.notify("initialized", json!({}))
     }
 
-    pub const fn pid(&self) -> u32 {
-        self.pid
-    }
-
     pub fn stderr_tail(&self) -> String {
         self.stderr_tail
             .lock()

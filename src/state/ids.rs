@@ -79,7 +79,7 @@ impl MemoryState {
         let key = self.ids.get(id)?;
         self.sessions
             .get(&key)
-            .filter(|session| session.record.id == id)
+            .filter(|session| session.meta.id == id)
             .map(|session| (key, session))
     }
 
@@ -120,17 +120,17 @@ impl Store {
         if session.lifecycle.generation() != generation || !bindable {
             return Err(BindError::Stale(format!(
                 "Session {} was replaced or ended before its provider ID rotated",
-                session.record.id
+                session.meta.id
             )));
         }
-        if session.record.id == id {
+        if session.meta.id == id {
             if let Some(session) = state.sessions.get_mut(&key) {
                 session.published = true;
             }
             return Ok(key);
         }
         let unpublished = !session.published;
-        let previous_id = session.record.id.clone();
+        let previous_id = session.meta.id.clone();
         if state
             .provider_reservations
             .get(id)
@@ -144,7 +144,7 @@ impl Store {
             Some(named) if named != key => match state.holder(id) {
                 Some((retained, holder))
                     if unpublished
-                        && holder.record.state.is_terminal()
+                        && holder.state().is_terminal()
                         && state.provider_reservations.get(id) == Some(&key) =>
                 {
                     Some(retained)
@@ -165,9 +165,9 @@ impl Store {
             }
             state.ids.ids.insert(id.to_owned(), key);
             if let Some(session) = state.sessions.get_mut(&key) {
-                id.clone_into(&mut session.record.id);
+                id.clone_into(&mut session.meta.id);
                 session.published = true;
-                session.record.updated_at_ms = now_ms();
+                session.meta.updated_at_ms = now_ms();
             }
             return Ok(key);
         };
@@ -178,13 +178,10 @@ impl Store {
             return Err(BindError::Stale("session not found".to_owned()));
         };
         state.ids.ids.remove(&previous_id);
-        id.clone_into(&mut launch.record.id);
+        id.clone_into(&mut launch.meta.id);
         launch.published = true;
-        launch.record.created_at_ms = launch
-            .record
-            .created_at_ms
-            .min(previous.record.created_at_ms);
-        launch.record.updated_at_ms = now_ms();
+        launch.meta.created_at_ms = launch.meta.created_at_ms.min(previous.meta.created_at_ms);
+        launch.meta.updated_at_ms = now_ms();
         state.sessions.insert(retained, launch);
         if let Some(launched) = state.messages.remove(&key) {
             state.messages.entry(retained).or_default().absorb(launched);
@@ -216,7 +213,7 @@ impl Store {
         if state.provider_reservations.contains_key(provider_ref)
             || state
                 .holder(provider_ref)
-                .is_some_and(|(_, session)| !session.record.state.is_terminal())
+                .is_some_and(|(_, session)| !session.state().is_terminal())
         {
             return false;
         }
@@ -249,10 +246,10 @@ impl Store {
             .iter()
             .filter(|(_, session)| {
                 session.published
-                    && session.record.alias == selector
-                    && !session.record.state.is_terminal()
+                    && session.meta.alias == selector
+                    && !session.state().is_terminal()
             })
-            .max_by_key(|(_, session)| session.record.created_at_ms)
+            .max_by_key(|(_, session)| session.meta.created_at_ms)
             .map(|(&key, _)| key)
     }
 
@@ -261,7 +258,7 @@ impl Store {
         state
             .sessions
             .get(&state.ids.current(key))
-            .map(|session| session.record.clone())
+            .map(StoredSession::record)
     }
 
     #[cfg(test)]
@@ -282,7 +279,7 @@ impl Store {
             .borrow()
             .sessions
             .iter()
-            .map(|(&key, session)| (key, session.record.clone()))
+            .map(|(&key, session)| (key, session.record()))
             .collect::<Vec<_>>();
         sessions.sort_by_key(|(_, session)| std::cmp::Reverse(session.created_at_ms));
         sessions

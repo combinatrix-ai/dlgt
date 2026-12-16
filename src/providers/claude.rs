@@ -179,10 +179,6 @@ impl ClaudeProcess {
         }))
     }
 
-    pub const fn pid(&self) -> u32 {
-        self.pid
-    }
-
     pub fn stderr_tail(&self) -> String {
         self.stderr_tail
             .lock()
@@ -1025,7 +1021,7 @@ mod tests {
                 approvals,
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-        assert!(store.set_session_running(store.key(SESSION), Some(42)));
+        assert!(store.set_session_running(store.key(SESSION)));
         assert!(store.set_session_state(store.key(SESSION), SessionState::Idle));
         store
             .insert_turn("turn_1", store.key(SESSION), "prompt")

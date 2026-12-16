@@ -12,12 +12,11 @@ use serde_json::{Value, json};
 
 use crate::cursor::CursorTable;
 use crate::error::fail;
-use crate::lifecycle::{
-    Effect, Event, Generation, Lifecycle, Outcome as RunOutcome, Phase, Refusal,
-};
+use crate::lifecycle::{Effect, Event, Generation, Lifecycle, Outcome as RunOutcome, Refusal};
 use crate::messages::MessageLog;
 use crate::protocol::{
-    Approvals, ApprovalsMode, Auth, EventRecord, SessionRecord, SessionState, TurnRecord, TurnState,
+    Approvals, ApprovalsMode, Auth, EventRecord, SessionMeta, SessionRecord, SessionState,
+    TurnRecord, TurnState,
 };
 use crate::requests::RequestTable;
 use ids::IdIndex;
@@ -73,19 +72,39 @@ impl MemoryState {
 }
 
 struct StoredSession {
-    record: SessionRecord,
+    meta: SessionMeta,
     /// Whether this Session has bound a provider-qualified public ID.
     /// Unpublished launches carry temporary `internal:` IDs that are never
     /// shown publicly or resolved by alias, even if a configured ACP harness
     /// happens to be named `internal`.
     published: bool,
-    /// The authority for this Session's phase and owning provider
-    /// generation; `record.state` and `record.active_turn_id` mirror it.
+    /// The authority for this Session's phase, active execution, and owning
+    /// provider generation.
     lifecycle: Lifecycle,
     /// When the provider last emitted any event.
     last_provider_event_ms: Option<i64>,
     /// Diagnostics retained when the Session failed before it became ready.
     launch_failure: Option<Value>,
+}
+
+impl StoredSession {
+    fn record(&self) -> SessionRecord {
+        SessionRecord {
+            meta: self.meta.clone(),
+            state: self.state(),
+            active_turn_id: self.active_turn_id().map(str::to_owned),
+        }
+    }
+
+    const fn state(&self) -> SessionState {
+        self.lifecycle.public_state()
+    }
+
+    fn active_turn_id(&self) -> Option<&str> {
+        self.lifecycle
+            .active()
+            .map(|execution| execution.turn_id.as_str())
+    }
 }
 
 #[derive(Clone)]
@@ -126,9 +145,11 @@ impl Store {
 
     pub fn insert_session(&self, session: &NewSession<'_>) -> Result<SessionKey> {
         let mut state = self.state.borrow_mut();
-        if state.sessions.values().any(|existing| {
-            existing.record.alias == session.alias && !existing.record.state.is_terminal()
-        }) {
+        if state
+            .sessions
+            .values()
+            .any(|existing| existing.meta.alias == session.alias && !existing.state().is_terminal())
+        {
             fail!(AliasInUse, "active session alias already exists");
         }
         let key = state.issue_key(session.id)?;
@@ -136,13 +157,12 @@ impl Store {
         state.sessions.insert(
             key,
             StoredSession {
-                record: SessionRecord {
+                meta: SessionMeta {
                     id: session.id.to_owned(),
                     alias: session.alias.to_owned(),
                     title: session.title.to_owned(),
                     agent: session.agent.to_owned(),
                     cwd: session.cwd.to_owned(),
-                    state: SessionState::Starting,
                     model: session.model.map(str::to_owned),
                     effort: session.effort.map(str::to_owned),
                     harness_options: session.harness_options.to_vec(),
@@ -153,8 +173,6 @@ impl Store {
                     harness_spec: None,
                     agent_info: None,
                     resolved_model: None,
-                    active_turn_id: None,
-                    pid: None,
                     created_at_ms: now,
                     updated_at_ms: now,
                 },
@@ -168,17 +186,9 @@ impl Store {
     }
 
     /// The provider process for `generation` exists.
-    pub fn spawned(&self, key: SessionKey, generation: Generation, pid: Option<u32>) -> bool {
-        if self
-            .transition(key, generation, &Event::Spawned, None)
-            .is_err()
-        {
-            return false;
-        }
-        if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.pid = pid;
-        }
-        true
+    pub fn spawned(&self, key: SessionKey, generation: Generation) -> bool {
+        self.transition(key, generation, &Event::Spawned, None)
+            .is_ok()
     }
 
     /// The provider process for `generation` is ready for prompts.
@@ -244,9 +254,9 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn set_session_running(&self, key: SessionKey, pid: Option<u32>) -> bool {
+    pub fn set_session_running(&self, key: SessionKey) -> bool {
         let generation = self.runtime_generation(key).unwrap_or_default();
-        self.spawned(key, generation, pid)
+        self.spawned(key, generation)
     }
 
     /// Test shorthand for the transitions the old state setter covered.
@@ -292,18 +302,7 @@ impl Store {
                 return Err(Refusal::Stale);
             };
             let effects = session.lifecycle.apply(generation, event)?;
-            session.record.state = session.lifecycle.public_state();
-            session.record.active_turn_id = session
-                .lifecycle
-                .active()
-                .map(|execution| execution.turn_id.clone());
-            if matches!(
-                session.lifecycle.phase(),
-                Phase::Stopped | Phase::Failed | Phase::Starting { spawned: false }
-            ) {
-                session.record.pid = None;
-            }
-            session.record.updated_at_ms = now_ms();
+            session.meta.updated_at_ms = now_ms();
             let mut records = Vec::new();
             for effect in effects {
                 match effect {
@@ -374,15 +373,15 @@ impl Store {
             let Some(session) = state
                 .sessions
                 .get(&key)
-                .filter(|session| session.record.id == expected_id)
+                .filter(|session| session.meta.id == expected_id)
             else {
                 return Ok(false);
             };
-            let alias = &session.record.alias;
+            let alias = &session.meta.alias;
             if state.sessions.iter().any(|(candidate_key, candidate)| {
                 *candidate_key != key
-                    && candidate.record.alias == *alias
-                    && !candidate.record.state.is_terminal()
+                    && candidate.meta.alias == *alias
+                    && !candidate.state().is_terminal()
             }) {
                 fail!(AliasInUse, "active session alias already exists");
             }
@@ -442,13 +441,13 @@ impl Store {
         let Some(session) = state.session_mut(key) else {
             return false;
         };
-        let approvals = &mut session.record.approvals;
+        let approvals = &mut session.meta.approvals;
         if approvals.effective == effective {
             return false;
         }
         approvals.effective = effective;
         approvals.reason = (effective != approvals.requested).then(|| reason.to_owned());
-        session.record.updated_at_ms = now_ms();
+        session.meta.updated_at_ms = now_ms();
         true
     }
 
@@ -458,45 +457,45 @@ impl Store {
         let Some(session) = state.session_mut(key) else {
             return false;
         };
-        let changed = session.record.auth != Some(auth);
-        session.record.auth = Some(auth);
+        let changed = session.meta.auth != Some(auth);
+        session.meta.auth = Some(auth);
         changed
     }
 
     pub fn set_auth_env(&self, key: SessionKey, names: Vec<String>) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.auth_env = names;
+            session.meta.auth_env = names;
         }
     }
 
     pub fn set_home(&self, key: SessionKey, home: Option<String>) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.home = home;
+            session.meta.home = home;
         }
     }
 
     pub fn set_harness_spec(&self, key: SessionKey, spec: Option<crate::protocol::HarnessSpec>) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.harness_spec = spec;
+            session.meta.harness_spec = spec;
         }
     }
 
     pub fn set_agent_info(&self, key: SessionKey, info: Option<Value>) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.agent_info = info;
+            session.meta.agent_info = info;
         }
     }
 
     pub fn set_resolved_model(&self, key: SessionKey, model: &str) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.resolved_model = Some(model.to_owned());
+            session.meta.resolved_model = Some(model.to_owned());
         }
     }
 
     /// Replace the launch selection a restart or resume reuses.
     pub fn set_requested_approvals(&self, key: SessionKey, requested: ApprovalsMode) {
         if let Some(session) = self.state.borrow_mut().session_mut(key) {
-            session.record.approvals = Approvals::new(requested);
+            session.meta.approvals = Approvals::new(requested);
         }
     }
 

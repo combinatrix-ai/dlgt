@@ -88,11 +88,8 @@ impl Store {
             return false;
         };
         if session.lifecycle.generation() != runtime_generation
-            || !matches!(
-                session.record.state,
-                SessionState::Busy | SessionState::Blocked
-            )
-            || session.record.active_turn_id.as_deref() != Some(turn_id)
+            || !matches!(session.state(), SessionState::Busy | SessionState::Blocked)
+            || session.active_turn_id() != Some(turn_id)
         {
             return false;
         }

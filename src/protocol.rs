@@ -324,14 +324,32 @@ impl Response {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A Session as a caller reads it: its metadata, plus the state and active
+/// execution its lifecycle derives at the moment of the read.
+#[derive(Debug, Clone)]
 pub struct SessionRecord {
+    pub meta: SessionMeta,
+    pub state: SessionState,
+    pub active_turn_id: Option<String>,
+}
+
+impl std::ops::Deref for SessionRecord {
+    type Target = SessionMeta;
+
+    fn deref(&self) -> &SessionMeta {
+        &self.meta
+    }
+}
+
+/// What a Session was launched with and what its provider reported about
+/// itself. Nothing here is derived from the lifecycle.
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
     pub id: String,
     pub alias: String,
     pub title: String,
     pub agent: String,
     pub cwd: String,
-    pub state: SessionState,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub harness_options: Vec<String>,
@@ -341,7 +359,6 @@ pub struct SessionRecord {
     /// Credential-related environment variable names received at launch.
     pub auth_env: Vec<String>,
     /// Resolved provider home directory when configured via `home` / `--home`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
     /// How to run this Session's ACP Harness, retained for restart.
     pub harness_spec: Option<HarnessSpec>,
@@ -349,8 +366,6 @@ pub struct SessionRecord {
     pub agent_info: Option<Value>,
     /// Model the provider resolved the launch selection to.
     pub resolved_model: Option<String>,
-    pub active_turn_id: Option<String>,
-    pub pid: Option<u32>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

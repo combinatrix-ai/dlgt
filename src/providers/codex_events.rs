@@ -612,7 +612,7 @@ mod tests {
                 approvals: ApprovalsMode::Ask,
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-        assert!(store.set_session_running(store.key("codex:thread-1"), Some(42)));
+        assert!(store.set_session_running(store.key("codex:thread-1")));
         assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Idle));
         store
     }

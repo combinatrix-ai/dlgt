@@ -354,7 +354,7 @@ impl Daemon {
         // one step under the store lock (store, then runtime map), so a
         // launch that a restart replaced never displaces the replacement.
         let store = self.lock_store()?;
-        if !store.spawned(key, generation, Some(runtime.pid())) {
+        if !store.spawned(key, generation) {
             store.fail_session(
                 key,
                 generation,

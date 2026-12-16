@@ -20,14 +20,14 @@ fn ready_store() -> Store {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    assert!(store.set_session_running(store.key("codex:thread-1"), Some(42)));
+    assert!(store.set_session_running(store.key("codex:thread-1")));
     assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Idle));
     store
 }
 
 fn mark_ready(store: &Store, selector: &str) {
     let key = store.key(selector);
-    assert!(store.set_session_running(key, Some(42)));
+    assert!(store.set_session_running(key));
     assert!(store.set_session_state(key, SessionState::Idle));
 }
 
@@ -393,7 +393,7 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
     // What a provider callback captures when its process starts.
     let key = store.key("claude:first");
     let first = store.runtime_generation(key).unwrap_or_default();
-    let id = |store: &Store| store.session(key).map(|session| session.id);
+    let id = |store: &Store| store.session(key).map(|session| session.meta.id);
 
     let rotated = store
         .bind_session_id(key, first, "claude:second")
@@ -869,7 +869,7 @@ fn claude_cannot_claim_a_turn_before_session_start() {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-    assert!(store.set_session_running(store.key("claude:session"), Some(42)));
+    assert!(store.set_session_running(store.key("claude:session")));
 
     assert!(
         store
@@ -1038,7 +1038,7 @@ fn provider_qualified_lookup_and_reservation_are_agent_scoped() {
     assert_eq!(
         store
             .get_session("codex:shared-id")
-            .map(|session| session.id),
+            .map(|session| session.meta.id),
         Some("codex:shared-id".to_owned())
     );
     let launch = store
@@ -1221,7 +1221,10 @@ fn an_id_a_session_rotated_away_from_never_names_another_session() {
     );
     assert_eq!(store.resolve("claude:A"), Some(first));
     assert_eq!(
-        store.session(other).map(|session| session.id).as_deref(),
+        store
+            .session(other)
+            .map(|session| session.meta.id)
+            .as_deref(),
         Some("claude:C")
     );
     assert_eq!(
@@ -1266,7 +1269,10 @@ fn an_ended_session_never_binds_a_late_rotation() {
         "a stopped Session took a rotation from its ended generation"
     );
     assert_eq!(
-        store.session(retained).map(|session| session.id).as_deref(),
+        store
+            .session(retained)
+            .map(|session| session.meta.id)
+            .as_deref(),
         Some("claude:A")
     );
     assert_eq!(store.resolve("claude:B"), None);
@@ -1322,7 +1328,7 @@ fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
         "an old generation rotated a Session while it was restarting"
     );
     assert_eq!(
-        store.session(key).map(|session| session.id).as_deref(),
+        store.session(key).map(|session| session.meta.id).as_deref(),
         Some("claude:A")
     );
     assert_eq!(store.resolve("claude:B"), None);
@@ -1602,6 +1608,7 @@ fn the_effective_approvals_mode_reports_why_it_differs() {
     let approvals = store
         .get_session("codex:thread-1")
         .unwrap_or_else(|| panic!("session missing"))
+        .meta
         .approvals;
     assert_eq!(approvals.requested, ApprovalsMode::Auto);
     assert_eq!(approvals.effective, ApprovalsMode::Ask);
