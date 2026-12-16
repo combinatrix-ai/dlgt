@@ -1,9 +1,5 @@
-mod acp;
-mod claude;
 mod claude_models;
 mod client;
-mod codex;
-mod codex_events;
 mod config;
 mod cursor;
 mod daemon;
@@ -14,6 +10,7 @@ mod messages;
 mod paths;
 mod protocol;
 mod provider;
+mod providers;
 mod reaper;
 mod requests;
 mod skill;

@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::claude::{brief, input_summary};
-use crate::codex::final_agent_message_text;
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{SessionRecord, SessionState, TurnState};
+use crate::providers::claude::{brief, input_summary};
+use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
 use crate::state::Store;
 

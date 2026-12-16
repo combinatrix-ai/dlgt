@@ -18,10 +18,6 @@ use crate::error::{Code, WithCode, coded, fail};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::acp::{self, AcpConnection};
-use crate::claude::{self, ClaudeProcess, ClaudeTurns};
-use crate::codex::CodexConnection;
-use crate::codex_events::{self, CodexItems};
 use crate::config;
 use crate::cursor;
 use crate::lifecycle::Phase;
@@ -35,6 +31,10 @@ use crate::provider::{
     Agent, LaunchOptions, claude_command, claude_session_marker, codex_discovery_args,
     codex_session_args, codex_thread_params, prepare_workspace, provider_display_name,
 };
+use crate::providers::acp::{self, AcpConnection};
+use crate::providers::claude::{self, ClaudeProcess, ClaudeTurns};
+use crate::providers::codex::CodexConnection;
+use crate::providers::codex_events::{self, CodexItems};
 use crate::reaper::Reaper;
 use crate::requests::{
     Answer, AnswerClaim, Outcome, PUBLISHED_REQUEST_LIMIT, ProviderRequest, RequestDraft,
