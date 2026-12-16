@@ -12,7 +12,7 @@ use crate::protocol::{SessionRecord, SessionState, TurnState};
 use crate::providers::claude::{brief, input_summary};
 use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 /// What dlgt remembers about thread items, so a later approval request or
 /// completion can say which tool it is about.
@@ -238,9 +238,9 @@ fn review_action(action: &Value) -> (&'static str, String) {
     }
 }
 
-fn notice(store: &Store, session_id: &str, text: Option<&Value>) {
+fn notice(store: &Store, key: SessionKey, text: Option<&Value>) {
     if let Some(text) = text.and_then(Value::as_str).filter(|text| !text.is_empty()) {
-        store.append_message(session_id, MessageBody::notice(text));
+        store.append_message(key, MessageBody::notice(text));
     }
 }
 
@@ -248,7 +248,7 @@ fn notice(store: &Store, session_id: &str, text: Option<&Value>) {
 #[allow(clippy::too_many_lines)]
 pub fn apply_notification(
     store: &mut Store,
-    session_id: &str,
+    key: SessionKey,
     items: &mut CodexItems,
     message: &Value,
 ) -> Result<bool> {
@@ -258,16 +258,16 @@ pub fn apply_notification(
         .context("Codex notification has no method")?;
     let params = message.get("params").unwrap_or(&Value::Null);
     let session = store
-        .get_session(session_id)
+        .session(key)
         .context("session disappeared while handling Codex notification")?;
-    store.touch_provider(session_id);
+    store.touch_provider(key);
     match method {
         "thread/started" => {
             let _thread_id = params
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
                 .context("Codex thread/started had no thread id")?;
-            store.record_event(Some(session_id), None, "provider.thread_started");
+            store.record_event(Some(key), None, "provider.thread_started");
         }
         "turn/started" => {
             if !codex_thread_matches(&session, params)? {
@@ -278,7 +278,7 @@ pub fn apply_notification(
                 .and_then(Value::as_str)
                 .context("Codex turn/started had no turn id")?;
             let current = store
-                .get_session(session_id)
+                .session(key)
                 .context("session disappeared while starting Codex turn")?;
             if let Some(turn_id) = current.active_turn_id {
                 // An execution dlgt submitted takes its provider turn ID from
@@ -291,7 +291,7 @@ pub fn apply_notification(
                     store.mark_turn_started(&turn_id, None);
                 } else {
                     store.record_event(
-                        Some(session_id),
+                        Some(key),
                         Some(&turn_id),
                         "provider.turn_started_unmatched",
                     );
@@ -304,9 +304,9 @@ pub fn apply_notification(
                 let turn_id = format!("turn_{}", Uuid::new_v4().simple());
                 let prompt = codex_turn_prompt(params);
                 let generation = store
-                    .runtime_generation(session_id)
+                    .runtime_generation(key)
                     .context("session disappeared while starting Codex turn")?;
-                store.submit_turn(&turn_id, session_id, generation, &prompt, true)?;
+                store.submit_turn(&turn_id, key, generation, &prompt, true)?;
                 turn_id
             };
             store.mark_turn_started(&turn_id, Some(provider_turn_id));
@@ -316,17 +316,17 @@ pub fn apply_notification(
                 return Ok(true);
             }
             let provider_turn_id = params.get("turnId").and_then(Value::as_str);
-            let turn_id = local_turn_for_provider(store, session_id, provider_turn_id)?;
+            let turn_id = local_turn_for_provider(store, key, provider_turn_id)?;
             let will_retry = params
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if will_retry {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(1);
-                store.record_provider_retry_event(Some(session_id), turn_id.as_deref(), attempt);
+                store.record_provider_retry_event(Some(key), turn_id.as_deref(), attempt);
             } else {
-                store.record_event(Some(session_id), turn_id.as_deref(), "provider.error");
-                notice(store, session_id, params.pointer("/error/message"));
+                store.record_event(Some(key), turn_id.as_deref(), "provider.error");
+                notice(store, key, params.pointer("/error/message"));
             }
         }
         "turn/completed" => {
@@ -347,9 +347,8 @@ pub fn apply_notification(
                 "interrupted" => TurnState::Interrupted,
                 _ => bail!("invalid Codex terminal turn status {status:?}"),
             };
-            let Some(turn_id) = local_turn_for_provider(store, session_id, Some(provider_turn_id))?
-            else {
-                store.record_event(Some(session_id), None, "provider.completion_unmatched");
+            let Some(turn_id) = local_turn_for_provider(store, key, Some(provider_turn_id))? else {
+                store.record_event(Some(key), None, "provider.completion_unmatched");
                 return Ok(true);
             };
             let final_message = codex_final_message(params);
@@ -370,11 +369,7 @@ pub fn apply_notification(
                     .get_turn(&turn_id)
                     .is_some_and(|turn| turn.state == TurnState::Canceled);
             if !settled {
-                store.record_event(
-                    Some(session_id),
-                    Some(&turn_id),
-                    "provider.completion_unmatched",
-                );
+                store.record_event(Some(key), Some(&turn_id), "provider.completion_unmatched");
             }
         }
         "item/started" | "item/completed" => {
@@ -382,12 +377,12 @@ pub fn apply_notification(
                 && let Some(item) = params.get("item")
                 && let Some(body) = items.message(method == "item/completed", item)
             {
-                match owning_execution(store, session_id, params) {
+                match owning_execution(store, key, params) {
                     Owner::Session => {
-                        store.append_message(session_id, body);
+                        store.append_message(key, body);
                     }
                     Owner::Execution(seq) => {
-                        store.append_execution_message(session_id, Some(seq), body);
+                        store.append_execution_message(key, Some(seq), body);
                     }
                     Owner::Unbound => {}
                 }
@@ -404,7 +399,7 @@ pub fn apply_notification(
                 Some("aborted") => Decision::Aborted,
                 _ => return Ok(true),
             };
-            let execution = match owning_execution(store, session_id, params) {
+            let execution = match owning_execution(store, key, params) {
                 Owner::Session => None,
                 Owner::Execution(seq) => Some(seq),
                 Owner::Unbound => return Ok(true),
@@ -412,7 +407,7 @@ pub fn apply_notification(
             let action = params.get("action").unwrap_or(&Value::Null);
             let (tool, summary) = review_action(action);
             store.append_execution_message(
-                session_id,
+                key,
                 execution,
                 MessageBody::approval(
                     decision,
@@ -433,24 +428,24 @@ pub fn apply_notification(
             }
             if !draft.fits_minimum_request_budget() {
                 store.append_message(
-                    session_id,
+                    key,
                     MessageBody::notice(
                         "Codex form was declined because its exact schema exceeds dlgt's Request size limit",
                     ),
                 );
                 return Ok(false);
             }
-            return Ok(store.open_request(session_id, draft).is_some());
+            return Ok(store.open_request(key, draft).is_some());
         }
         "serverRequest/resolved" => {
             if let Some(id) = params.get("requestId") {
-                store.cancel_requests(session_id, Some(&id.to_string()));
+                store.cancel_requests(key, Some(&id.to_string()));
             }
         }
         "dlgt/server/unsupported" => {
             let method = params.get("method").and_then(Value::as_str).unwrap_or("?");
             store.append_message(
-                session_id,
+                key,
                 MessageBody::notice(&format!(
                     "Codex sent a server request dlgt cannot answer ({method}); it was refused"
                 )),
@@ -459,13 +454,13 @@ pub fn apply_notification(
         "warning" | "guardianWarning" | "configWarning" => {
             notice(
                 store,
-                session_id,
+                key,
                 params.get("message").or_else(|| params.get("summary")),
             );
         }
         "dlgt/protocol/error" => {
             store.record_event(
-                Some(session_id),
+                Some(key),
                 session.active_turn_id.as_deref(),
                 "provider.protocol_error",
             );
@@ -515,15 +510,15 @@ fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool>
 /// bound to that provider turn, the active one while its turn ID is still
 /// unknown, or none when it names a turn dlgt has not bound. `Some(None)`
 /// means the notification carries no turn and belongs to the Session.
-fn owning_execution(store: &Store, session_id: &str, params: &Value) -> Owner {
+fn owning_execution(store: &Store, key: SessionKey, params: &Value) -> Owner {
     let Some(provider_turn_id) = params.get("turnId").and_then(Value::as_str) else {
         return Owner::Session;
     };
-    if let Some(execution) = store.execution_for_provider_turn(session_id, provider_turn_id) {
+    if let Some(execution) = store.execution_for_provider_turn(key, provider_turn_id) {
         return Owner::Execution(execution);
     }
     store
-        .get_session(session_id)
+        .session(key)
         .and_then(|session| session.active_turn_id)
         .and_then(|turn_id| store.get_turn(&turn_id))
         .filter(|active| active.provider_turn_id.is_none())
@@ -540,13 +535,10 @@ enum Owner {
 
 fn local_turn_for_provider(
     store: &Store,
-    session_id: &str,
+    key: SessionKey,
     provider_turn_id: Option<&str>,
 ) -> Result<Option<String>> {
-    let Some(turn_id) = store
-        .get_session(session_id)
-        .and_then(|value| value.active_turn_id)
-    else {
+    let Some(turn_id) = store.session(key).and_then(|value| value.active_turn_id) else {
         return Ok(None);
     };
     let turn = store.get_turn(&turn_id).context("active turn not found")?;
@@ -620,23 +612,33 @@ mod tests {
                 approvals: ApprovalsMode::Ask,
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-        assert!(store.set_session_running("codex:thread-1", Some(42)));
-        assert!(store.set_session_state("codex:thread-1", SessionState::Idle));
+        assert!(store.set_session_running(store.key("codex:thread-1"), Some(42)));
+        assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Idle));
         store
     }
 
     fn apply_codex_notification(
         store: &mut Store,
-        session_id: &str,
+        selector: &str,
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        apply_notification(store, session_id, &mut CodexItems::default(), message).map(|_| ())
+        let key = store.key(selector);
+        apply_notification(store, key, &mut CodexItems::default(), message).map(|_| ())
+    }
+
+    fn apply(
+        store: &mut Store,
+        items: &mut CodexItems,
+        message: &serde_json::Value,
+    ) -> anyhow::Result<bool> {
+        let key = store.key("codex:thread-1");
+        apply_notification(store, key, items, message)
     }
 
     fn busy_store() -> (Store, CodexItems) {
         let store = ready_store("codex");
         store
-            .insert_turn("turn_1", "codex:thread-1", "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         // The turn/start response binds the provider turn, as CodexStart does.
         assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
@@ -644,11 +646,9 @@ mod tests {
     }
 
     fn messages(store: &Store) -> Vec<serde_json::Value> {
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key("codex:thread-1");
         store
-            .messages_after(&uid, 0, 64)
+            .messages_after(uid, 0, 64)
             .messages
             .iter()
             .map(|message| serde_json::to_value(message).unwrap_or_default())
@@ -683,9 +683,8 @@ mod tests {
                 json!({"type": "agentMessage", "id": "i3", "text": "Found one race."}),
             ),
         ] {
-            apply_notification(
+            apply(
                 &mut store,
-                "codex:thread-1",
                 &mut items,
                 &json!({"method": method, "params": {"threadId": "thread-1", "item": item}}),
             )
@@ -706,9 +705,8 @@ mod tests {
     #[test]
     fn an_approval_request_blocks_the_session_until_the_provider_resolves_it() {
         let (mut store, mut items) = busy_store();
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({
                 "method": "dlgt/server/request",
@@ -722,10 +720,8 @@ mod tests {
             }),
         )
         .unwrap_or_else(|error| panic!("failed to apply server request: {error}"));
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
-        let pending = store.pending_requests(&uid);
+        let uid = store.key("codex:thread-1");
+        let pending = store.pending_requests(uid);
         assert_eq!(pending.len(), 1);
         let public = pending[0].public();
         assert_eq!(public["id"], "r1");
@@ -736,15 +732,14 @@ mod tests {
         assert_eq!(public["reason"], "writes outside the workspace");
         assert_eq!(state(&store), Some(SessionState::Blocked));
 
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({"method": "serverRequest/resolved",
                     "params": {"threadId": "thread-1", "requestId": 7}}),
         )
         .unwrap_or_else(|error| panic!("failed to apply resolution: {error}"));
-        assert!(store.pending_requests(&uid).is_empty());
+        assert!(store.pending_requests(uid).is_empty());
         assert_eq!(
             state(&store),
             Some(SessionState::Busy),
@@ -762,7 +757,7 @@ mod tests {
                 "params": {"threadId": "thread-1", "turnId": "provider-turn", "command": "echo x"}}
         });
         assert!(
-            !apply_notification(&mut idle, "codex:thread-1", &mut items, &request)
+            !apply(&mut idle, &mut items, &request)
                 .unwrap_or_else(|error| panic!("failed to apply idle request: {error}"))
         );
 
@@ -770,12 +765,12 @@ mod tests {
         let mut stale = request.clone();
         stale["params"]["params"]["turnId"] = json!("other-turn");
         assert!(
-            !apply_notification(&mut busy, "codex:thread-1", &mut items, &stale)
+            !apply(&mut busy, &mut items, &stale)
                 .unwrap_or_else(|error| panic!("failed to apply stale request: {error}"))
         );
         assert!(busy.cancel_turn("turn_1").unwrap_or(false));
         assert!(
-            !apply_notification(&mut busy, "codex:thread-1", &mut items, &request)
+            !apply(&mut busy, &mut items, &request)
                 .unwrap_or_else(|error| panic!("failed to apply canceling request: {error}"))
         );
     }
@@ -783,9 +778,8 @@ mod tests {
     #[test]
     fn a_user_input_request_is_a_question_with_choices() {
         let (mut store, mut items) = busy_store();
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({
                 "method": "dlgt/server/request",
@@ -802,10 +796,8 @@ mod tests {
             }),
         )
         .unwrap_or_else(|error| panic!("failed to apply server request: {error}"));
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
-        let public = store.pending_requests(&uid)[0].public();
+        let uid = store.key("codex:thread-1");
+        let public = store.pending_requests(uid)[0].public();
         assert_eq!(public["kind"], "question");
         assert_eq!(public["summary"], "Red or blue?");
         assert_eq!(public["tool"], "request_user_input");
@@ -821,9 +813,8 @@ mod tests {
     #[test]
     fn mcp_elicitation_publishes_the_providers_schema_unchanged() {
         let (mut store, mut items) = busy_store();
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({
                 "method": "dlgt/server/request",
@@ -845,10 +836,8 @@ mod tests {
             }),
         )
         .unwrap_or_else(|error| panic!("failed to apply form request: {error}"));
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
-        let public = store.pending_requests(&uid)[0].public();
+        let uid = store.key("codex:thread-1");
+        let public = store.pending_requests(uid)[0].public();
         assert_eq!(
             public["schema"],
             json!({
@@ -882,14 +871,12 @@ mod tests {
             }
         });
 
-        let accepted = apply_notification(&mut store, "codex:thread-1", &mut items, &notification)
+        let accepted = apply(&mut store, &mut items, &notification)
             .unwrap_or_else(|error| panic!("failed to handle oversized form: {error}"));
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key("codex:thread-1");
 
         assert!(!accepted, "provider was told dlgt accepted a changed form");
-        assert!(store.pending_requests(&uid).is_empty());
+        assert!(store.pending_requests(uid).is_empty());
         assert!(messages(&store).iter().any(|message| {
             message["kind"] == "notice" && message.to_string().contains("form")
         }));
@@ -899,9 +886,8 @@ mod tests {
     fn an_auto_review_is_the_providers_decision_and_a_denial_is_counted() {
         let (mut store, mut items) = busy_store();
         for (status, risk) in [("approved", "low"), ("denied", "high")] {
-            apply_notification(
+            apply(
                 &mut store,
-                "codex:thread-1",
                 &mut items,
                 &json!({
                     "method": "item/autoApprovalReview/completed",
@@ -936,9 +922,8 @@ mod tests {
     #[test]
     fn notifications_from_another_turn_never_bind_to_or_land_in_the_active_execution() {
         let (mut store, mut items) = busy_store();
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({
                 "method": "turn/started",
@@ -953,9 +938,8 @@ mod tests {
                 .as_deref(),
             Some("provider-turn")
         );
-        apply_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
             &mut items,
             &json!({
                 "method": "item/autoApprovalReview/completed",
@@ -978,7 +962,7 @@ mod tests {
     fn a_start_notification_never_binds_a_turn_awaiting_its_start_response() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", "codex:thread-1", "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         apply_codex_notification(
             &mut store,
@@ -1001,7 +985,7 @@ mod tests {
     fn codex_retry_error_does_not_finish_before_authoritative_completion() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", "codex:thread-1", "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
         apply_codex_notification(
@@ -1050,10 +1034,8 @@ mod tests {
         assert_eq!(error["code"], "badRequest");
         assert_eq!(error["message"], "bad request");
         assert!(!error.to_string().contains("secret"));
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
-        let events = store.read_events(Some(&uid), 0);
+        let uid = store.key("codex:thread-1");
+        let events = store.read_events(Some(uid), 0);
         assert!(
             events
                 .iter()
@@ -1066,10 +1048,10 @@ mod tests {
     fn codex_terminal_event_quiesces_without_resurrecting_a_canceled_turn() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", "codex:thread-1", "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
-        store.set_session_state("codex:thread-1", SessionState::Busy);
+        store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
         assert!(
             store
                 .cancel_turn("turn_1")
@@ -1103,12 +1085,10 @@ mod tests {
             .unwrap_or_else(|| panic!("session missing"));
         assert_eq!(session.state, SessionState::Idle);
         assert!(session.active_turn_id.is_none());
-        let uid = store
-            .session_uid("codex:thread-1")
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key("codex:thread-1");
         assert!(
             store
-                .read_events(Some(&uid), 0)
+                .read_events(Some(uid), 0)
                 .iter()
                 .any(|event| event.kind == "provider.quiesced")
         );

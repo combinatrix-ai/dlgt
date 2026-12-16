@@ -23,7 +23,7 @@ use crate::protocol::{SessionRecord, TurnRecord};
 use crate::providers::AgentRuntime;
 use crate::reaper::Reaper;
 use crate::server::receipts::ReceiptLedger;
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 use crate::{paths, update};
 
 const EMPTY_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -354,17 +354,27 @@ pub(crate) struct Daemon {
     pub(crate) reaper: Arc<Reaper>,
 }
 
-pub(crate) type SessionMap = Arc<RwLock<HashMap<String, Arc<AgentRuntime>>>>;
+pub(crate) type SessionMap = Arc<RwLock<HashMap<SessionKey, Arc<AgentRuntime>>>>;
 
 impl Daemon {
     fn request_shutdown(&self) {
         signal_shutdown(&self.shutting_down, &self.update_shutdown);
     }
 
-    pub(crate) fn resolve_session(&self, selector: &str) -> Result<SessionRecord> {
-        self.lock_store()?
-            .get_session(selector)
+    pub(crate) fn resolve_session(&self, selector: &str) -> Result<(SessionKey, SessionRecord)> {
+        let store = self.lock_store()?;
+        store
+            .resolve(selector)
+            .and_then(|key| Some((key, store.session(key)?)))
             .with_context(|| format!("session not found: {selector}"))
+            .code(Code::NotFound)
+    }
+
+    /// The current record of a Session the caller already resolved.
+    pub(crate) fn session(&self, key: SessionKey) -> Result<SessionRecord> {
+        self.lock_store()?
+            .session(key)
+            .context("session not found")
             .code(Code::NotFound)
     }
 
@@ -375,28 +385,36 @@ impl Daemon {
             .code(Code::NotFound)
     }
 
-    pub(crate) fn runtime(&self, id: &str) -> Result<Arc<AgentRuntime>> {
+    pub(crate) fn runtime(
+        &self,
+        key: SessionKey,
+        session: &SessionRecord,
+    ) -> Result<Arc<AgentRuntime>> {
         self.sessions
             .read()
             .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(id)
+            .get(&key)
             .cloned()
-            .with_context(|| format!("session is not active: {id}"))
+            .with_context(|| format!("session is not active: {}", session.id))
             .code(Code::SessionUnavailable)
     }
 
-    pub(crate) fn runtime_is_current(&self, id: &str, candidate: &Arc<AgentRuntime>) -> bool {
+    pub(crate) fn runtime_is_current(
+        &self,
+        key: SessionKey,
+        candidate: &Arc<AgentRuntime>,
+    ) -> bool {
         // Release the runtime map before taking the store: the order
         // elsewhere is store, then runtime map.
         let mapped = self.sessions.read().is_ok_and(|sessions| {
             sessions
-                .get(id)
+                .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, candidate))
         });
         mapped
             && self
                 .lock_store()
-                .is_ok_and(|store| store.runtime_generation_is_current(id, candidate.generation()))
+                .is_ok_and(|store| store.runtime_generation_is_current(key, candidate.generation()))
     }
 
     pub(crate) fn lock_store(&self) -> Result<MutexGuard<'_, Store>> {
@@ -449,8 +467,9 @@ pub(crate) mod tests {
                 approvals: ApprovalsMode::Auto,
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-        assert!(store.set_session_running(&session_id, Some(42)));
-        assert!(store.set_session_state(&session_id, SessionState::Idle));
+        let key = store.key(&session_id);
+        assert!(store.set_session_running(key, Some(42)));
+        assert!(store.set_session_state(key, SessionState::Idle));
         store
     }
 

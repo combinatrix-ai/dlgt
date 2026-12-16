@@ -23,7 +23,7 @@ use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::provider::CommandSpec;
 use crate::reaper::{Reaper, Registration};
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 const STDERR_TAIL_LIMIT: usize = 4096;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -488,19 +488,13 @@ impl ClaudeTurns {
     }
 
     /// Drop a message the provider confirmed it will never read.
-    pub fn discard(
-        &mut self,
-        store: &Store,
-        session_id: &str,
-        runtime_generation: u64,
-        uuid: &str,
-    ) {
+    pub fn discard(&mut self, store: &Store, key: SessionKey, runtime_generation: u64, uuid: &str) {
         let Some(unread) = self.take(uuid) else {
             return;
         };
         match unread.steer {
             Some(text) => {
-                store.expire_steer_attempt(session_id, runtime_generation, uuid, &text);
+                store.expire_steer_attempt(key, runtime_generation, uuid, &text);
             }
             // A prompt canceled while still queued never runs, so no result
             // will follow it.
@@ -524,12 +518,12 @@ impl ClaudeTurns {
     }
 
     /// Terminalize the active execution once nothing is left to wait for.
-    pub fn settle(&mut self, store: &Store, session_id: &str) -> Result<()> {
+    pub fn settle(&mut self, store: &Store, key: SessionKey) -> Result<()> {
         if self.turn_open || !self.unread.is_empty() {
             return Ok(());
         }
         let Some(turn_id) = store
-            .get_session(session_id)
+            .session(key)
             .and_then(|session| session.active_turn_id)
         else {
             return Ok(());
@@ -571,7 +565,7 @@ impl ClaudeTurns {
                 .then_some("provider.stop_unmatched")
         };
         if let Some(kind) = unmatched {
-            store.record_event(Some(session_id), Some(&turn_id), kind);
+            store.record_event(Some(key), Some(&turn_id), kind);
         }
         *self = Self::default();
         Ok(())
@@ -582,15 +576,15 @@ impl ClaudeTurns {
 #[allow(clippy::too_many_lines)]
 pub fn apply_event(
     store: &Store,
-    session_id: &str,
+    key: SessionKey,
     runtime_generation: u64,
     turns: &mut ClaudeTurns,
     event: &Value,
 ) -> Result<Vec<Action>> {
-    let Some(session) = store.get_session(session_id) else {
+    let Some(session) = store.session(key) else {
         return Ok(Vec::new());
     };
-    store.touch_provider(session_id);
+    store.touch_provider(key);
     let text = |name: &str| event.get(name).and_then(Value::as_str);
     let mut actions = Vec::new();
     match (text("type"), text("subtype")) {
@@ -602,7 +596,7 @@ pub fn apply_event(
                 actions.push(Action::Rekey(provider_id.to_owned()));
             }
             if let Some(model) = text("model") {
-                store.set_resolved_model(session_id, model);
+                store.set_resolved_model(key, model);
             }
             if let Some(source) = text("apiKeySource") {
                 let auth = if source == "none" {
@@ -610,9 +604,9 @@ pub fn apply_event(
                 } else {
                     Auth::ApiKey
                 };
-                if store.set_auth(session_id, auth) && auth == Auth::ApiKey {
+                if store.set_auth(key, auth) && auth == Auth::ApiKey {
                     store.append_message(
-                        session_id,
+                        key,
                         MessageBody::notice(&format!(
                             "Claude authenticated with an API key ({source}), not the \
                              subscription login; this Session is billed to that key"
@@ -620,13 +614,13 @@ pub fn apply_event(
                     );
                 }
             }
-            apply_permission_mode(store, session_id, text("permissionMode"));
+            apply_permission_mode(store, key, text("permissionMode"));
             if turns.engaged {
-                confirm_started(store, session_id);
+                confirm_started(store, key);
             }
         }
         (Some("system"), Some("status")) => {
-            apply_permission_mode(store, session_id, text("permissionMode"));
+            apply_permission_mode(store, key, text("permissionMode"));
         }
         (Some("system"), Some("permission_denied")) => {
             let by = if session.approvals.effective == ApprovalsMode::Auto {
@@ -635,7 +629,7 @@ pub fn apply_event(
                 Decider::ProviderPolicy
             };
             store.append_message(
-                session_id,
+                key,
                 MessageBody::approval(
                     Decision::Denied,
                     by,
@@ -649,12 +643,12 @@ pub fn apply_event(
         (Some("system"), Some("api_retry")) => {
             let attempt = event.get("attempt").and_then(Value::as_u64).unwrap_or(1);
             store.record_provider_retry_event(
-                Some(session_id),
+                Some(key),
                 session.active_turn_id.as_deref(),
                 attempt,
             );
         }
-        (Some("assistant"), _) => apply_assistant(store, session_id, turns, event),
+        (Some("assistant"), _) => apply_assistant(store, key, turns, event),
         (Some("user"), _) if event.get("isReplay").and_then(Value::as_bool) == Some(true) => {
             let Some(read) = text("uuid").and_then(|uuid| turns.take(uuid)) else {
                 return Ok(actions);
@@ -675,18 +669,12 @@ pub fn apply_event(
             }
             match read.steer {
                 Some(steer) => {
-                    store.finish_steer_attempt(
-                        session_id,
-                        runtime_generation,
-                        &read.uuid,
-                        &steer,
-                        true,
-                    );
+                    store.finish_steer_attempt(key, runtime_generation, &read.uuid, &steer, true);
                 }
-                None => confirm_started(store, session_id),
+                None => confirm_started(store, key),
             }
         }
-        (Some("user"), _) => apply_tool_results(store, session_id, turns, event),
+        (Some("user"), _) => apply_tool_results(store, key, turns, event),
         (Some("command_lifecycle"), _) => {
             let Some(uuid) = text("command_uuid") else {
                 return Ok(actions);
@@ -700,20 +688,20 @@ pub fn apply_event(
                         // Claude dequeued the prompt and began the turn: that
                         // is its acceptance, ahead of the model reading it.
                         if unread.steer.is_none() {
-                            confirm_started(store, session_id);
+                            confirm_started(store, key);
                         }
                     }
                 }
                 Some("cancelled") => {
-                    turns.discard(store, session_id, runtime_generation, uuid);
-                    turns.settle(store, session_id)?;
+                    turns.discard(store, key, runtime_generation, uuid);
+                    turns.settle(store, key)?;
                 }
                 _ => {}
             }
         }
         (Some("result"), _) if !turns.engaged => {
             store.record_event(
-                Some(session_id),
+                Some(key),
                 session.active_turn_id.as_deref(),
                 "provider.stop_unmatched",
             );
@@ -751,7 +739,7 @@ pub fn apply_event(
                 .map_or(0, |denials| {
                     u32::try_from(denials.len()).unwrap_or(u32::MAX)
                 });
-            turns.settle(store, session_id)?;
+            turns.settle(store, key)?;
         }
         (Some("control_request"), _) => {
             let Some(provider_key) = text("request_id") else {
@@ -772,22 +760,19 @@ pub fn apply_event(
                     .is_none_or(|turn| turn.state != TurnState::Running)
             {
                 store.append_message(
-                    session_id,
+                    key,
                     MessageBody::notice(
                         "Claude asked for permission outside any execution; the request was refused",
                     ),
                 );
                 actions.push(refuse("no caller is waiting on this turn"));
             } else {
-                store.open_request(
-                    session_id,
-                    tool_request(&session.cwd, provider_key, request),
-                );
+                store.open_request(key, tool_request(&session.cwd, provider_key, request));
             }
         }
         (Some("control_cancel_request"), _) => {
             if let Some(provider_key) = text("request_id") {
-                store.cancel_requests(session_id, Some(provider_key));
+                store.cancel_requests(key, Some(provider_key));
             }
         }
         _ => {}
@@ -795,16 +780,16 @@ pub fn apply_event(
     Ok(actions)
 }
 
-fn confirm_started(store: &Store, session_id: &str) {
+fn confirm_started(store: &Store, key: SessionKey) {
     if let Some(turn_id) = store
-        .get_session(session_id)
+        .session(key)
         .and_then(|session| session.active_turn_id)
     {
         store.mark_turn_started(&turn_id, None);
     }
 }
 
-pub fn apply_permission_mode(store: &Store, session_id: &str, mode: Option<&str>) {
+pub fn apply_permission_mode(store: &Store, key: SessionKey, mode: Option<&str>) {
     let Some(mode) = mode else { return };
     let effective = match mode {
         "auto" => ApprovalsMode::Auto,
@@ -812,13 +797,13 @@ pub fn apply_permission_mode(store: &Store, session_id: &str, mode: Option<&str>
         _ => ApprovalsMode::Ask,
     };
     let reason = format!("provider reported permission mode {mode}");
-    if store.set_effective_approvals(session_id, effective, &reason)
+    if store.set_effective_approvals(key, effective, &reason)
         && store
-            .get_session(session_id)
+            .session(key)
             .is_some_and(|session| session.approvals.requested != effective)
     {
         store.append_message(
-            session_id,
+            key,
             MessageBody::notice(&format!(
                 "approvals run as {}: {reason}",
                 effective.as_str()
@@ -835,7 +820,7 @@ fn content_blocks(event: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-fn apply_assistant(store: &Store, session_id: &str, turns: &mut ClaudeTurns, event: &Value) {
+fn apply_assistant(store: &Store, key: SessionKey, turns: &mut ClaudeTurns, event: &Value) {
     let top_level = event.get("parent_tool_use_id").is_none_or(Value::is_null);
     for block in content_blocks(event) {
         match block.get("type").and_then(Value::as_str) {
@@ -850,7 +835,7 @@ fn apply_assistant(store: &Store, session_id: &str, turns: &mut ClaudeTurns, eve
                 if top_level && turns.engaged {
                     turns.last_assistant = Some(text.to_owned());
                 }
-                store.append_message(session_id, MessageBody::assistant(text));
+                store.append_message(key, MessageBody::assistant(text));
             }
             Some("tool_use") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
@@ -858,17 +843,14 @@ fn apply_assistant(store: &Store, session_id: &str, turns: &mut ClaudeTurns, eve
                     turns.tools.insert(id.to_owned(), name.to_owned());
                 }
                 let input = block.get("input").unwrap_or(&Value::Null);
-                store.append_message(
-                    session_id,
-                    MessageBody::tool_call(name, &input_summary(input)),
-                );
+                store.append_message(key, MessageBody::tool_call(name, &input_summary(input)));
             }
             _ => {}
         }
     }
 }
 
-fn apply_tool_results(store: &Store, session_id: &str, turns: &mut ClaudeTurns, event: &Value) {
+fn apply_tool_results(store: &Store, key: SessionKey, turns: &mut ClaudeTurns, event: &Value) {
     for block in content_blocks(event) {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
@@ -888,10 +870,7 @@ fn apply_tool_results(store: &Store, session_id: &str, turns: &mut ClaudeTurns, 
                 .join("\n"),
             _ => String::new(),
         };
-        store.append_message(
-            session_id,
-            MessageBody::tool_result(&tool, ok, &brief(&output)),
-        );
+        store.append_message(key, MessageBody::tool_result(&tool, ok, &brief(&output)));
     }
 }
 
@@ -1030,12 +1009,12 @@ mod tests {
                 approvals,
             })
             .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
-        assert!(store.set_session_running(SESSION, Some(42)));
-        assert!(store.set_session_state(SESSION, SessionState::Idle));
+        assert!(store.set_session_running(store.key(SESSION), Some(42)));
+        assert!(store.set_session_state(store.key(SESSION), SessionState::Idle));
         store
-            .insert_turn("turn_1", SESSION, "prompt")
+            .insert_turn("turn_1", store.key(SESSION), "prompt")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.set_session_state(SESSION, SessionState::Busy));
+        assert!(store.set_session_state(store.key(SESSION), SessionState::Busy));
         let mut turns = ClaudeTurns::default();
         turns.begin("u-prompt");
         (store, turns)
@@ -1043,9 +1022,9 @@ mod tests {
 
     fn apply(store: &Store, turns: &mut ClaudeTurns, event: &Value) -> Vec<Action> {
         let generation = store
-            .runtime_generation(SESSION)
+            .runtime_generation(store.key(SESSION))
             .unwrap_or_else(|| panic!("runtime generation missing"));
-        apply_event(store, SESSION, generation, turns, event)
+        apply_event(store, store.key(SESSION), generation, turns, event)
             .unwrap_or_else(|error| panic!("failed to apply {event}: {error}"))
     }
 
@@ -1060,10 +1039,10 @@ mod tests {
             .get_turn(&turn_id)
             .unwrap_or_else(|| panic!("turn missing"));
         let generation = store
-            .runtime_generation(SESSION)
+            .runtime_generation(store.key(SESSION))
             .unwrap_or_else(|| panic!("runtime generation missing"));
         assert!(store.begin_steer_attempt(
-            SESSION,
+            store.key(SESSION),
             generation,
             &turn_id,
             turn.execution_seq,
@@ -1111,11 +1090,9 @@ mod tests {
     }
 
     fn messages(store: &Store) -> Vec<Value> {
-        let uid = store
-            .session_uid(SESSION)
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key(SESSION);
         store
-            .messages_after(&uid, 0, 64)
+            .messages_after(uid, 0, 64)
             .messages
             .iter()
             .map(|message| serde_json::to_value(message).unwrap_or_default())
@@ -1259,7 +1236,7 @@ mod tests {
         apply(&store, &mut turns, &replay("u-prompt"));
         queue_steer(&store, &mut turns, "u-steer", "extra");
         let generation = store
-            .runtime_generation(SESSION)
+            .runtime_generation(store.key(SESSION))
             .unwrap_or_else(|| panic!("runtime generation missing"));
         assert!(
             store
@@ -1283,7 +1260,7 @@ mod tests {
         assert!(!store.finish_cancel_control("turn_1"));
         assert!(!store.finish_cancel_control("turn_1"));
         turns
-            .settle(&store, SESSION)
+            .settle(&store, store.key(SESSION))
             .unwrap_or_else(|error| panic!("failed to settle cancel: {error}"));
         assert_eq!(state(&store), SessionState::Idle);
         assert_eq!(turn(&store).state, TurnState::Canceled);
@@ -1392,10 +1369,8 @@ mod tests {
                     "options": [{"label": "Red"}, {"label": "Blue"}], "multiSelect": false}]}}}),
         );
         assert_eq!(state(&store), SessionState::Blocked);
-        let uid = store
-            .session_uid(SESSION)
-            .unwrap_or_else(|| panic!("session uid missing"));
-        let pending = store.pending_requests(&uid);
+        let uid = store.key(SESSION);
+        let pending = store.pending_requests(uid);
         let approval = pending[0].public();
         assert_eq!(approval["kind"], "approval");
         assert_eq!(approval["tool"], "Bash");
@@ -1420,7 +1395,7 @@ mod tests {
                 &json!({"type": "control_cancel_request", "request_id": withdrawn}),
             );
         }
-        assert!(store.pending_requests(&uid).is_empty());
+        assert!(store.pending_requests(uid).is_empty());
         assert_eq!(state(&store), SessionState::Busy);
     }
 
@@ -1557,9 +1532,9 @@ mod tests {
         assert_eq!(session.approvals.effective, ApprovalsMode::Auto);
 
         store
-            .insert_turn("turn_2", SESSION, "second")
+            .insert_turn("turn_2", store.key(SESSION), "second")
             .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
-        assert!(store.set_session_state(SESSION, SessionState::Busy));
+        assert!(store.set_session_state(store.key(SESSION), SessionState::Busy));
         turns.begin("u-second");
         apply(&store, &mut turns, &replay("u-second"));
         apply(&store, &mut turns, &result("second"));

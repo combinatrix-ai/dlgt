@@ -13,7 +13,7 @@ use crate::ops::public_session_locked;
 use crate::protocol::{SessionState, TurnRecord};
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 /// Composite read bounds. Response size is part of the protocol: an LLM caller
 /// pays for every byte, so pagination is not optional implementation tuning.
@@ -68,7 +68,7 @@ impl Daemon {
             return Ok(value);
         }
         self.lock_store()?
-            .store_cursor(&options.scope, options.position, rendered.cursor);
+            .store_cursor(options.scope, options.position, rendered.cursor);
         Ok(value)
     }
 
@@ -116,12 +116,12 @@ impl Daemon {
                 "invalid messages selection; use a boolean or a count"
             ),
         };
-        // Resolve through the UID index so a pre-rekey public ID, which a
-        // UID-bound cursor implies is still valid, keeps addressing the same
+        // Resolve through the ID index so a pre-rekey public ID, which a
+        // key-bound cursor implies is still valid, keeps addressing the same
         // logical Session.
         let scope = self
             .lock_store()?
-            .session_uid(selector)
+            .resolve(selector)
             .with_context(|| format!("session not found: {selector}"))
             .code(Code::NotFound)?;
         // A position is a number, so accept it spelled either way. Anything
@@ -154,7 +154,7 @@ impl Daemon {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cursor = match incoming.as_deref() {
-            Some(position) => Some(self.lock_store()?.resolve_cursor(&scope, position)?),
+            Some(position) => Some(self.lock_store()?.resolve_cursor(scope, position)?),
             // The start of everything this daemon retains for the Session.
             None if from_start => Some(cursor::Cursor::new()),
             None => None,
@@ -162,7 +162,7 @@ impl Daemon {
         // A response that advances the observation takes the scope's next
         // position. It is reserved before rendering so the document can carry
         // its own number while it is being measured.
-        let position = self.lock_store()?.reserve_cursor(&scope);
+        let position = self.lock_store()?.reserve_cursor(scope);
         Ok(FetchOptions {
             scope,
             position,
@@ -176,10 +176,10 @@ impl Daemon {
     }
 
     fn fetch_session_cut(&self, options: &FetchOptions, bound: &mut Option<i64>) -> Result<Cut> {
-        let uid = options.scope.clone();
+        let key = options.scope;
         let store = self.lock_store()?;
         let session = store
-            .session_for_uid(&uid)
+            .session(key)
             .context("session not found: cursor no longer addresses a live Session")
             .code(Code::NotFound)?;
         let baseline = options.baseline();
@@ -194,11 +194,11 @@ impl Daemon {
             if after < store.evicted_event_seq() {
                 scope_gaps.push(retention_gap("events"));
             }
-            normalized_page(&store, &uid, after, FETCH_EVENT_PAGE)
+            normalized_page(&store, key, after, FETCH_EVENT_PAGE)
         };
 
         let (results, results_more) = if baseline {
-            let latest = store.latest_terminal_turn(&session.id);
+            let latest = store.latest_terminal_turn(key);
             // A baseline delivers only the latest retained result. Anchor the
             // watermark immediately below it so a chunked body resumes on the
             // same result instead of restarting from the oldest retained one.
@@ -209,22 +209,22 @@ impl Daemon {
             }
             (latest.into_iter().collect::<Vec<_>>(), false)
         } else {
-            if position.x < store.evicted_result_seq(&uid) {
+            if position.x < store.evicted_result_seq(key) {
                 gaps.push(retention_gap("results"));
             }
-            store.results_after(&uid, position.x, FETCH_RESULT_PAGE)
+            store.results_after(key, position.x, FETCH_RESULT_PAGE)
         };
         validate_continuation(&position, &results)?;
 
         let messages = if options.message_limit == 0 {
             crate::messages::MessagePage {
-                start: store.message_head(&uid),
+                start: store.message_head(key),
                 ..crate::messages::MessagePage::default()
             }
         } else if baseline {
-            store.messages_tail(&uid, options.message_limit)
+            store.messages_tail(key, options.message_limit)
         } else {
-            store.messages_after(&uid, position.m, options.message_limit)
+            store.messages_after(key, position.m, options.message_limit)
         };
         if messages.gap {
             gaps.push(retention_gap("messages"));
@@ -236,17 +236,17 @@ impl Daemon {
                 .active_turn_id
                 .as_deref()
                 .and_then(|id| store.get_turn(id))
-                .or_else(|| store.latest_turn(&session.id))
+                .or_else(|| store.latest_turn(key))
                 .map(|turn| turn.execution_seq);
         }
         let bound_terminal = bound.is_some_and(|seq| {
             seq <= position.x
                 || store
-                    .turn_for_execution(&session.id, seq)
+                    .turn_for_execution(key, seq)
                     .is_some_and(|turn| turn.state.is_terminal())
         });
-        let requests = store.pending_requests(&uid);
-        let public = public_session_locked(&store, &session);
+        let requests = store.pending_requests(key);
+        let public = public_session_locked(&store, key, &session);
         drop(store);
 
         Ok(Cut {
@@ -267,7 +267,7 @@ impl Daemon {
                     .collect(),
                 requests_more: requests.len() > PUBLISHED_REQUEST_LIMIT,
                 gaps,
-                events: events.into_iter().map(|(_, event)| event).collect(),
+                events,
                 results,
                 results_more,
                 messages: messages
@@ -285,8 +285,8 @@ impl Daemon {
 
 #[derive(Clone)]
 struct FetchOptions {
-    /// One immutable Session UID.
-    scope: String,
+    /// The Session, whatever public ID addressed it.
+    scope: SessionKey,
     /// Observation position this response publishes when it advances.
     position: u64,
     /// The position the caller supplied, kept when nothing advanced.
@@ -359,20 +359,20 @@ struct BucketSource {
     incoming: cursor::SessionCursor,
 }
 
-type EventPage = (Vec<(Option<String>, Value)>, bool, i64);
+type EventPage = (Vec<Value>, bool, i64);
 
-fn normalized_page(store: &Store, uid: &str, after: i64, limit: usize) -> EventPage {
+fn normalized_page(store: &Store, key: SessionKey, after: i64, limit: usize) -> EventPage {
     let mut page = Vec::new();
     let mut watermark = after;
     let mut has_more = false;
-    for event in store.read_events(Some(uid), after) {
+    for event in store.read_events(Some(key), after) {
         if page.len() >= limit {
             has_more = true;
             break;
         }
         watermark = event.seq;
         if let Some(value) = normalize_event(&event) {
-            page.push((event.session_uid.clone(), value));
+            page.push(value);
         }
     }
     (page, has_more, watermark)

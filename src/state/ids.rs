@@ -1,188 +1,218 @@
-use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 
-use super::{Store, now_ms};
-use crate::error::{Code, WithCode};
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{MemoryState, Store, StoredSession, now_ms};
+use crate::error::fail;
+use crate::lifecycle::Generation;
 use crate::protocol::SessionRecord;
 
+/// A Session's identity for the daemon's lifetime. Public Session IDs rotate
+/// when Claude reports a new provider session, so everything a Session owns
+/// is keyed by this instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct SessionKey(u64);
+
+/// Every public Session ID this daemon has published, including launch IDs
+/// and IDs a Session rotated away from, to the Session it names.
+///
+/// Nothing is ever removed: an ID moves only when another Session binds that
+/// exact ID after its holder left it.
+#[derive(Default)]
+pub(super) struct IdIndex {
+    ids: HashMap<String, SessionKey>,
+    /// Launches that resumed a retained Session, to the Session they became.
+    resumed: HashMap<SessionKey, SessionKey>,
+    issued: u64,
+}
+
+impl IdIndex {
+    fn issue(&mut self, id: &str) -> SessionKey {
+        self.issued += 1;
+        let key = SessionKey(self.issued);
+        self.ids.insert(id.to_owned(), key);
+        key
+    }
+
+    /// The key the Session `key` continues under. A launch's callbacks keep
+    /// the key they captured, so they must still reach the Session it
+    /// resumed.
+    pub(super) fn current(&self, mut key: SessionKey) -> SessionKey {
+        while let Some(&next) = self.resumed.get(&key) {
+            key = next;
+        }
+        key
+    }
+
+    fn get(&self, id: &str) -> Option<SessionKey> {
+        self.ids.get(id).map(|&key| self.current(key))
+    }
+}
+
+impl MemoryState {
+    /// The Session whose current public ID is `id`.
+    fn holder(&self, id: &str) -> Option<(SessionKey, &StoredSession)> {
+        let key = self.ids.get(id)?;
+        self.sessions
+            .get(&key)
+            .filter(|session| session.record.id == id)
+            .map(|session| (key, session))
+    }
+
+    /// A new key for a Session that starts out named `id`.
+    pub(super) fn issue_key(&mut self, id: &str) -> Result<SessionKey> {
+        if self.holder(id).is_some() {
+            bail!("session id already exists");
+        }
+        Ok(self.ids.issue(id))
+    }
+}
+
 impl Store {
-    pub fn rekey_session(&self, from: &str, to: &str) -> Result<()> {
-        if from == to {
-            return self
-                .state
-                .borrow()
-                .sessions
-                .contains_key(from)
-                .then_some(())
-                .context("session not found")
-                .code(Code::NotFound);
-        }
-
+    /// Publish `id` for the Session `key` names while `generation` still owns
+    /// it: a late rotation from a replaced process must not rename its
+    /// replacement. Binding the ID of a retained Session resumes it, so the
+    /// launch continues under the retained key with its cursors, messages,
+    /// results, and creation time. Returns the key the Session continues
+    /// under.
+    pub fn bind_session_id(
+        &self,
+        key: SessionKey,
+        generation: Generation,
+        id: &str,
+    ) -> Result<SessionKey> {
         let mut state = self.state.borrow_mut();
-        if state
-            .sessions
-            .get(to)
-            .is_some_and(|session| !session.record.state.is_terminal())
-        {
-            bail!("active session id already exists: {to}");
+        let key = state.ids.current(key);
+        let Some(session) = state.sessions.get(&key) else {
+            fail!(NotFound, "session not found");
+        };
+        if session.lifecycle.generation() != generation {
+            bail!(
+                "Session {} was replaced before its provider ID rotated",
+                session.record.id
+            );
         }
-        // Retained events are append-only. Pre-bind events recorded against an
-        // internal launch ID stay exactly as they were written and are never
-        // published; the canonical timeline is materialized at bind time.
-        let replaced = state.sessions.remove(to);
-        let mut session = state
-            .sessions
-            .remove(from)
-            .context("session not found")
-            .code(Code::NotFound)?;
-        if let Some(replaced) = replaced {
-            session.record.created_at_ms = session
-                .record
-                .created_at_ms
-                .min(replaced.record.created_at_ms);
-            // Resuming a retained provider conversation continues one logical
-            // Session. Adopt its immutable identity so cursors, messages, and
-            // retention floors survive the replacement process, and retire
-            // the launch identity that was only ever a placeholder.
-            let launch_uid = std::mem::replace(&mut session.uid, replaced.uid.clone());
-            if let Some(launched) = state.messages.remove(&launch_uid) {
-                state
-                    .messages
-                    .entry(session.uid.clone())
-                    .or_default()
-                    .absorb(launched);
+        if session.record.id == id {
+            return Ok(key);
+        }
+        let retained = match state.holder(id) {
+            Some((_, holder)) if !holder.record.state.is_terminal() => {
+                bail!("active session id already exists: {id}")
             }
-            state.requests.remove(&launch_uid);
-            state.cursors.forget(&launch_uid);
-            state.evicted_result_seq.remove(&launch_uid);
-            state
-                .uid_index
-                .retain(|_, uid| uid.as_str() != launch_uid.as_str());
+            holder => holder.map(|(retained, _)| retained),
+        };
+        let Some(retained) = retained else {
+            state.ids.ids.insert(id.to_owned(), key);
+            if let Some(session) = state.sessions.get_mut(&key) {
+                id.clone_into(&mut session.record.id);
+                session.record.updated_at_ms = now_ms();
+            }
+            return Ok(key);
+        };
+        let (Some(mut launch), Some(previous)) = (
+            state.sessions.remove(&key),
+            state.sessions.remove(&retained),
+        ) else {
+            fail!(NotFound, "session not found");
+        };
+        id.clone_into(&mut launch.record.id);
+        launch.record.created_at_ms = launch
+            .record
+            .created_at_ms
+            .min(previous.record.created_at_ms);
+        launch.record.updated_at_ms = now_ms();
+        state.sessions.insert(retained, launch);
+        if let Some(launched) = state.messages.remove(&key) {
+            state.messages.entry(retained).or_default().absorb(launched);
         }
-        to.clone_into(&mut session.record.id);
-        session.record.updated_at_ms = now_ms();
-        // The pre-rekey ID stays resolvable for the daemon lifetime so a
-        // concurrent cursor keeps addressing the same logical Session.
-        state.uid_index.insert(to.to_owned(), session.uid.clone());
-        state.uid_index.insert(from.to_owned(), session.uid.clone());
-        state.sessions.insert(to.to_owned(), session);
+        state.requests.remove(&key);
+        state.cursors.forget(key);
+        state.evicted_result_seq.remove(&key);
+        state.ids.resumed.insert(key, retained);
+        Ok(retained)
+    }
 
-        for turn in state.turns.values_mut() {
-            if turn.session_id == from {
-                to.clone_into(&mut turn.session_id);
-            }
-        }
-        Ok(())
+    /// The key the Session `key` continues under.
+    pub fn current_key(&self, key: SessionKey) -> SessionKey {
+        self.state.borrow().ids.current(key)
     }
 
     /// Reserve a provider conversation before launching a replacement runtime.
     /// This closes the check/launch race between concurrent `--resume` calls.
-    pub fn reserve_provider_session(&self, provider_ref: &str, session_id: &str) -> bool {
+    pub fn reserve_provider_session(&self, provider_ref: &str, launch: SessionKey) -> bool {
         let mut state = self.state.borrow_mut();
         if state.provider_reservations.contains_key(provider_ref)
             || state
-                .sessions
-                .get(provider_ref)
-                .is_some_and(|session| !session.record.state.is_terminal())
+                .holder(provider_ref)
+                .is_some_and(|(_, session)| !session.record.state.is_terminal())
         {
             return false;
         }
         state
             .provider_reservations
-            .insert(provider_ref.to_owned(), session_id.to_owned());
+            .insert(provider_ref.to_owned(), launch);
         true
     }
 
-    pub fn release_provider_session(&self, provider_ref: &str, session_id: &str) {
+    pub fn release_provider_session(&self, provider_ref: &str, launch: SessionKey) {
         let mut state = self.state.borrow_mut();
-        if state
-            .provider_reservations
-            .get(provider_ref)
-            .map(String::as_str)
-            == Some(session_id)
-        {
+        if state.provider_reservations.get(provider_ref) == Some(&launch) {
             state.provider_reservations.remove(provider_ref);
         }
     }
 
-    /// The Session's current key for `session_id`, which may be an ID it had
-    /// before a provider rotation. Work that captured the old ID, such as an
-    /// answer receipt, still finds its Session.
-    pub(super) fn session_key(&self, session_id: &str) -> String {
+    /// The Session a public ID, launch ID, or alias names. An ID the Session
+    /// had before Claude rotated it still names it; a launch ID names it only
+    /// until it binds a public ID, because launch IDs are never published.
+    pub fn resolve(&self, selector: &str) -> Option<SessionKey> {
         let state = self.state.borrow();
-        if state.sessions.contains_key(session_id) {
-            return session_id.to_owned();
-        }
-        state
-            .uid_index
-            .get(session_id)
-            .and_then(|uid| state.sessions.values().find(|session| session.uid == *uid))
-            .map_or_else(
-                || session_id.to_owned(),
-                |session| session.record.id.clone(),
-            )
-    }
-
-    pub fn get_session(&self, selector: &str) -> Option<SessionRecord> {
-        let state = self.state.borrow();
-        if let Some(session) = state.sessions.get(selector) {
-            return Some(session.record.clone());
-        }
-        // A public ID the Session had before Claude rotated it still
-        // addresses it. Internal launch IDs were never published.
-        if !selector.starts_with("internal:")
-            && let Some(uid) = state.uid_index.get(selector)
-            && let Some(session) = state.sessions.values().find(|session| session.uid == *uid)
+        if let Some(key) = state.ids.get(selector)
+            && state.sessions.get(&key).is_some_and(|session| {
+                !selector.starts_with("internal:") || session.record.id == selector
+            })
         {
-            return Some(session.record.clone());
+            return Some(key);
         }
         state
             .sessions
-            .values()
-            .filter(|session| {
+            .iter()
+            .filter(|(_, session)| {
                 session.record.alias == selector && !session.record.state.is_terminal()
             })
-            .max_by_key(|session| session.record.created_at_ms)
+            .max_by_key(|(_, session)| session.record.created_at_ms)
+            .map(|(&key, _)| key)
+    }
+
+    pub fn session(&self, key: SessionKey) -> Option<SessionRecord> {
+        let state = self.state.borrow();
+        state
+            .sessions
+            .get(&state.ids.current(key))
             .map(|session| session.record.clone())
     }
 
-    pub fn list_sessions(&self) -> Vec<SessionRecord> {
+    #[cfg(test)]
+    pub fn get_session(&self, selector: &str) -> Option<SessionRecord> {
+        self.session(self.resolve(selector)?)
+    }
+
+    /// The Session `selector` names, which a test knows exists.
+    #[cfg(test)]
+    pub fn key(&self, selector: &str) -> SessionKey {
+        self.resolve(selector)
+            .unwrap_or_else(|| panic!("no Session matches {selector}"))
+    }
+
+    pub fn list_sessions(&self) -> Vec<(SessionKey, SessionRecord)> {
         let mut sessions = self
             .state
             .borrow()
             .sessions
-            .values()
-            .map(|session| session.record.clone())
+            .iter()
+            .map(|(&key, session)| (key, session.record.clone()))
             .collect::<Vec<_>>();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at_ms));
+        sessions.sort_by_key(|(_, session)| std::cmp::Reverse(session.created_at_ms));
         sessions
-    }
-
-    /// Immutable internal identity for any public Session ID or alias,
-    /// including identities this daemon has already rekeyed away from.
-    pub fn session_uid(&self, selector: &str) -> Option<String> {
-        let state = self.state.borrow();
-        if let Some(session) = state.sessions.get(selector) {
-            return Some(session.uid.clone());
-        }
-        if let Some(uid) = state.uid_index.get(selector) {
-            return Some(uid.clone());
-        }
-        drop(state);
-        self.get_session(selector).and_then(|session| {
-            self.state
-                .borrow()
-                .sessions
-                .get(&session.id)
-                .map(|s| s.uid.clone())
-        })
-    }
-
-    pub fn session_for_uid(&self, uid: &str) -> Option<SessionRecord> {
-        self.state
-            .borrow()
-            .sessions
-            .values()
-            .find(|session| session.uid == uid)
-            .map(|session| session.record.clone())
     }
 }

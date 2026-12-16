@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::fail;
+use crate::state::SessionKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -357,7 +358,7 @@ pub struct SessionRecord {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TurnRecord {
     pub id: String,
-    pub session_id: String,
+    pub session: SessionKey,
     pub execution_seq: i64,
     pub prompt: String,
     pub state: TurnState,
@@ -388,8 +389,8 @@ pub struct TurnRecord {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EventRecord {
     pub seq: i64,
-    /// Immutable internal Session identity, used for scoping reads.
-    pub session_uid: Option<String>,
+    /// The Session the event belongs to, used for scoping reads.
+    pub session: Option<SessionKey>,
     /// Public Session ID as published when the event happened.
     pub session_id: Option<String>,
     pub turn_id: Option<String>,

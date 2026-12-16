@@ -1,32 +1,27 @@
 use anyhow::Result;
 
-use super::{EVENT_RETENTION, Store};
+use super::{EVENT_RETENTION, SessionKey, Store};
 use crate::cursor::Cursor;
 use crate::messages::{MessageBody, MessageLog, MessagePage};
 use crate::protocol::{EventRecord, TurnRecord};
 
 impl Store {
-    pub fn record_event(&self, session_id: Option<&str>, turn_id: Option<&str>, kind: &str) -> i64 {
-        self.record_event_with_retry_attempt(session_id, turn_id, kind, None)
+    pub fn record_event(&self, key: Option<SessionKey>, turn_id: Option<&str>, kind: &str) -> i64 {
+        self.record_event_with_retry_attempt(key, turn_id, kind, None)
     }
 
     pub fn record_provider_retry_event(
         &self,
-        session_id: Option<&str>,
+        key: Option<SessionKey>,
         turn_id: Option<&str>,
         attempt: u64,
     ) -> i64 {
-        self.record_event_with_retry_attempt(
-            session_id,
-            turn_id,
-            "provider.error.retrying",
-            Some(attempt),
-        )
+        self.record_event_with_retry_attempt(key, turn_id, "provider.error.retrying", Some(attempt))
     }
 
     fn record_event_with_retry_attempt(
         &self,
-        session_id: Option<&str>,
+        key: Option<SessionKey>,
         turn_id: Option<&str>,
         kind: &str,
         retry_attempt: Option<u64>,
@@ -34,13 +29,10 @@ impl Store {
         let mut state = self.state.borrow_mut();
         state.next_event_seq += 1;
         let seq = state.next_event_seq;
-        let scope = session_id.and_then(|id| {
-            state
-                .sessions
-                .get(id)
-                .map(|session| session.uid.clone())
-                .or_else(|| state.uid_index.get(id).cloned())
-        });
+        let session = key.map(|key| state.ids.current(key));
+        let session_id = session
+            .and_then(|key| state.sessions.get(&key))
+            .map(|session| session.record.id.clone());
         let turn = turn_id.and_then(|id| state.turns.get(id));
         let execution_seq = turn.map(|turn| turn.execution_seq);
         let result_status = turn
@@ -48,8 +40,8 @@ impl Store {
             .filter(|state| state.is_terminal());
         state.events.push_back(EventRecord {
             seq,
-            session_uid: scope,
-            session_id: session_id.map(str::to_owned),
+            session,
+            session_id,
             turn_id: turn_id.map(str::to_owned),
             kind: kind.to_owned(),
             retry_attempt,
@@ -64,33 +56,37 @@ impl Store {
         seq
     }
 
-    /// Events after `after`, optionally scoped to one immutable Session UID.
-    /// Scoping by UID keeps pre-rekey events readable through the Session's
-    /// current address without rewriting what was already published.
-    pub fn read_events(&self, uid: Option<&str>, after: i64) -> Vec<EventRecord> {
-        self.state
-            .borrow()
+    /// Events after `after`, optionally scoped to one Session. Scoping by
+    /// key keeps pre-rekey events readable through the Session's current
+    /// address without rewriting what was already published.
+    pub fn read_events(&self, key: Option<SessionKey>, after: i64) -> Vec<EventRecord> {
+        let state = self.state.borrow();
+        let key = key.map(|key| state.ids.current(key));
+        state
             .events
             .iter()
-            .filter(|event| {
-                event.seq > after && uid.is_none_or(|uid| event.session_uid.as_deref() == Some(uid))
-            })
+            .filter(|event| event.seq > after && key.is_none_or(|key| event.session == Some(key)))
             .cloned()
             .collect()
     }
 
-    /// Take the next observation position for a scope.
-    pub fn reserve_cursor(&self, scope: &str) -> u64 {
-        self.state.borrow_mut().cursors.reserve(scope)
+    /// Take the next observation position for a Session.
+    pub fn reserve_cursor(&self, key: SessionKey) -> u64 {
+        let mut state = self.state.borrow_mut();
+        let key = state.ids.current(key);
+        state.cursors.reserve(key)
     }
 
     /// Bind a reserved position to the watermarks it stands for.
-    pub fn store_cursor(&self, scope: &str, number: u64, cursor: Cursor) {
-        self.state.borrow_mut().cursors.store(scope, number, cursor);
+    pub fn store_cursor(&self, key: SessionKey, number: u64, cursor: Cursor) {
+        let mut state = self.state.borrow_mut();
+        let key = state.ids.current(key);
+        state.cursors.store(key, number, cursor);
     }
 
-    pub fn resolve_cursor(&self, scope: &str, value: &str) -> Result<Cursor> {
-        self.state.borrow().cursors.resolve(scope, value)
+    pub fn resolve_cursor(&self, key: SessionKey, value: &str) -> Result<Cursor> {
+        let state = self.state.borrow();
+        state.cursors.resolve(state.ids.current(key), value)
     }
 
     /// Highest lifecycle sequence already dropped by event retention.
@@ -109,43 +105,30 @@ impl Store {
     }
 
     /// Highest execution sequence with a retained terminal result.
-    pub fn latest_result_seq(&self, uid: &str) -> i64 {
+    pub fn latest_result_seq(&self, key: SessionKey) -> i64 {
         let state = self.state.borrow();
-        let Some(session_id) = state
-            .sessions
-            .values()
-            .find(|session| session.uid == uid)
-            .map(|session| session.record.id.clone())
-        else {
-            return 0;
-        };
         state
             .turns
             .values()
-            .filter(|turn| turn.session_id == session_id && turn.state.is_terminal())
+            .filter(|turn| state.owns(key, turn) && turn.state.is_terminal())
             .map(|turn| turn.execution_seq)
             .max()
             .unwrap_or(0)
     }
 
     /// Terminal results after `after`, oldest first.
-    pub fn results_after(&self, uid: &str, after: i64, limit: usize) -> (Vec<TurnRecord>, bool) {
+    pub fn results_after(
+        &self,
+        key: SessionKey,
+        after: i64,
+        limit: usize,
+    ) -> (Vec<TurnRecord>, bool) {
         let state = self.state.borrow();
-        let Some(session_id) = state
-            .sessions
-            .values()
-            .find(|session| session.uid == uid)
-            .map(|session| session.record.id.clone())
-        else {
-            return (Vec::new(), false);
-        };
         let mut results = state
             .turns
             .values()
             .filter(|turn| {
-                turn.session_id == session_id
-                    && turn.state.is_terminal()
-                    && turn.execution_seq > after
+                state.owns(key, turn) && turn.state.is_terminal() && turn.execution_seq > after
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -156,47 +139,45 @@ impl Store {
     }
 
     /// Highest execution sequence whose retained result was evicted.
-    pub fn evicted_result_seq(&self, uid: &str) -> i64 {
-        self.state
-            .borrow()
+    pub fn evicted_result_seq(&self, key: SessionKey) -> i64 {
+        let state = self.state.borrow();
+        state
             .evicted_result_seq
-            .get(uid)
+            .get(&state.ids.current(key))
             .copied()
             .unwrap_or(0)
     }
 
-    pub fn message_head(&self, uid: &str) -> u64 {
-        self.state
-            .borrow()
+    pub fn message_head(&self, key: SessionKey) -> u64 {
+        let state = self.state.borrow();
+        state
             .messages
-            .get(uid)
+            .get(&state.ids.current(key))
             .map_or(0, MessageLog::head)
     }
 
-    pub fn messages_after(&self, uid: &str, after: u64, limit: usize) -> MessagePage {
-        self.state
-            .borrow()
+    pub fn messages_after(&self, key: SessionKey, after: u64, limit: usize) -> MessagePage {
+        let state = self.state.borrow();
+        state
             .messages
-            .get(uid)
+            .get(&state.ids.current(key))
             .map_or_else(MessagePage::default, |log| log.page_after(after, limit))
     }
 
-    pub fn messages_tail(&self, uid: &str, limit: usize) -> MessagePage {
-        self.state
-            .borrow()
+    pub fn messages_tail(&self, key: SessionKey, limit: usize) -> MessagePage {
+        let state = self.state.borrow();
+        state
             .messages
-            .get(uid)
+            .get(&state.ids.current(key))
             .map_or_else(MessagePage::default, |log| log.tail(limit))
     }
 
     /// Record a message against the Session's active execution, if any. A
     /// refused approval is counted on that execution's result.
-    pub fn append_message(&self, session_id: &str, body: MessageBody) -> Option<u64> {
-        let session_id = self.session_key(session_id);
-        let session_id = session_id.as_str();
+    pub fn append_message(&self, key: SessionKey, body: MessageBody) -> Option<u64> {
         let mut state = self.state.borrow_mut();
-        let session = state.sessions.get(session_id)?;
-        let uid = session.uid.clone();
+        let key = state.ids.current(key);
+        let session = state.sessions.get(&key)?;
         let turn_id = session.record.active_turn_id.clone();
         let refuses = body.refuses();
         let execution_seq = turn_id.and_then(|id| {
@@ -212,7 +193,7 @@ impl Store {
         Some(
             state
                 .messages
-                .entry(uid)
+                .entry(key)
                 .or_default()
                 .push(execution_seq, body),
         )
@@ -222,20 +203,21 @@ impl Store {
     /// is active now. A Request's outcome can commit after its execution ended.
     pub fn append_execution_message(
         &self,
-        session_id: &str,
+        key: SessionKey,
         execution_seq: Option<i64>,
         body: MessageBody,
     ) -> Option<u64> {
-        let session_id = self.session_key(session_id);
-        let session_id = session_id.as_str();
         let Some(execution_seq) = execution_seq else {
-            return self.append_message(session_id, body);
+            return self.append_message(key, body);
         };
         let mut state = self.state.borrow_mut();
-        let uid = state.sessions.get(session_id)?.uid.clone();
+        let state = &mut *state;
+        let key = state.ids.current(key);
+        state.sessions.get(&key)?;
+        let ids = &state.ids;
         if body.refuses()
             && let Some(turn) = state.turns.values_mut().find(|turn| {
-                turn.session_id == session_id
+                ids.current(turn.session) == key
                     && turn.execution_seq == execution_seq
                     && !turn.state.is_terminal()
             })
@@ -248,7 +230,7 @@ impl Store {
         Some(
             state
                 .messages
-                .entry(uid)
+                .entry(key)
                 .or_default()
                 .push(Some(execution_seq), body),
         )

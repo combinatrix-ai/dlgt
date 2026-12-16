@@ -7,9 +7,9 @@ mod codex_events;
 pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 use crate::lifecycle::Phase;
@@ -18,7 +18,7 @@ use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
 use crate::server::SessionMap;
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 /// The provider process behind one Session and its structured channel.
 pub(crate) enum AgentRuntime {
@@ -155,53 +155,31 @@ impl From<anyhow::Error> for LaunchError {
     }
 }
 
-/// Move a Session and its runtime to a new public ID.
-/// Move a Session and its runtime from `from` to `to`, provided the runtime
-/// of `generation` still owns it: a late rotation from a replaced process
-/// must not rename its replacement.
-pub(crate) fn promote_session(
+/// Publish `id` for the Session `key` names, provided the runtime of
+/// `generation` still owns it: a late rotation from a replaced process must
+/// not rename its replacement. A launch that resumes a retained Session
+/// continues under the retained key, and its runtime moves there with it.
+pub(crate) fn publish_session_id(
     store: &Mutex<Store>,
     sessions: &SessionMap,
-    from: &str,
-    to: &str,
-    runtime_session_id: &RwLock<String>,
+    key: SessionKey,
     generation: u64,
-) -> Result<()> {
-    let mut runtime_id = runtime_session_id
-        .write()
-        .map_err(|_| anyhow!("runtime session ID lock poisoned"))?;
-    if from == to {
-        to.clone_into(&mut runtime_id);
-        return Ok(());
-    }
-    if sessions
-        .read()
-        .map_err(|_| anyhow!("session map lock poisoned"))?
-        .contains_key(to)
-    {
-        bail!("active runtime already exists for Session {to}");
-    }
+    id: &str,
+) -> Result<SessionKey> {
     let store = store
         .lock()
         .map_err(|_| anyhow!("session store lock poisoned"))?;
-    let mut sessions = sessions
-        .write()
-        .map_err(|_| anyhow!("session map lock poisoned"))?;
-    let owned = store.runtime_generation(from) == Some(generation)
-        && sessions
-            .get(from)
-            .is_none_or(|runtime| runtime.generation() == generation);
-    if !owned {
-        bail!("Session {from} was replaced before its provider ID rotated");
+    let launch = store.current_key(key);
+    let continued = store.bind_session_id(key, generation, id)?;
+    if continued != launch {
+        let mut sessions = sessions
+            .write()
+            .map_err(|_| anyhow!("session map lock poisoned"))?;
+        if let Some(runtime) = sessions.remove(&launch) {
+            sessions.insert(continued, runtime);
+        }
     }
-    store.rekey_session(from, to)?;
-    if let Some(runtime) = sessions.remove(from)
-        && sessions.insert(to.to_owned(), runtime).is_some()
-    {
-        bail!("active runtime already exists for Session {to}");
-    }
-    to.clone_into(&mut runtime_id);
-    Ok(())
+    Ok(continued)
 }
 
 fn usage_to_snake(value: &Value) -> Value {
@@ -239,15 +217,17 @@ pub(crate) fn sanitize_message(message: &str) -> String {
 fn record_session_exit(
     store: &Mutex<Store>,
     sessions: &SessionMap,
-    session_id: &str,
+    key: SessionKey,
     runtime_generation: u64,
     reason: &str,
     detail: Option<&str>,
 ) {
+    let mut key = key;
     if let Ok(store) = store.lock() {
+        key = store.current_key(key);
         // An exit is a crash only while this generation still expected to
         // run; stop and restart own the exits they cause.
-        let crashed = store.lifecycle(session_id).is_some_and(|lifecycle| {
+        let crashed = store.lifecycle(key).is_some_and(|lifecycle| {
             lifecycle.generation() == runtime_generation
                 && matches!(
                     lifecycle.phase(),
@@ -257,20 +237,20 @@ fn record_session_exit(
         if crashed {
             let detail = detail.filter(|detail| !detail.is_empty());
             store.append_message(
-                session_id,
+                key,
                 MessageBody::notice(&detail.map_or_else(
                     || reason.to_owned(),
                     |detail| format!("{reason}; stderr: {detail}"),
                 )),
             );
         }
-        store.exited(session_id, runtime_generation, reason);
+        store.exited(key, runtime_generation, reason);
     }
     if let Ok(mut sessions) = sessions.write()
         && sessions
-            .get(session_id)
+            .get(&key)
             .is_some_and(|runtime| runtime.generation() == runtime_generation)
     {
-        sessions.remove(session_id);
+        sessions.remove(&key);
     }
 }

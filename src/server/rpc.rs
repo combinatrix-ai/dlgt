@@ -12,6 +12,7 @@ use crate::paths;
 use crate::protocol::{Request, Response, SessionRecord};
 use crate::requests::{ProviderRequest, RequestKind, RequestRecord};
 use crate::server::receipts::validate_request_id;
+use crate::state::SessionKey;
 
 #[derive(Debug)]
 pub(crate) struct ActionHint {
@@ -110,9 +111,10 @@ impl Daemon {
                 ))
                 && let Some(selector) = request.params.get("session").and_then(Value::as_str)
             {
-                if let Ok(Some(session)) =
-                    self.lock_store().map(|store| store.get_session(selector))
-                {
+                if let Ok(Some((key, session))) = self.lock_store().map(|store| {
+                    let key = store.resolve(selector)?;
+                    Some((key, store.session(key)?))
+                }) {
                     if session.id.starts_with("internal:") {
                         error.launch_id = Some(session.id.clone());
                     } else {
@@ -120,7 +122,7 @@ impl Daemon {
                     }
                     error.session_state = Some(session.state.public_name().to_owned());
                     if error.code == "SESSION_BLOCKED" && error.session_id.is_some() {
-                        self.describe_blocked(&session, error);
+                        self.describe_blocked(key, &session, error);
                     }
                 } else if selector
                     .split_once(':')
@@ -134,12 +136,14 @@ impl Daemon {
     }
 
     /// Name the pending Requests and the command that answers the first one.
-    fn describe_blocked(&self, session: &SessionRecord, error: &mut crate::protocol::RpcError) {
+    fn describe_blocked(
+        &self,
+        key: SessionKey,
+        session: &SessionRecord,
+        error: &mut crate::protocol::RpcError,
+    ) {
         let Ok(store) = self.lock_store() else { return };
-        let pending = store
-            .session_uid(&session.id)
-            .map(|uid| store.pending_requests(&uid))
-            .unwrap_or_default();
+        let pending = store.pending_requests(key);
         drop(store);
         let Some(first) = pending.first() else { return };
         let answer = answer_action(first);
@@ -170,11 +174,11 @@ impl Daemon {
                     store
                         .list_sessions()
                         .into_iter()
-                        .filter(|session| {
+                        .filter(|(_, session)| {
                             !session.id.starts_with("internal:")
                                 && (include_all || !session.state.is_terminal())
                         })
-                        .map(|session| public_session_locked(&store, &session))
+                        .map(|(key, session)| public_session_locked(&store, key, &session))
                         .collect(),
                 ))
             }

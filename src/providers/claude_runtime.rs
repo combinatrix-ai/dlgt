@@ -1,21 +1,22 @@
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::{AgentRuntime, LaunchError, promote_session, record_session_exit};
+use super::{AgentRuntime, LaunchError, publish_session_id, record_session_exit};
 use crate::ops::cancel::spawn_claude_cancel_control;
 use crate::ops::canonical_session_id;
 use crate::provider::{LaunchOptions, claude_command};
 use crate::providers::claude::{self, ClaudeProcess, ClaudeTurns};
 use crate::server::{Daemon, test_pause};
+use crate::state::SessionKey;
 
 impl Daemon {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn spawn_claude_runtime(
         &self,
-        runtime_session_id: &Arc<RwLock<String>>,
+        key: SessionKey,
         options: &LaunchOptions<'_>,
         startup_timeout: Duration,
         generation: u64,
@@ -26,15 +27,11 @@ impl Daemon {
 
         let event_store = Arc::clone(&self.store);
         let event_sessions = Arc::clone(&self.sessions);
-        let event_session_id = Arc::clone(runtime_session_id);
         let event_turns = Arc::clone(&turns);
         let event_process = Arc::clone(&process_slot);
         let event_changed = Arc::clone(&self.submission_changed);
         let event_generation = generation;
         let on_event = Arc::new(move |event: Value| {
-            let Ok(session_id) = event_session_id.read().map(|id| id.clone()) else {
-                return;
-            };
             let actions = {
                 let Ok(mut turns) = event_turns.lock() else {
                     return;
@@ -42,10 +39,10 @@ impl Daemon {
                 let Ok(store) = event_store.lock() else {
                     return;
                 };
-                if !store.runtime_generation_is_current(&session_id, event_generation) {
+                if !store.runtime_generation_is_current(key, event_generation) {
                     return;
                 }
-                claude::apply_event(&store, &session_id, event_generation, &mut turns, &event)
+                claude::apply_event(&store, key, event_generation, &mut turns, &event)
             };
             event_changed.notify_all();
             let actions = match actions {
@@ -63,7 +60,7 @@ impl Daemon {
                                 Arc::clone(&event_store),
                                 Arc::clone(&event_turns),
                                 process,
-                                session_id.clone(),
+                                key,
                                 turn_id,
                                 event_generation,
                             );
@@ -77,13 +74,12 @@ impl Daemon {
                     claude::Action::Rekey(provider_id) => {
                         test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_REKEY_MS");
                         let canonical = canonical_session_id("claude", &provider_id);
-                        if let Err(error) = promote_session(
+                        if let Err(error) = publish_session_id(
                             &event_store,
                             &event_sessions,
-                            &session_id,
-                            &canonical,
-                            &event_session_id,
+                            key,
                             event_generation,
+                            &canonical,
                         ) {
                             eprintln!("dlgt failed to rekey a rotated Claude session: {error:#}");
                         }
@@ -94,7 +90,6 @@ impl Daemon {
 
         let exit_store = Arc::clone(&self.store);
         let exit_sessions = Arc::clone(&self.sessions);
-        let exit_session_id = Arc::clone(runtime_session_id);
         let exit_process = Arc::clone(&process_slot);
         let exit_changed = Arc::clone(&self.submission_changed);
         let exit_generation = generation;
@@ -107,16 +102,14 @@ impl Daemon {
                 .get()
                 .and_then(Weak::upgrade)
                 .map(|process| process.final_stderr_tail());
-            if let Ok(session_id) = exit_session_id.read().map(|id| id.clone()) {
-                record_session_exit(
-                    &exit_store,
-                    &exit_sessions,
-                    &session_id,
-                    exit_generation,
-                    &reason,
-                    detail.as_deref(),
-                );
-            }
+            record_session_exit(
+                &exit_store,
+                &exit_sessions,
+                key,
+                exit_generation,
+                &reason,
+                detail.as_deref(),
+            );
             exit_changed.notify_all();
         });
 
@@ -136,10 +129,9 @@ impl Daemon {
             }
         };
         if let Some(mode) = ready.get("current_permission_mode").and_then(Value::as_str)
-            && let Ok(session_id) = runtime_session_id.read()
             && let Ok(store) = self.store.lock()
         {
-            claude::apply_permission_mode(&store, &session_id, Some(mode));
+            claude::apply_permission_mode(&store, key, Some(mode));
         }
         Ok(Arc::new(AgentRuntime::Claude {
             process,

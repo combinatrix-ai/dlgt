@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -15,21 +15,21 @@ use crate::error::{Code, WithCode, coded, fail};
 use crate::protocol::{ApprovalsMode, Response, SessionRecord, SessionState};
 use crate::provider::{Agent, LaunchOptions, prepare_workspace};
 use crate::providers::acp_runtime::check_acp_approvals;
-use crate::providers::{AgentRuntime, acp, promote_session};
+use crate::providers::{AgentRuntime, acp, publish_session_id};
 use crate::server::rpc::{params_string, validate_alias, validate_session_metadata};
 use crate::server::{Daemon, test_pause};
-use crate::state::{NewSession, Store};
+use crate::state::{NewSession, SessionKey, Store};
 
 struct ProviderReservation {
     store: Arc<Mutex<Store>>,
     provider_ref: String,
-    session_id: String,
+    launch: SessionKey,
 }
 
 impl Drop for ProviderReservation {
     fn drop(&mut self) {
         if let Ok(store) = self.store.lock() {
-            store.release_provider_session(&self.provider_ref, &self.session_id);
+            store.release_provider_session(&self.provider_ref, self.launch);
         }
     }
 }
@@ -139,7 +139,8 @@ impl Daemon {
         };
 
         prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
-        for attempt in 0..16 {
+        let mut attempt = 0;
+        let key = loop {
             let inserted = self.lock_store()?.insert_session(&NewSession {
                 id: &id,
                 alias,
@@ -152,31 +153,32 @@ impl Daemon {
                 approvals,
             });
             match inserted {
-                Ok(()) => {
-                    let store = self.lock_store()?;
-                    store.set_auth_env(&id, auth_env.clone());
-                    store.set_home(&id, home.clone());
-                    store.set_harness_spec(&id, harness_spec.clone());
-                    break;
-                }
+                Ok(key) => break key,
                 Err(error) if error.to_string().contains("session id already") && attempt < 15 => {
+                    attempt += 1;
                     id = generate_internal_id();
                 }
                 Err(error) => return Err(error),
             }
+        };
+        {
+            let store = self.lock_store()?;
+            store.set_auth_env(key, auth_env.clone());
+            store.set_home(key, home.clone());
+            store.set_harness_spec(key, harness_spec.clone());
         }
         // The generation this create launches. Cleanup acts only on it, so a
         // restart that replaced the Session meanwhile is never failed by it.
         let generation = self
             .lock_store()?
-            .runtime_generation(&id)
+            .runtime_generation(key)
             .context("Session runtime generation is missing")?;
         let _provider_reservation = if let Some(provider_ref) = provider_ref.as_deref() {
             let reserved = self
                 .lock_store()?
-                .reserve_provider_session(provider_ref, &id);
+                .reserve_provider_session(provider_ref, key);
             if !reserved {
-                self.fail_unpublished(&id, generation, "provider conversation is already reserved");
+                self.fail_unpublished(key, generation, "provider conversation is already reserved");
                 fail!(
                     SessionBusy,
                     "provider conversation is already reserved: {provider_ref}"
@@ -185,16 +187,15 @@ impl Daemon {
             let reservation = ProviderReservation {
                 store: Arc::clone(&self.store),
                 provider_ref: provider_ref.to_owned(),
-                session_id: id.clone(),
+                launch: key,
             };
             Some(reservation)
         } else {
             None
         };
         self.lock_store()?
-            .record_event(Some(&id), None, "session.created");
-        let runtime_session_id = Arc::new(RwLock::new(id.clone()));
-        let runtime = self.launch_runtime(&id, &runtime_session_id, &options, startup_deadline)?;
+            .record_event(Some(key), None, "session.created");
+        let runtime = self.launch_runtime(key, &options, startup_deadline)?;
         let provider_id = match runtime.as_ref() {
             AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
             AgentRuntime::Claude { .. } => resume_provider_id
@@ -204,34 +205,30 @@ impl Daemon {
             AgentRuntime::Acp { session_id, .. } => session_id.clone(),
         };
         let canonical_id = canonical_session_id(agent.as_str(), &provider_id);
-        if let Err(error) = promote_session(
-            &self.store,
-            &self.sessions,
-            &id,
-            &canonical_id,
-            &runtime_session_id,
-            generation,
-        ) {
-            runtime.force_stop();
-            self.fail_unpublished(&id, generation, "failed to publish provider Session ID");
-            return Err(self.session_launch_failure(
-                generation,
-                &id,
-                &error.context("failed to publish provider Session ID"),
-                None,
-            ));
-        }
-        id = canonical_id;
+        let key =
+            match publish_session_id(&self.store, &self.sessions, key, generation, &canonical_id) {
+                Ok(key) => key,
+                Err(error) => {
+                    runtime.force_stop();
+                    self.fail_unpublished(key, generation, "failed to publish provider Session ID");
+                    return Err(self.session_launch_failure(
+                        generation,
+                        key,
+                        &error.context("failed to publish provider Session ID"),
+                        None,
+                    ));
+                }
+            };
         // The launch recorded its lifecycle against an internal ID that is
         // never published. Now that the Session has a public identity, record
         // the canonical timeline a caller can actually observe.
         {
             let store = self.lock_store()?;
-            store.record_event(Some(&id), None, "session.created");
-            store.record_event(Some(&id), None, "session.ready");
+            store.record_event(Some(key), None, "session.created");
+            store.record_event(Some(key), None, "session.ready");
             if !auth_env.is_empty() {
                 store.append_message(
-                    &id,
+                    key,
                     crate::messages::MessageBody::notice(&auth_env_notice(&auth_env)),
                 );
             }
@@ -241,21 +238,21 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or("");
         test_pause("DLGT_TEST_PAUSE_BEFORE_INITIAL_SUBMIT_MS");
-        let mut response = match self.submit_turn_to(
+        let mut response = match self.submit_initial_turn(
+            key,
+            generation,
             &json!({
-                "session": id,
                 "prompt": initial_prompt,
                 "correlation_id": correlation_id,
             }),
-            Some(generation),
         ) {
             Ok(result) => result,
             Err(error) => {
                 runtime.force_stop();
-                self.fail_unpublished(&id, generation, "initial prompt acceptance failed");
+                self.fail_unpublished(key, generation, "initial prompt acceptance failed");
                 return Err(self.session_launch_failure(
                     generation,
-                    &id,
+                    key,
                     &error.context("initial prompt acceptance failed"),
                     Some(runtime.stderr_tail()),
                 ));
@@ -274,14 +271,13 @@ impl Daemon {
     /// Session to `idle`. Every failure is recorded on the Session.
     fn launch_runtime(
         &self,
-        id: &str,
-        runtime_session_id: &Arc<RwLock<String>>,
+        key: SessionKey,
         options: &LaunchOptions<'_>,
         startup_deadline: Instant,
     ) -> Result<Arc<AgentRuntime>> {
         let generation = self
             .lock_store()?
-            .runtime_generation(id)
+            .runtime_generation(key)
             .context("Session runtime generation is missing")?;
         let timeout = startup_deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
@@ -290,41 +286,30 @@ impl Daemon {
                 "launch failed: provider startup deadline expired",
             );
             self.lock_store()?.fail_session(
-                id,
+                key,
                 generation,
                 "launch_failed",
                 "provider startup deadline expired",
             );
-            return Err(self.session_launch_failure(generation, id, &error, None));
+            return Err(self.session_launch_failure(generation, key, &error, None));
         }
         let spawned = match &options.agent {
-            Agent::Claude => {
-                self.spawn_claude_runtime(runtime_session_id, options, timeout, generation)
-            }
-            Agent::Codex => {
-                self.spawn_codex_runtime(runtime_session_id, options, timeout, generation)
-            }
-            Agent::Acp(_) => {
-                self.spawn_acp_runtime(runtime_session_id, options, timeout, generation)
-            }
+            Agent::Claude => self.spawn_claude_runtime(key, options, timeout, generation),
+            Agent::Codex => self.spawn_codex_runtime(key, options, timeout, generation),
+            Agent::Acp(_) => self.spawn_acp_runtime(key, options, timeout, generation),
         };
         let runtime = match spawned {
             Ok(runtime) => runtime,
             Err(failure) => {
-                let session_id = runtime_session_id
-                    .read()
-                    .map_or_else(|_| id.to_owned(), |id| id.clone());
-                let store = self.lock_store()?;
-                store.fail_session(
-                    &session_id,
+                self.lock_store()?.fail_session(
+                    key,
                     generation,
                     "launch_failed",
                     "the provider did not start",
                 );
-                drop(store);
                 return Err(self.session_launch_failure(
                     generation,
-                    &session_id,
+                    key,
                     &failure.error,
                     failure.detail,
                 ));
@@ -334,9 +319,9 @@ impl Daemon {
         // one step under the store lock (store, then runtime map), so a
         // launch that a restart replaced never displaces the replacement.
         let store = self.lock_store()?;
-        if !store.spawned(id, generation, Some(runtime.pid())) {
+        if !store.spawned(key, generation, Some(runtime.pid())) {
             store.fail_session(
-                id,
+                key,
                 generation,
                 "launch_failed",
                 "the provider process exited before the Session became ready",
@@ -345,7 +330,7 @@ impl Daemon {
             runtime.force_stop();
             return Err(self.session_launch_failure(
                 generation,
-                id,
+                key,
                 &anyhow!(
                     "launch failed: the provider process exited before the Session became ready"
                 ),
@@ -355,15 +340,15 @@ impl Daemon {
         self.sessions
             .write()
             .map_err(|_| anyhow!("session map lock poisoned"))?
-            .insert(id.to_owned(), Arc::clone(&runtime));
-        store.ready(id, generation);
+            .insert(store.current_key(key), Arc::clone(&runtime));
+        store.ready(key, generation);
         Ok(runtime)
     }
 
     /// Fail the generation a create launched, if it still owns the Session.
-    fn fail_unpublished(&self, id: &str, generation: u64, message: &str) {
+    fn fail_unpublished(&self, key: SessionKey, generation: u64, message: &str) {
         if let Ok(store) = self.lock_store() {
-            store.fail_session(id, generation, "launch_failed", message);
+            store.fail_session(key, generation, "launch_failed", message);
         }
     }
 
@@ -373,14 +358,12 @@ impl Daemon {
     fn session_launch_failure(
         &self,
         generation: u64,
-        session_id: &str,
+        key: SessionKey,
         error: &anyhow::Error,
         detail: Option<String>,
     ) -> anyhow::Error {
-        let session = self
-            .lock_store()
-            .ok()
-            .and_then(|store| store.get_session(session_id));
+        let session = self.lock_store().ok().and_then(|store| store.session(key));
+        let session_id = session.as_ref().map_or("", |session| session.id.as_str());
         let agent = session
             .as_ref()
             .and_then(|session| Agent::parse(&session.agent).ok());
@@ -393,7 +376,7 @@ impl Daemon {
         let login = spec.and_then(|spec| spec.login.clone());
         let failure = SessionLaunchFailure::new(session_id, agent, command, login, error, detail);
         if let Ok(store) = self.lock_store() {
-            store.set_launch_failure(session_id, generation, failure.to_json());
+            store.set_launch_failure(key, generation, failure.to_json());
         }
         failure.into()
     }
@@ -412,12 +395,12 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if let Ok(existing) = self.resolve_session(selector) {
+        if let Ok((key, existing)) = self.resolve_session(selector) {
             let live = self
                 .sessions
                 .read()
                 .map_err(|_| anyhow!("session map lock poisoned"))?
-                .contains_key(&existing.id);
+                .contains_key(&key);
             if live {
                 if existing.state == SessionState::Blocked {
                     fail!(SessionBlocked, "session blocked on input");
@@ -516,7 +499,7 @@ impl Daemon {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn restart_session(&self, params: &Value) -> Result<Value> {
-        let session = self.resolve_session(params_string(params, "session")?)?;
+        let (key, session) = self.resolve_session(params_string(params, "session")?)?;
         if matches!(
             session.state,
             SessionState::Starting | SessionState::Stopping | SessionState::Restarting
@@ -529,16 +512,16 @@ impl Daemon {
         }
         let expected_generation = self
             .lock_store()?
-            .runtime_generation(&session.id)
+            .runtime_generation(key)
             .context("Session runtime generation is missing")?;
         let previous_runtime = self
             .sessions
             .read()
             .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(&session.id)
+            .get(&key)
             .cloned();
         if let Some(runtime) = &previous_runtime {
-            self.answer_pending_acp_permissions(&session.id, runtime)?;
+            self.answer_pending_acp_permissions(key, runtime)?;
         }
         let provider_id = provider_id_from_session(&session)
             .context("session is unavailable because it has no provider conversation to resume")
@@ -594,7 +577,7 @@ impl Daemon {
         }
         if !self
             .lock_store()?
-            .begin_session_restart(&session.id, expected_generation)?
+            .begin_session_restart(key, expected_generation)?
         {
             fail!(
                 SessionUnavailable,
@@ -609,15 +592,14 @@ impl Daemon {
                     .sessions
                     .read()
                     .map_err(|_| anyhow!("session map lock poisoned"))?
-                    .contains_key(&session.id);
+                    .contains_key(&key);
                 if !active {
                     break;
                 }
                 if Instant::now() >= startup_deadline {
                     // Fail rather than stay `restarting`: a failed Session
                     // can be resumed, a stuck one cannot.
-                    self.lock_store()?
-                        .abandon_restart(&session.id, expected_generation);
+                    self.lock_store()?.abandon_restart(key, expected_generation);
                     fail!(
                         LaunchFailed,
                         "restart launch timed out while stopping the previous process"
@@ -627,25 +609,22 @@ impl Daemon {
             }
         } else {
             // No process of this generation is running.
-            self.lock_store()?.exited(
-                &session.id,
-                expected_generation,
-                "no provider process was running",
-            );
+            self.lock_store()?
+                .exited(key, expected_generation, "no provider process was running");
         }
         if !self
             .lock_store()?
-            .start_restarted_session(&session.id, expected_generation)
+            .start_restarted_session(key, expected_generation)
         {
             fail!(LaunchFailed, "session left restarting state before launch");
         }
         if Instant::now() >= startup_deadline {
             let generation = self
                 .lock_store()?
-                .runtime_generation(&session.id)
+                .runtime_generation(key)
                 .context("Session runtime generation is missing")?;
             self.lock_store()?.fail_session(
-                &session.id,
+                key,
                 generation,
                 "launch_failed",
                 "restart launch timed out before starting the replacement process",
@@ -658,23 +637,22 @@ impl Daemon {
         {
             let store = self.lock_store()?;
             // The replacement process reports its own effective mode.
-            store.set_requested_approvals(&session.id, session.approvals.requested);
-            store.set_auth_env(&session.id, auth_env.clone());
-            store.set_home(&session.id, next_home);
+            store.set_requested_approvals(key, session.approvals.requested);
+            store.set_auth_env(key, auth_env.clone());
+            store.set_home(key, next_home);
         }
-        let runtime_session_id = Arc::new(RwLock::new(session.id.clone()));
-        self.launch_runtime(&session.id, &runtime_session_id, &options, startup_deadline)
+        self.launch_runtime(key, &options, startup_deadline)
             .map_err(|error| {
                 crate::error::with_code(
                     error.context("session restart launch failed"),
                     Code::LaunchFailed,
                 )
             })?;
-        let current = self.resolve_session(&session.id)?;
-        let mut response = json!({"session": self.public_session(&current)?});
+        let current = self.session(key)?;
+        let mut response = json!({"session": self.public_session(key, &current)?});
         if !auth_env.is_empty() {
             self.lock_store()?.append_message(
-                &session.id,
+                key,
                 crate::messages::MessageBody::notice(&auth_env_notice(&auth_env)),
             );
             response["warning"] = json!(auth_env_notice(&auth_env));
@@ -847,8 +825,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{ProviderReservation, SessionLaunchFailure, generate_alias, generate_internal_id};
+    use crate::protocol::ApprovalsMode;
     use crate::provider::Agent;
-    use crate::state::Store;
+    use crate::state::{NewSession, Store};
 
     #[test]
     fn a_launch_failure_names_the_provider_command_and_carries_its_stderr() {
@@ -898,22 +877,40 @@ mod tests {
     #[test]
     fn provider_reservation_guard_releases_after_failure_scope() {
         let store = Arc::new(Mutex::new(Store::new()));
+        let launch = |id: &str| {
+            store
+                .lock()
+                .unwrap_or_else(|error| panic!("store lock failed: {error}"))
+                .insert_session(&NewSession {
+                    id,
+                    alias: id,
+                    title: "launch",
+                    agent: "claude",
+                    cwd: "/tmp",
+                    model: None,
+                    effort: None,
+                    harness_options: &[],
+                    approvals: ApprovalsMode::Auto,
+                })
+                .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"))
+        };
+        let (failed, retry) = (launch("internal:failed"), launch("internal:retry"));
         assert!(
             store
                 .lock()
                 .unwrap_or_else(|error| panic!("store lock failed: {error}"))
-                .reserve_provider_session("claude:provider", "internal:failed")
+                .reserve_provider_session("claude:provider", failed)
         );
         drop(ProviderReservation {
             store: Arc::clone(&store),
             provider_ref: "claude:provider".to_owned(),
-            session_id: "internal:failed".to_owned(),
+            launch: failed,
         });
         assert!(
             store
                 .lock()
                 .unwrap_or_else(|error| panic!("store lock failed: {error}"))
-                .reserve_provider_session("claude:provider", "internal:retry")
+                .reserve_provider_session("claude:provider", retry)
         );
     }
 

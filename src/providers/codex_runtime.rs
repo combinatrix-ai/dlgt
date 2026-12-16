@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -12,29 +12,25 @@ use crate::provider::{
 use crate::providers::codex::CodexConnection;
 use crate::providers::codex_events::{self, CodexItems};
 use crate::server::Daemon;
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 impl Daemon {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn spawn_codex_runtime(
         &self,
-        runtime_session_id: &Arc<RwLock<String>>,
+        key: SessionKey,
         options: &LaunchOptions<'_>,
         startup_timeout: Duration,
         generation: u64,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
         let event_store = Arc::clone(&self.store);
         let event_sessions = Arc::clone(&self.sessions);
-        let event_session_id = Arc::clone(runtime_session_id);
         let event_changed = Arc::clone(&self.submission_changed);
         let event_generation = generation;
         let items = Mutex::new(CodexItems::default());
         let handler = Arc::new(move |message: Value| {
             let request =
                 message.get("method").and_then(Value::as_str) == Some("dlgt/server/request");
-            let Ok(session_id) = event_session_id.read().map(|id| id.clone()) else {
-                return !request;
-            };
             let mut accepted = true;
             if message.get("method").and_then(Value::as_str) == Some("dlgt/transport/closed") {
                 let reason = message
@@ -44,7 +40,7 @@ impl Daemon {
                 record_session_exit(
                     &event_store,
                     &event_sessions,
-                    &session_id,
+                    key,
                     event_generation,
                     reason,
                     None,
@@ -52,15 +48,10 @@ impl Daemon {
             } else if let Ok(mut store) = event_store.lock()
                 && let Ok(mut items) = items.lock()
             {
-                if !store.runtime_generation_is_current(&session_id, event_generation) {
+                if !store.runtime_generation_is_current(key, event_generation) {
                     return !request;
                 }
-                match codex_events::apply_notification(
-                    &mut store,
-                    &session_id,
-                    &mut items,
-                    &message,
-                ) {
+                match codex_events::apply_notification(&mut store, key, &mut items, &message) {
                     Ok(result) => accepted = result,
                     Err(error) => {
                         eprintln!("dlgt failed to apply Codex notification: {error:#}");
@@ -107,10 +98,9 @@ impl Daemon {
                 })?
         };
         if let Some(model) = thread.get("model").and_then(Value::as_str)
-            && let Ok(session_id) = runtime_session_id.read()
             && let Ok(store) = self.store.lock()
         {
-            store.set_resolved_model(&session_id, model);
+            store.set_resolved_model(key, model);
         }
         control
             .set_thread_name(&thread_id, &provider_display_name(options.title))

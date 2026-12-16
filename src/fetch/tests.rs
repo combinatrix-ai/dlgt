@@ -10,11 +10,28 @@ use crate::fetch::render::{cli_wrapper_overhead, retention_gap, validate_continu
 use crate::ops::public_session;
 use crate::protocol::{ApprovalsMode, SessionState, TurnState};
 use crate::server::rpc::{SESSION_METADATA_LIMITS, classify_error, validate_session_metadata};
-use crate::state::{NewSession, Store};
+use crate::state::{NewSession, SessionKey, Store};
+
+/// A Session key for fixtures the renderer never looks up.
+fn fixture_key() -> SessionKey {
+    Store::new()
+        .insert_session(&NewSession {
+            id: "claude:x",
+            alias: "@x",
+            title: "x",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert fixture Session: {error}"))
+}
 
 fn fetch_options(max_bytes: usize, cursor: Option<crate::cursor::Cursor>) -> FetchOptions {
     FetchOptions {
-        scope: "su_test".to_owned(),
+        scope: fixture_key(),
         position: 1,
         incoming: None,
         cursor,
@@ -28,7 +45,7 @@ fn fetch_options(max_bytes: usize, cursor: Option<crate::cursor::Cursor>) -> Fet
 fn test_turn(execution_seq: i64, text: &str) -> crate::protocol::TurnRecord {
     crate::protocol::TurnRecord {
         id: format!("turn_{execution_seq}"),
-        session_id: "claude:x".to_owned(),
+        session: fixture_key(),
         execution_seq,
         prompt: "p".to_owned(),
         state: TurnState::Completed,

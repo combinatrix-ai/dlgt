@@ -7,28 +7,27 @@ use serde_json::{Value, json};
 use super::Daemon;
 use crate::cursor;
 use crate::error::{Code, WithCode, fail};
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 /// Acceptance receipts retained per daemon, evicted first-in-first-out.
 const REQUEST_RECEIPT_LIMIT: usize = 1024;
 
 impl Daemon {
     /// Position an observation cursor immediately before an acceptance.
-    pub(crate) fn acceptance_cursor(store: &Store, session_id: &str) -> Result<String> {
-        let uid = store
-            .session_uid(session_id)
-            .with_context(|| format!("session not found: {session_id}"))
-            .code(Code::NotFound)?;
+    pub(crate) fn acceptance_cursor(store: &Store, key: SessionKey) -> Result<String> {
+        if store.session(key).is_none() {
+            fail!(NotFound, "session not found");
+        }
         let mut cursor = cursor::Cursor::new();
         cursor.e = store.latest_event_seq();
         cursor.set_session(cursor::SessionCursor {
-            m: store.message_head(&uid),
-            x: store.latest_result_seq(&uid),
+            m: store.message_head(key),
+            x: store.latest_result_seq(key),
             px: None,
             po: 0,
         });
-        let position = store.reserve_cursor(&uid);
-        store.store_cursor(&uid, position, cursor);
+        let position = store.reserve_cursor(key);
+        store.store_cursor(key, position, cursor);
         Ok(position.to_string())
     }
 
@@ -73,12 +72,9 @@ fn refresh_submission_receipt_from_store(store: &Store, receipt: &mut Value) {
     let Some(execution_seq) = receipt.get("execution_seq").and_then(Value::as_i64) else {
         return;
     };
-    let current_session_id = store
-        .session_uid(session_id)
-        .and_then(|uid| store.session_for_uid(&uid))
-        .map_or_else(|| session_id.to_owned(), |session| session.id);
     if store
-        .turn_for_execution(&current_session_id, execution_seq)
+        .resolve(session_id)
+        .and_then(|key| store.turn_for_execution(key, execution_seq))
         .is_none_or(|turn| turn.started_at_ms.is_none())
     {
         return;
@@ -295,11 +291,13 @@ mod tests {
     fn pending_submission_receipt_upgrades_across_session_rekey() {
         let store = ready_store("claude");
         store
-            .insert_turn("turn_1", "claude:thread-1", "hello")
+            .insert_turn("turn_1", store.key("claude:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+        let key = store.key("claude:thread-1");
+        let generation = store.runtime_generation(key).unwrap_or_default();
         store
-            .rekey_session("claude:thread-1", "claude:thread-2")
+            .bind_session_id(key, generation, "claude:thread-2")
             .unwrap_or_else(|error| panic!("failed to rekey session: {error}"));
         let mut receipt = json!({
             "session": {"id": "claude:thread-1"},

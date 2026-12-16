@@ -19,17 +19,17 @@ use crate::providers::AgentRuntime;
 use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
-use crate::state::{Store, now_ms};
+use crate::state::{SessionKey, Store, now_ms};
 
 impl Daemon {
-    fn public_session(&self, session: &SessionRecord) -> Result<Value> {
+    fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Result<Value> {
         let store = self.lock_store()?;
-        Ok(public_session_locked(&store, session))
+        Ok(public_session_locked(&store, key, session))
     }
 
     fn answer_pending_acp_permissions(
         &self,
-        session_id: &str,
+        key: SessionKey,
         runtime: &AgentRuntime,
     ) -> Result<()> {
         let AgentRuntime::Acp { control, .. } = runtime else {
@@ -37,11 +37,8 @@ impl Daemon {
         };
         let permissions = {
             let store = self.lock_store()?;
-            let Some(uid) = store.session_uid(session_id) else {
-                return Ok(());
-            };
             store
-                .pending_requests(&uid)
+                .pending_requests(key)
                 .into_iter()
                 .filter(|request| {
                     matches!(
@@ -65,17 +62,17 @@ impl Daemon {
     }
 
     pub(crate) fn stop_session(&self, params: &Value) -> Result<Value> {
-        let session = self.resolve_session(params_string(params, "session")?)?;
-        let runtime = self.runtime(&session.id)?;
+        let (key, session) = self.resolve_session(params_string(params, "session")?)?;
+        let runtime = self.runtime(key, &session)?;
         let force = params
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.answer_pending_acp_permissions(&session.id, &runtime)?;
+        self.answer_pending_acp_permissions(key, &runtime)?;
         // Stop the generation this request found; a restart in between owns
         // the Session now. A stop already in progress can still be forced.
         self.lock_store()?
-            .begin_stop(&session.id, runtime.generation(), force)
+            .begin_stop(key, runtime.generation(), force)
             .map_err(|refusal| refusal.into_error(&session.id))?;
         if force {
             runtime.force_stop();
@@ -86,8 +83,11 @@ impl Daemon {
     }
 
     /// Resolve a selector to a Session whose provider process is live.
-    fn live_session(&self, selector: &str) -> Result<(SessionRecord, Arc<AgentRuntime>)> {
-        let session = self.resolve_session(selector).map_err(|_| {
+    fn live_session(
+        &self,
+        selector: &str,
+    ) -> Result<(SessionKey, SessionRecord, Arc<AgentRuntime>)> {
+        let (key, session) = self.resolve_session(selector).map_err(|_| {
             coded(
                 Code::SessionNotRunning,
                 format!(
@@ -95,11 +95,17 @@ impl Daemon {
                 ),
             )
         })?;
+        let runtime = self.live_runtime(key, &session)?;
+        Ok((key, session, runtime))
+    }
+
+    /// The provider process of a Session that can take work.
+    fn live_runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<Arc<AgentRuntime>> {
         let runtime = self
             .sessions
             .read()
             .map_err(|_| anyhow!("session map lock poisoned"))?
-            .get(&session.id)
+            .get(&key)
             .cloned();
         match runtime {
             Some(runtime)
@@ -111,7 +117,7 @@ impl Daemon {
                         | SessionState::Stopping
                 ) =>
             {
-                Ok((session, runtime))
+                Ok(runtime)
             }
             _ => fail!(
                 SessionNotRunning,
@@ -122,19 +128,16 @@ impl Daemon {
     }
 
     pub(crate) fn read_session(&self, params: &Value) -> Result<Value> {
-        let session = self.resolve_session(params_string(params, "session")?)?;
+        let (key, session) = self.resolve_session(params_string(params, "session")?)?;
         let store = self.lock_store()?;
-        let latest = store.latest_turn(&session.id);
+        let latest = store.latest_turn(key);
         // A running execution must not hide the answer to the previous one.
-        let result = store.latest_terminal_turn(&session.id);
+        let result = store.latest_terminal_turn(key);
         let launch_failure = (session.state == SessionState::Failed)
-            .then(|| store.launch_failure(&session.id))
+            .then(|| store.launch_failure(key))
             .flatten();
-        let requests = store
-            .session_uid(&session.id)
-            .map(|uid| store.pending_requests(&uid))
-            .unwrap_or_default();
-        let public = public_session_locked(&store, &session);
+        let requests = store.pending_requests(key);
+        let public = public_session_locked(&store, key, &session);
         drop(store);
         let mut value = json!({
             "session": public,
@@ -310,7 +313,7 @@ fn clamp_busy_metrics(busy_for_ms: u64, last_event_age_ms: Option<u64>) -> BusyM
     }
 }
 
-fn busy_metrics(store: &Store, session: &SessionRecord) -> Option<BusyMetrics> {
+fn busy_metrics(store: &Store, key: SessionKey, session: &SessionRecord) -> Option<BusyMetrics> {
     if session.state != SessionState::Busy {
         return None;
     }
@@ -326,15 +329,19 @@ fn busy_metrics(store: &Store, session: &SessionRecord) -> Option<BusyMetrics> {
         .map_or(0, |turn| age(turn.created_at_ms));
     Some(clamp_busy_metrics(
         busy_for_ms,
-        store.last_provider_event_ms(&session.id).map(age),
+        store.last_provider_event_ms(key).map(age),
     ))
 }
 
 /// Build the public snapshot from an already-held store guard. The store
 /// mutex is not reentrant, so composite readers that take one cut under the
 /// lock use this directly.
-pub(crate) fn public_session_locked(store: &Store, session: &SessionRecord) -> Value {
-    public_session_with_metrics(session, busy_metrics(store, session))
+pub(crate) fn public_session_locked(
+    store: &Store,
+    key: SessionKey,
+    session: &SessionRecord,
+) -> Value {
+    public_session_with_metrics(session, busy_metrics(store, key, session))
 }
 
 #[cfg(test)]
@@ -486,9 +493,9 @@ mod tests {
     fn busy_public_session_exposes_bounded_diagnostic_ages() {
         let store = ready_store("codex");
         store
-            .insert_turn("turn_busy", "codex:thread-1", "hello")
+            .insert_turn("turn_busy", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        store.set_session_state("codex:thread-1", SessionState::Busy);
+        store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
         let session = store
             .get_session("codex:thread-1")
             .unwrap_or_else(|| panic!("session missing"));
@@ -541,7 +548,7 @@ mod tests {
     fn public_result_exposes_sequence_but_not_internal_turn_identity() {
         let store = ready_store("codex");
         let turn = store
-            .insert_turn("turn_private", "codex:thread-1", "hello")
+            .insert_turn("turn_private", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert_eq!(turn.execution_seq, 1);
         assert!(store.mark_turn_started("turn_private", Some("provider_private")));
@@ -570,14 +577,14 @@ mod tests {
     fn restart_interrupt_result_uses_a_structured_error_object() {
         let store = ready_store("codex");
         store
-            .insert_turn("turn_restart", "codex:thread-1", "hello")
+            .insert_turn("turn_restart", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         let generation = store
-            .runtime_generation("codex:thread-1")
+            .runtime_generation(store.key("codex:thread-1"))
             .unwrap_or_default();
         assert!(
             store
-                .begin_session_restart("codex:thread-1", generation)
+                .begin_session_restart(store.key("codex:thread-1"), generation)
                 .unwrap_or(false)
         );
         let turn = store
@@ -596,7 +603,7 @@ mod tests {
     fn session_home_appears_in_public_snapshot_and_resume_command() {
         let codex_store = ready_store("codex");
         codex_store.set_home(
-            "codex:thread-1",
+            codex_store.key("codex:thread-1"),
             Some("/Users/tester/.codex-pfn".to_owned()),
         );
         let codex = codex_store
@@ -610,7 +617,7 @@ mod tests {
 
         let claude_store = ready_store("claude");
         claude_store.set_home(
-            "claude:thread-1",
+            claude_store.key("claude:thread-1"),
             Some("/Users/tester/My Claude".to_owned()),
         );
         let claude = claude_store

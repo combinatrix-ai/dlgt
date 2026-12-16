@@ -14,6 +14,7 @@ use crate::providers::codex_runtime::CodexStart;
 use crate::providers::{AgentRuntime, sanitize_message};
 use crate::server::rpc::{ActionHint, params_string};
 use crate::server::{Daemon, test_pause};
+use crate::state::SessionKey;
 
 /// A short confirmation window covers the normal provider acknowledgement
 /// without turning submission into observation. Expiry is a successful
@@ -21,6 +22,7 @@ use crate::server::{Daemon, test_pause};
 const SUBMISSION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SteerDelivery<'a> {
+    key: SessionKey,
     session: &'a SessionRecord,
     turn: &'a TurnRecord,
     runtime_generation: u64,
@@ -29,19 +31,35 @@ struct SteerDelivery<'a> {
 }
 
 impl Daemon {
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn submit_turn(&self, params: &Value) -> Result<Value> {
-        self.submit_turn_to(params, None)
+        let (key, session, runtime) = self.live_session(params_string(params, "session")?)?;
+        self.submit_turn_to(key, &session, &runtime, params)
     }
 
-    /// Accept a prompt for the live runtime, or only for `generation` when the
-    /// caller launched that runtime itself and must not reach a replacement.
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn submit_turn_to(&self, params: &Value, generation: Option<u64>) -> Result<Value> {
-        let (session, runtime) = self.live_session(params_string(params, "session")?)?;
-        if generation.is_some_and(|generation| generation != runtime.generation()) {
+    /// Accept the first prompt of a Session the caller launched, only for the
+    /// generation it launched: a restart in between owns the Session now.
+    pub(super) fn submit_initial_turn(
+        &self,
+        key: SessionKey,
+        generation: u64,
+        params: &Value,
+    ) -> Result<Value> {
+        let session = self.session(key)?;
+        let runtime = self.live_runtime(key, &session)?;
+        if generation != runtime.generation() {
             return Err(crate::lifecycle::Refusal::Stale.into_error(&session.id));
         }
+        self.submit_turn_to(key, &session, &runtime, params)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn submit_turn_to(
+        &self,
+        key: SessionKey,
+        session: &SessionRecord,
+        runtime: &Arc<AgentRuntime>,
+        params: &Value,
+    ) -> Result<Value> {
         if session.state == SessionState::Blocked {
             fail!(SessionBlocked, "session blocked on input");
         }
@@ -72,14 +90,8 @@ impl Daemon {
                 // The reservation is for the runtime captured above; a
                 // restart in between makes the lifecycle refuse it as stale.
                 let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, &session.id)?;
-                let turn = store.submit_turn(
-                    &turn_id,
-                    &session.id,
-                    runtime.generation(),
-                    prompt,
-                    false,
-                )?;
+                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
+                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
                 (turn, acceptance_cursor)
             }
             AgentRuntime::Claude { turns, .. } => {
@@ -92,14 +104,8 @@ impl Daemon {
                 // The reservation is for the runtime captured above; a
                 // restart in between makes the lifecycle refuse it as stale.
                 let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, &session.id)?;
-                let turn = store.submit_turn(
-                    &turn_id,
-                    &session.id,
-                    runtime.generation(),
-                    prompt,
-                    false,
-                )?;
+                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
+                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
                 test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_RESERVATION_MS");
                 turns.begin(claude_uuid.as_deref().unwrap_or_default());
                 (turn, acceptance_cursor)
@@ -109,14 +115,8 @@ impl Daemon {
                     .lock()
                     .map_err(|_| anyhow!("ACP turn state lock poisoned"))?;
                 let store = self.lock_store()?;
-                let acceptance_cursor = Self::acceptance_cursor(&store, &session.id)?;
-                let turn = store.submit_turn(
-                    &turn_id,
-                    &session.id,
-                    runtime.generation(),
-                    prompt,
-                    false,
-                )?;
+                let acceptance_cursor = Self::acceptance_cursor(&store, key)?;
+                let turn = store.submit_turn(&turn_id, key, runtime.generation(), prompt, false)?;
                 acp_turn.begin(&turn_id, turn.execution_seq);
                 (turn, acceptance_cursor)
             }
@@ -124,7 +124,7 @@ impl Daemon {
         // Build a receipt-safe snapshot before provider delivery. After the
         // delivery boundary, internal observation failures must degrade to a
         // pending receipt rather than erase idempotency and invite a retry.
-        let fallback_public_session = self.public_session(&session)?;
+        let fallback_public_session = self.public_session(key, session)?;
         let mut synchronously_confirmed = false;
         let mut window_spent = false;
         // One receipt window covers delivery and acknowledgement together.
@@ -185,7 +185,7 @@ impl Daemon {
                     store: Arc::clone(&self.store),
                     control: Arc::clone(control),
                     provider_session_id: provider_session_id.clone(),
-                    session_id: session.id.clone(),
+                    session: key,
                     turn_id: turn_id.clone(),
                     generation: runtime.generation(),
                     turn: Arc::clone(acp_turn),
@@ -205,8 +205,8 @@ impl Daemon {
                     .unwrap_or(false));
         let submission = if confirmed { "confirmed" } else { "pending" };
         let public_session = self
-            .resolve_session(&session.id)
-            .and_then(|current| self.public_session(&current))
+            .session(key)
+            .and_then(|current| self.public_session(key, &current))
             .unwrap_or(fallback_public_session);
         let mut result = json!({
             "session": public_session,
@@ -230,7 +230,7 @@ impl Daemon {
     /// Add a message to the execution that is already running. Never creates
     /// an execution, never queues work for later, and never interrupts.
     pub(crate) fn steer_turn(&self, params: &Value) -> Result<Value> {
-        let (session, runtime) = self.live_session(params_string(params, "session")?)?;
+        let (key, session, runtime) = self.live_session(params_string(params, "session")?)?;
         let text = params_string(params, "prompt")?;
         if text.is_empty() {
             fail!(InvalidArgument, "prompt must not be empty");
@@ -268,6 +268,7 @@ impl Daemon {
         let runtime_generation = runtime.generation();
         let attempt_id = Uuid::new_v4().to_string();
         let delivery = SteerDelivery {
+            key,
             session: &session,
             turn: &turn,
             runtime_generation,
@@ -285,9 +286,9 @@ impl Daemon {
             } => self.steer_claude(&delivery, process, turn_state)?,
             AgentRuntime::Acp { .. } => unreachable!("ACP steering returned UNSUPPORTED above"),
         };
-        let current = self.resolve_session(&session.id)?;
+        let current = self.session(key)?;
         Ok(json!({
-            "session": self.public_session(&current)?,
+            "session": self.public_session(key, &current)?,
             "execution_seq": turn.execution_seq,
             "steer": "accepted",
             "cursor": cursor,
@@ -295,7 +296,7 @@ impl Daemon {
     }
 
     pub(crate) fn steer_interrupt(&self, params: &Value) -> Result<Value> {
-        let (session, _) = self.live_session(params_string(params, "session")?)?;
+        let (_, session, _) = self.live_session(params_string(params, "session")?)?;
         if session.state == SessionState::Idle {
             fail!(
                 NoActiveExecution,
@@ -356,7 +357,7 @@ impl Daemon {
         let cursor = {
             let store = self.lock_store()?;
             if !store.execution_is_current(
-                &delivery.session.id,
+                delivery.key,
                 delivery.runtime_generation,
                 &delivery.turn.id,
                 delivery.turn.execution_seq,
@@ -367,9 +368,9 @@ impl Daemon {
                     delivery.session.id
                 );
             }
-            let cursor = Self::acceptance_cursor(&store, &delivery.session.id)?;
+            let cursor = Self::acceptance_cursor(&store, delivery.key)?;
             if !store.begin_steer_attempt(
-                &delivery.session.id,
+                delivery.key,
                 delivery.runtime_generation,
                 &delivery.turn.id,
                 delivery.turn.execution_seq,
@@ -386,7 +387,7 @@ impl Daemon {
         };
         let delivered = control.steer_turn(thread_id, provider_turn_id, delivery.text);
         self.lock_store()?.finish_steer_attempt(
-            &delivery.session.id,
+            delivery.key,
             delivery.runtime_generation,
             delivery.attempt_id,
             delivery.text,
@@ -407,7 +408,7 @@ impl Daemon {
             .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
         let store = self.lock_store()?;
         if !store.execution_is_current(
-            &delivery.session.id,
+            delivery.key,
             delivery.runtime_generation,
             &delivery.turn.id,
             delivery.turn.execution_seq,
@@ -418,9 +419,9 @@ impl Daemon {
                 delivery.session.id
             );
         }
-        let cursor = Self::acceptance_cursor(&store, &delivery.session.id)?;
+        let cursor = Self::acceptance_cursor(&store, delivery.key)?;
         if !store.begin_steer_attempt(
-            &delivery.session.id,
+            delivery.key,
             delivery.runtime_generation,
             &delivery.turn.id,
             delivery.turn.execution_seq,
@@ -441,7 +442,7 @@ impl Daemon {
                 .lock()
                 .map_err(|_| anyhow!("Claude turn lock poisoned"))?;
             self.lock_store()?.finish_steer_attempt(
-                &delivery.session.id,
+                delivery.key,
                 delivery.runtime_generation,
                 delivery.attempt_id,
                 delivery.text,

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -16,13 +16,13 @@ use crate::provider::LaunchOptions;
 use crate::providers::acp::{self, AcpConnection};
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
 use crate::server::Daemon;
-use crate::state::Store;
+use crate::state::{SessionKey, Store};
 
 impl Daemon {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn spawn_acp_runtime(
         &self,
-        runtime_session_id: &Arc<RwLock<String>>,
+        key: SessionKey,
         options: &LaunchOptions<'_>,
         startup_timeout: Duration,
         generation: u64,
@@ -40,16 +40,12 @@ impl Daemon {
         let connection_slot: Arc<OnceLock<Weak<AcpConnection>>> = Arc::new(OnceLock::new());
         let event_store = Arc::clone(&self.store);
         let event_sessions = Arc::clone(&self.sessions);
-        let event_session_id = Arc::clone(runtime_session_id);
         let event_turn = Arc::clone(&turn);
         let event_connection = Arc::clone(&connection_slot);
         let event_discard_replay = Arc::clone(&discard_replay);
         let event_changed = Arc::clone(&self.submission_changed);
         let on_event: acp::NotificationHandler = Arc::new(move |message: Value| {
             let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-            let Ok(session_id) = event_session_id.read().map(|id| id.clone()) else {
-                return message.get("id").is_none();
-            };
             let accepted = match method {
                 "dlgt/transport/closed" => {
                     let reason = message
@@ -63,7 +59,7 @@ impl Daemon {
                     record_session_exit(
                         &event_store,
                         &event_sessions,
-                        &session_id,
+                        key,
                         generation,
                         reason,
                         detail.as_deref(),
@@ -72,7 +68,7 @@ impl Daemon {
                 }
                 "session/update" if event_discard_replay.load(Ordering::Acquire) => true,
                 "session/update" => {
-                    handle_acp_update(&event_store, &session_id, generation, &event_turn, &message)
+                    handle_acp_update(&event_store, key, generation, &event_turn, &message)
                 }
                 "session/request_permission" | "elicitation/create" => event_connection
                     .get()
@@ -80,7 +76,7 @@ impl Daemon {
                     .is_some_and(|connection| {
                         handle_acp_request(
                             &event_store,
-                            &session_id,
+                            key,
                             generation,
                             &event_turn,
                             &message,
@@ -193,12 +189,10 @@ impl Daemon {
             error,
             detail: Some(control.stderr_tail()),
         })?;
-        if let Ok(session_id) = runtime_session_id.read()
-            && let Ok(store) = self.store.lock()
-        {
-            store.set_agent_info(&session_id, initialized.get("agentInfo").cloned());
+        if let Ok(store) = self.store.lock() {
+            store.set_agent_info(key, initialized.get("agentInfo").cloned());
             if let Some(model) = resolved_model.as_deref() {
-                store.set_resolved_model(&session_id, model);
+                store.set_resolved_model(key, model);
             }
         }
         Ok(Arc::new(AgentRuntime::Acp {
@@ -353,7 +347,7 @@ pub(crate) fn check_acp_approvals(
 
 fn handle_acp_update(
     store: &Mutex<Store>,
-    session_id: &str,
+    key: SessionKey,
     generation: u64,
     turn: &Mutex<AcpTurnState>,
     message: &Value,
@@ -372,10 +366,10 @@ fn handle_acp_update(
     let Ok(store) = store.lock() else {
         return false;
     };
-    if !store.runtime_generation_is_current(session_id, generation) {
+    if !store.runtime_generation_is_current(key, generation) {
         return true;
     }
-    store.touch_provider(session_id);
+    store.touch_provider(key);
     if acp::update_confirms_prompt(kind) {
         store.mark_turn_started(&turn_id, None);
     }
@@ -442,9 +436,9 @@ fn handle_acp_update(
     if let Some(body) = body {
         // Chunks join until another message interrupts them.
         if let Some((seq, text)) = turn.flush_chunks() {
-            store.append_execution_message(session_id, seq, MessageBody::assistant(&text));
+            store.append_execution_message(key, seq, MessageBody::assistant(&text));
         }
-        store.append_execution_message(session_id, turn.execution_seq, body);
+        store.append_execution_message(key, turn.execution_seq, body);
     }
     true
 }
@@ -474,7 +468,7 @@ fn acp_permission_draft(id: &str, params: &Value, cwd: Option<String>) -> Reques
 /// stalled agent must not freeze every other Session.
 fn handle_acp_request(
     store: &Mutex<Store>,
-    session_id: &str,
+    key: SessionKey,
     generation: u64,
     turn: &Mutex<AcpTurnState>,
     message: &Value,
@@ -495,15 +489,15 @@ fn handle_acp_request(
     let Ok(store) = store.lock() else {
         return false;
     };
-    if !store.runtime_generation_is_current(session_id, generation) {
+    if !store.runtime_generation_is_current(key, generation) {
         return false;
     }
     store.mark_turn_started(&turn_id, None);
-    store.touch_provider(session_id);
+    store.touch_provider(key);
     if let Some((seq, text)) = turn.flush_chunks() {
-        store.append_execution_message(session_id, seq, MessageBody::assistant(&text));
+        store.append_execution_message(key, seq, MessageBody::assistant(&text));
     }
-    let session = store.get_session(session_id);
+    let session = store.session(key);
     let cwd = session.as_ref().map(|session| session.cwd.clone());
     let draft = match method {
         "session/request_permission" => acp_permission_draft(&id, &params, cwd),
@@ -514,7 +508,7 @@ fn handle_acp_request(
                 .is_some_and(|mode| mode.as_str() == Some("form") || mode.get("schema").is_some());
             if !form {
                 store.append_execution_message(
-                    session_id,
+                    key,
                     turn.execution_seq,
                     MessageBody::notice("ACP URL-mode elicitation was declined"),
                 );
@@ -550,7 +544,7 @@ fn handle_acp_request(
         }
         _ => return false,
     };
-    if store.open_request(session_id, draft).is_none() {
+    if store.open_request(key, draft).is_none() {
         drop(store);
         drop(turn);
         let canceled = if method == "session/request_permission" {
@@ -569,7 +563,7 @@ pub(crate) struct AcpPrompt {
     pub(crate) store: Arc<Mutex<Store>>,
     pub(crate) control: Arc<AcpConnection>,
     pub(crate) provider_session_id: String,
-    pub(crate) session_id: String,
+    pub(crate) session: SessionKey,
     pub(crate) turn_id: String,
     pub(crate) generation: u64,
     pub(crate) turn: Arc<Mutex<AcpTurnState>>,
@@ -586,14 +580,14 @@ impl AcpPrompt {
             .map(|mut turn| turn.end())
             .unwrap_or_default();
         let Ok(store) = self.store.lock() else { return };
-        if !store.runtime_generation_is_current(&self.session_id, self.generation) {
+        if !store.runtime_generation_is_current(self.session, self.generation) {
             return;
         }
         store.mark_turn_started(&self.turn_id, None);
         self.submission_changed.notify_all();
         if !pending_chunks.is_empty() {
             store.append_execution_message(
-                &self.session_id,
+                self.session,
                 execution_seq,
                 MessageBody::assistant(&pending_chunks),
             );
@@ -663,9 +657,16 @@ mod tests {
     use crate::protocol::{ApprovalsMode, HarnessSpec, TurnState};
     use crate::providers::AcpTurnState;
     use crate::server::tests::ready_store;
-    use crate::state::Store;
+    use crate::state::{SessionKey, Store};
 
     const AGY_SESSION: &str = "agy:thread-1";
+
+    fn agy_key(store: &Mutex<Store>) -> SessionKey {
+        store
+            .lock()
+            .unwrap_or_else(|_| panic!("store lock poisoned"))
+            .key(AGY_SESSION)
+    }
 
     fn agy_spec() -> HarnessSpec {
         crate::config::Config::default()
@@ -677,10 +678,10 @@ mod tests {
     fn prompted_agy() -> (Mutex<Store>, Mutex<AcpTurnState>, u64) {
         let store = ready_store("agy");
         let turn = store
-            .insert_turn("turn_1", AGY_SESSION, "hello")
+            .insert_turn("turn_1", store.key(AGY_SESSION), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         let generation = store
-            .runtime_generation(AGY_SESSION)
+            .runtime_generation(store.key(AGY_SESSION))
             .unwrap_or_else(|| panic!("generation missing"));
         let mut acp_turn = AcpTurnState::default();
         acp_turn.begin("turn_1", turn.execution_seq);
@@ -718,7 +719,7 @@ mod tests {
             let agent_reader = scope.spawn(move || {
                 handle_acp_request(
                     store,
-                    AGY_SESSION,
+                    agy_key(store),
                     generation,
                     turn,
                     request,
@@ -766,11 +767,9 @@ mod tests {
         let store = store
             .lock()
             .unwrap_or_else(|_| panic!("store lock poisoned"));
-        let uid = store
-            .session_uid(AGY_SESSION)
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key(AGY_SESSION);
         let notices = store
-            .messages_after(&uid, 0, 16)
+            .messages_after(uid, 0, 16)
             .messages
             .iter()
             .map(|message| serde_json::to_value(message).unwrap_or_default())
@@ -778,7 +777,7 @@ mod tests {
             .map(|message| message["text"].clone())
             .collect::<Vec<_>>();
         assert_eq!(notices, [json!("ACP URL-mode elicitation was declined")]);
-        assert!(store.pending_requests(&uid).is_empty());
+        assert!(store.pending_requests(uid).is_empty());
     }
 
     #[test]
@@ -807,10 +806,8 @@ mod tests {
         let store = store
             .lock()
             .unwrap_or_else(|_| panic!("store lock poisoned"));
-        let uid = store
-            .session_uid(AGY_SESSION)
-            .unwrap_or_else(|| panic!("session uid missing"));
-        assert!(store.pending_requests(&uid).is_empty());
+        let uid = store.key(AGY_SESSION);
+        assert!(store.pending_requests(uid).is_empty());
     }
 
     #[test]
@@ -824,7 +821,7 @@ mod tests {
         ] {
             assert!(handle_acp_update(
                 &store,
-                AGY_SESSION,
+                agy_key(&store),
                 generation,
                 &turn,
                 &agy_update(&update)
@@ -833,7 +830,7 @@ mod tests {
         }
         assert!(handle_acp_update(
             &store,
-            AGY_SESSION,
+            agy_key(&store),
             generation,
             &turn,
             &agy_update(&json!({
@@ -869,16 +866,20 @@ mod tests {
                    "status": "completed",
                    "content": [{"type": "content", "content": {"type": "text", "text": "Command exited with code 0."}}]}),
         ] {
-            handle_acp_update(&store, AGY_SESSION, generation, &turn, &agy_update(&update));
+            handle_acp_update(
+                &store,
+                agy_key(&store),
+                generation,
+                &turn,
+                &agy_update(&update),
+            );
         }
         let store = store
             .lock()
             .unwrap_or_else(|_| panic!("store lock poisoned"));
-        let uid = store
-            .session_uid(AGY_SESSION)
-            .unwrap_or_else(|| panic!("session uid missing"));
+        let uid = store.key(AGY_SESSION);
         let messages = store
-            .messages_after(&uid, 0, 16)
+            .messages_after(uid, 0, 16)
             .messages
             .iter()
             .map(|message| serde_json::to_value(message).unwrap_or_default())
@@ -899,7 +900,7 @@ mod tests {
     fn an_acp_session_without_an_approvals_mapping_reports_the_agent_default() {
         let store = ready_store("opencode");
         store.set_harness_spec(
-            "opencode:thread-1",
+            store.key("opencode:thread-1"),
             Some(HarnessSpec {
                 command: vec!["opencode".to_owned(), "acp".to_owned()],
                 ..HarnessSpec::default()
@@ -920,8 +921,8 @@ mod tests {
     #[test]
     fn an_acp_session_with_an_approvals_mapping_reports_its_mode_and_resume_command() {
         let store = ready_store("agy");
-        store.set_harness_spec(AGY_SESSION, Some(agy_spec()));
-        store.set_requested_approvals(AGY_SESSION, ApprovalsMode::Ask);
+        store.set_harness_spec(store.key(AGY_SESSION), Some(agy_spec()));
+        store.set_requested_approvals(store.key(AGY_SESSION), ApprovalsMode::Ask);
         let session = store
             .get_session(AGY_SESSION)
             .unwrap_or_else(|| panic!("session missing"));

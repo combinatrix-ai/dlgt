@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::{FinishTurn, SteerAttempt, Store, now_ms};
+use super::{FinishTurn, SessionKey, SteerAttempt, Store, now_ms};
 use crate::error::{Code, WithCode, fail};
 use crate::lifecycle::{CancelProgress, Event, Generation, Outcome as RunOutcome};
 use crate::messages::MessageBody;
@@ -9,9 +9,9 @@ use crate::protocol::{SessionState, TurnRecord, TurnState};
 
 impl Store {
     #[cfg(test)]
-    pub fn insert_turn(&self, id: &str, session_id: &str, prompt: &str) -> Result<TurnRecord> {
-        let generation = self.runtime_generation(session_id).unwrap_or_default();
-        self.submit_turn(id, session_id, generation, prompt, false)
+    pub fn insert_turn(&self, id: &str, key: SessionKey, prompt: &str) -> Result<TurnRecord> {
+        let generation = self.runtime_generation(key).unwrap_or_default();
+        self.submit_turn(id, key, generation, prompt, false)
     }
 
     /// Accept a prompt: reserve its execution and move the Session to busy
@@ -20,31 +20,32 @@ impl Store {
     pub fn submit_turn(
         &self,
         id: &str,
-        session_id: &str,
+        key: SessionKey,
         generation: Generation,
         prompt: &str,
         acknowledged: bool,
     ) -> Result<TurnRecord> {
-        let turn = {
+        let (turn, session_id) = {
             let state = self.state.borrow();
             if state.turns.contains_key(id) {
                 bail!("turn id already exists");
             }
-            if !state.sessions.contains_key(session_id) {
+            let key = state.ids.current(key);
+            let Some(session) = state.sessions.get(&key) else {
                 fail!(NotFound, "session not found");
-            }
+            };
             let execution_seq = state
                 .turns
                 .values()
-                .filter(|turn| turn.session_id == session_id)
+                .filter(|turn| state.owns(key, turn))
                 .map(|turn| turn.execution_seq)
                 .max()
                 .unwrap_or(0)
                 + 1;
             let now = now_ms();
-            TurnRecord {
+            let turn = TurnRecord {
                 id: id.to_owned(),
-                session_id: session_id.to_owned(),
+                session: key,
                 execution_seq,
                 prompt: prompt.to_owned(),
                 state: if acknowledged {
@@ -63,7 +64,8 @@ impl Store {
                 started_at_ms: acknowledged.then_some(now),
                 completed_at_ms: None,
                 usage: None,
-            }
+            };
+            (turn, session.record.id.clone())
         };
         // The turn must exist before the transition records its events.
         self.state
@@ -71,7 +73,7 @@ impl Store {
             .turns
             .insert(id.to_owned(), turn.clone());
         let submitted = self.transition(
-            session_id,
+            key,
             generation,
             &Event::Submit {
                 turn_id: id,
@@ -82,7 +84,7 @@ impl Store {
         );
         if let Err(refusal) = submitted {
             self.state.borrow_mut().turns.remove(id);
-            return Err(refusal.into_error(session_id));
+            return Err(refusal.into_error(&session_id));
         }
         Ok(turn)
     }
@@ -94,48 +96,46 @@ impl Store {
     /// The execution bound to `provider_turn_id` in this Session, if any.
     pub fn execution_for_provider_turn(
         &self,
-        session_id: &str,
+        key: SessionKey,
         provider_turn_id: &str,
     ) -> Option<i64> {
-        let session_id = self.session_key(session_id);
-        self.state
-            .borrow()
+        let state = self.state.borrow();
+        state
             .turns
             .values()
             .find(|turn| {
-                turn.session_id == session_id
-                    && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
+                state.owns(key, turn) && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
             })
             .map(|turn| turn.execution_seq)
     }
 
-    pub fn turn_for_execution(&self, session_id: &str, execution_seq: i64) -> Option<TurnRecord> {
-        self.state
-            .borrow()
+    pub fn turn_for_execution(&self, key: SessionKey, execution_seq: i64) -> Option<TurnRecord> {
+        let state = self.state.borrow();
+        state
             .turns
             .values()
-            .find(|turn| turn.session_id == session_id && turn.execution_seq == execution_seq)
+            .find(|turn| state.owns(key, turn) && turn.execution_seq == execution_seq)
             .cloned()
     }
 
     /// Newest retained *terminal* result. An execution that is still running
     /// must not hide the answer the caller has not read yet.
-    pub fn latest_terminal_turn(&self, session_id: &str) -> Option<TurnRecord> {
-        self.state
-            .borrow()
+    pub fn latest_terminal_turn(&self, key: SessionKey) -> Option<TurnRecord> {
+        let state = self.state.borrow();
+        state
             .turns
             .values()
-            .filter(|turn| turn.session_id == session_id && turn.state.is_terminal())
+            .filter(|turn| state.owns(key, turn) && turn.state.is_terminal())
             .max_by_key(|turn| turn.execution_seq)
             .cloned()
     }
 
-    pub fn latest_turn(&self, session_id: &str) -> Option<TurnRecord> {
-        self.state
-            .borrow()
+    pub fn latest_turn(&self, key: SessionKey) -> Option<TurnRecord> {
+        let state = self.state.borrow();
+        state
             .turns
             .values()
-            .filter(|turn| turn.session_id == session_id)
+            .filter(|turn| state.owns(key, turn))
             .max_by_key(|turn| turn.execution_seq)
             .cloned()
     }
@@ -290,7 +290,7 @@ impl Store {
         runtime_generation: u64,
         controls: usize,
     ) -> Result<bool> {
-        let (session_id, seq) = {
+        let (key, seq) = {
             let state = self.state.borrow();
             let Some(turn) = state.turns.get(id) else {
                 fail!(NotFound, "turn not found");
@@ -298,11 +298,11 @@ impl Store {
             if !turn.state.is_active() {
                 return Ok(false);
             }
-            (turn.session_id.clone(), turn.execution_seq)
+            (turn.session, turn.execution_seq)
         };
         if self
             .transition(
-                &session_id,
+                key,
                 runtime_generation,
                 &Event::Cancel { seq, controls },
                 None,
@@ -339,7 +339,7 @@ impl Store {
     fn canceling_execution(&self, id: &str) -> Option<CancelProgress> {
         let state = self.state.borrow();
         let turn = state.turns.get(id)?;
-        let execution = state.sessions.get(&turn.session_id)?.lifecycle.active()?;
+        let execution = state.session(turn.session)?.lifecycle.active()?;
         (execution.seq == turn.execution_seq)
             .then_some(execution.cancel)
             .flatten()
@@ -353,8 +353,7 @@ impl Store {
         };
         turn.state.is_terminal()
             && state
-                .sessions
-                .get(&turn.session_id)
+                .session(turn.session)
                 .and_then(|session| session.lifecycle.active())
                 .is_none_or(|execution| execution.seq != turn.execution_seq)
     }
@@ -368,17 +367,17 @@ impl Store {
         code: &str,
         message: &str,
     ) -> bool {
-        let Some((session_id, seq)) = self
+        let Some((key, seq)) = self
             .state
             .borrow()
             .turns
             .get(id)
-            .map(|turn| (turn.session_id.clone(), turn.execution_seq))
+            .map(|turn| (turn.session, turn.execution_seq))
         else {
             return false;
         };
         self.transition(
-            &session_id,
+            key,
             runtime_generation,
             &Event::Fail { seq: Some(seq) },
             Some((code, message)),
@@ -419,14 +418,13 @@ impl Store {
         let state = self.state.borrow();
         let turn = state.turns.get(id)?;
         state
-            .sessions
-            .get(&turn.session_id)
+            .session(turn.session)
             .map(|session| session.lifecycle.generation())
     }
 
     pub fn begin_steer_attempt(
         &self,
-        session_id: &str,
+        key: SessionKey,
         runtime_generation: u64,
         turn_id: &str,
         execution_seq: i64,
@@ -434,7 +432,8 @@ impl Store {
         text: &str,
     ) -> bool {
         let mut state = self.state.borrow_mut();
-        let Some(session) = state.sessions.get(session_id) else {
+        let key = state.ids.current(key);
+        let Some(session) = state.sessions.get(&key) else {
             return false;
         };
         if session.lifecycle.generation() != runtime_generation
@@ -448,11 +447,10 @@ impl Store {
         {
             return false;
         }
-        let uid = session.uid.clone();
         state.steer_attempts.insert(
             attempt_id.to_owned(),
             SteerAttempt {
-                session_uid: uid.clone(),
+                session: key,
                 runtime_generation,
                 turn_id: turn_id.to_owned(),
                 execution_seq,
@@ -460,7 +458,7 @@ impl Store {
         );
         state
             .messages
-            .entry(uid)
+            .entry(key)
             .or_default()
             .push(Some(execution_seq), MessageBody::steer(text, false, false));
         true
@@ -468,7 +466,7 @@ impl Store {
 
     pub fn finish_steer_attempt(
         &self,
-        session_id: &str,
+        key: SessionKey,
         runtime_generation: u64,
         attempt_id: &str,
         text: &str,
@@ -478,15 +476,15 @@ impl Store {
         let Some(attempt) = state.steer_attempts.get(attempt_id).cloned() else {
             return false;
         };
-        let Some(session) = state.sessions.get(session_id) else {
+        let key = state.ids.current(key);
+        let Some(session) = state.sessions.get(&key) else {
             state.steer_attempts.remove(attempt_id);
             return false;
         };
-        let uid = session.uid.clone();
         let session_generation = session.lifecycle.generation();
         let session_state = session.record.state;
         let active_turn_id = session.record.active_turn_id.clone();
-        let owned_attempt = attempt.session_uid == uid
+        let owned_attempt = attempt.session == key
             && attempt.runtime_generation == runtime_generation
             && state.turns.get(&attempt.turn_id).is_some_and(|turn| {
                 turn.execution_seq == attempt.execution_seq && (delivered || turn.state.is_active())
@@ -498,7 +496,7 @@ impl Store {
         if !owned_attempt || !session_owns_generation || !delivered && !execution_is_active {
             return false;
         }
-        state.messages.entry(uid).or_default().push(
+        state.messages.entry(key).or_default().push(
             Some(attempt.execution_seq),
             MessageBody::steer(text, delivered, !delivered),
         );
@@ -507,7 +505,7 @@ impl Store {
 
     pub fn expire_steer_attempt(
         &self,
-        session_id: &str,
+        key: SessionKey,
         runtime_generation: u64,
         attempt_id: &str,
         text: &str,
@@ -516,15 +514,15 @@ impl Store {
         let Some(attempt) = state.steer_attempts.get(attempt_id).cloned() else {
             return false;
         };
-        let Some(session) = state.sessions.get(session_id) else {
+        let key = state.ids.current(key);
+        let Some(session) = state.sessions.get(&key) else {
             state.steer_attempts.remove(attempt_id);
             return false;
         };
-        let uid = session.uid.clone();
         let session_generation = session.lifecycle.generation();
         let active_turn_id = session.record.active_turn_id.clone();
         let session_state = session.record.state;
-        let owns_generation = attempt.session_uid == uid
+        let owns_generation = attempt.session == key
             && attempt.runtime_generation == runtime_generation
             && attempt.runtime_generation == session_generation
             && active_turn_id.as_deref() == Some(attempt.turn_id.as_str())
@@ -537,7 +535,7 @@ impl Store {
         if !owns_generation {
             return false;
         }
-        state.messages.entry(uid).or_default().push(
+        state.messages.entry(key).or_default().push(
             Some(attempt.execution_seq),
             MessageBody::steer(text, false, true),
         );
