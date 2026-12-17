@@ -2,6 +2,7 @@
 //! Session state, messages, and Requests.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -22,11 +23,13 @@ const HELD_REPORT_LIMIT: usize = 1024;
 const HELD_REPORT_BYTES: usize = 4 * 1024 * 1024;
 
 /// A Codex notification made ready for the Hub before its lock is taken: a
-/// report that ends a turn keeps only what applying it reads, and `bytes` is
+/// report that ends a turn keeps only what applying it reads, an item
+/// notification comes with what it adds to its execution, and `bytes` is
 /// what the report takes as one JSON line, escapes included.
 #[derive(Debug)]
 pub struct Report {
     message: Value,
+    item: Option<ItemReport>,
     bytes: usize,
 }
 
@@ -38,7 +41,12 @@ impl Report {
         } else {
             line_len
         };
-        Self { message, bytes }
+        let item = item_report(&mut message);
+        Self {
+            message,
+            item,
+            bytes,
+        }
     }
 
     /// The report `message` is when Codex sends it as one compact JSON line.
@@ -81,6 +89,115 @@ fn compact_turn_end(message: &mut Value) -> bool {
     true
 }
 
+/// What an item notification adds to its execution.
+#[derive(Debug)]
+enum ItemReport {
+    /// A tool item started. `summary` says what it does, for an approval
+    /// request about it to name.
+    Started {
+        id: String,
+        summary: Arc<String>,
+        message: MessageBody,
+    },
+    /// A tool item completed.
+    Completed { id: String, message: MessageBody },
+    /// The agent said something.
+    Said(MessageBody),
+}
+
+/// Work out what an item notification adds to its execution, if anything.
+/// Text a tool item's summary keeps, such as a command of any size, is moved
+/// out of `message` rather than copied, and the Hub only shares it.
+fn item_report(message: &mut Value) -> Option<ItemReport> {
+    let completed = match message.get("method").and_then(Value::as_str)? {
+        "item/started" => false,
+        "item/completed" => true,
+        _ => return None,
+    };
+    let item = message.pointer_mut("/params/item")?;
+    let id = text_of(item, "id")?.to_owned();
+    let kind = text_of(item, "type")?;
+    if kind == "agentMessage" {
+        return completed
+            .then(|| text_of(item, "text"))
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| ItemReport::Said(MessageBody::assistant(text)));
+    }
+    let (tool, summary) = match kind {
+        "commandExecution" => ("exec".to_owned(), take_text(item, "command")?),
+        "fileChange" => (
+            "apply_patch".to_owned(),
+            item.get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|change| text_of(change, "path"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        "mcpToolCall" => (
+            format!(
+                "{}.{}",
+                text_of(item, "server").unwrap_or("mcp"),
+                text_of(item, "tool").unwrap_or("tool")
+            ),
+            item.get("arguments").map(input_summary).unwrap_or_default(),
+        ),
+        "dynamicToolCall" => (
+            text_of(item, "tool").unwrap_or("tool").to_owned(),
+            item.get("arguments").map(input_summary).unwrap_or_default(),
+        ),
+        "webSearch" => (
+            "web_search".to_owned(),
+            take_text(item, "query").unwrap_or_default(),
+        ),
+        "collabAgentToolCall" => (
+            text_of(item, "tool").unwrap_or("agent").to_owned(),
+            take_text(item, "prompt").unwrap_or_default(),
+        ),
+        _ => return None,
+    };
+    if !completed {
+        let message = MessageBody::tool_call(&tool, &summary);
+        return Some(ItemReport::Started {
+            id,
+            summary: Arc::new(summary),
+            message,
+        });
+    }
+    let status = text_of(item, "status").unwrap_or("completed");
+    let exit_code = item.get("exitCode").and_then(Value::as_i64);
+    let ok = !matches!(status, "failed" | "declined")
+        && exit_code.is_none_or(|code| code == 0)
+        && item.get("error").is_none_or(Value::is_null)
+        && item.get("success").and_then(Value::as_bool) != Some(false);
+    let output = brief(text_of(item, "aggregatedOutput").unwrap_or_default());
+    let outcome = if !output.is_empty() {
+        output
+    } else if let Some(code) = exit_code {
+        format!("exit {code}")
+    } else {
+        status.to_owned()
+    };
+    Some(ItemReport::Completed {
+        id,
+        message: MessageBody::tool_result(&tool, ok, &outcome),
+    })
+}
+
+fn text_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value.get(name).and_then(Value::as_str)
+}
+
+/// Move the text `value` has as `name` out of it, leaving it empty.
+fn take_text(value: &mut Value, name: &str) -> Option<String> {
+    match value.get_mut(name)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
 /// What dlgt carries from one notification of a Codex generation to the
 /// next.
 ///
@@ -94,9 +211,9 @@ pub struct CodexTurns {
     /// Notifications that name a turn not bound yet, held while the active
     /// execution waits for the `turn/start` response naming its own turn.
     held: HeldReports,
-    /// What each started item is, by execution and item ID, so a later
-    /// approval request can say which tool it is about.
-    items: HashMap<i64, HashMap<String, (String, String)>>,
+    /// What each started tool item does, by execution and item ID, so a
+    /// later approval request can say what it approves.
+    items: HashMap<i64, HashMap<String, Arc<String>>>,
 }
 
 /// Notifications held while an execution waits for its `turn/start`
@@ -176,98 +293,42 @@ impl CodexTurns {
         self.bound.insert(provider_turn_id.to_owned(), execution);
     }
 
-    /// The message one item notification of the execution `seq` stands for,
-    /// if any.
-    fn message(&mut self, seq: Option<i64>, completed: bool, item: &Value) -> Option<MessageBody> {
-        let text = |name: &str| item.get(name).and_then(Value::as_str);
-        let id = text("id")?;
-        let kind = text("type")?;
-        if kind == "agentMessage" {
-            return completed
-                .then(|| text("text"))
-                .flatten()
-                .filter(|text| !text.trim().is_empty())
-                .map(MessageBody::assistant);
-        }
-        let (tool, summary) = match kind {
-            "commandExecution" => ("exec".to_owned(), text("command")?.to_owned()),
-            "fileChange" => (
-                "apply_patch".to_owned(),
-                item.get("changes")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|change| change.get("path").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            "mcpToolCall" => (
-                format!(
-                    "{}.{}",
-                    text("server").unwrap_or("mcp"),
-                    text("tool").unwrap_or("tool")
-                ),
-                item.get("arguments").map(input_summary).unwrap_or_default(),
-            ),
-            "dynamicToolCall" => (
-                text("tool").unwrap_or("tool").to_owned(),
-                item.get("arguments").map(input_summary).unwrap_or_default(),
-            ),
-            "webSearch" => (
-                "web_search".to_owned(),
-                text("query").unwrap_or_default().to_owned(),
-            ),
-            "collabAgentToolCall" => (
-                text("tool").unwrap_or("agent").to_owned(),
-                text("prompt").unwrap_or_default().to_owned(),
-            ),
-            _ => return None,
-        };
-        if !completed {
-            if let Some(seq) = seq {
-                self.items
-                    .entry(seq)
-                    .or_default()
-                    .insert(id.to_owned(), (tool.clone(), summary.clone()));
+    /// Keep what an item notification of the execution `seq` says about its
+    /// item, and return the message it stands for.
+    fn note(&mut self, seq: Option<i64>, item: ItemReport) -> MessageBody {
+        match item {
+            ItemReport::Started {
+                id,
+                summary,
+                message,
+            } => {
+                if let Some(seq) = seq {
+                    self.items.entry(seq).or_default().insert(id, summary);
+                }
+                message
             }
-            return Some(MessageBody::tool_call(&tool, &summary));
+            ItemReport::Completed { id, message } => {
+                if let Some(items) = seq.and_then(|seq| self.items.get_mut(&seq)) {
+                    items.remove(&id);
+                }
+                message
+            }
+            ItemReport::Said(message) => message,
         }
-        if let Some(items) = seq.and_then(|seq| self.items.get_mut(&seq)) {
-            items.remove(id);
-        }
-        let status = text("status").unwrap_or("completed");
-        let exit_code = item.get("exitCode").and_then(Value::as_i64);
-        let ok = !matches!(status, "failed" | "declined")
-            && exit_code.is_none_or(|code| code == 0)
-            && item.get("error").is_none_or(Value::is_null)
-            && item.get("success").and_then(Value::as_bool) != Some(false);
-        let output = brief(text("aggregatedOutput").unwrap_or_default());
-        let outcome = if !output.is_empty() {
-            output
-        } else if let Some(code) = exit_code {
-            format!("exit {code}")
-        } else {
-            status.to_owned()
-        };
-        Some(MessageBody::tool_result(&tool, ok, &outcome))
     }
 
     /// What dlgt remembers about the item of `execution` a server request is
     /// about.
-    fn item_of(&self, execution: ExecLease, request: &Value) -> Option<(String, String)> {
+    fn item_of(&self, execution: ExecLease, request: &Value) -> Option<Arc<String>> {
         let id = request.pointer("/params/itemId").and_then(Value::as_str)?;
         self.items.get(&execution.seq())?.get(id).cloned()
     }
 
-    /// The Request one server request stands for. `item` is what dlgt
-    /// remembers about the thread item it is about: drafting reads nothing
-    /// else of the projection, so it can run outside the Hub.
+    /// The Request one server request stands for. `item` is the summary
+    /// dlgt kept of the thread item it is about: drafting reads nothing else
+    /// of the projection, so it can run outside the Hub.
     #[allow(clippy::too_many_lines)]
-    fn request(
-        session_cwd: &str,
-        item: Option<&(String, String)>,
-        request: &Value,
-    ) -> Option<RequestDraft> {
+    fn request(session_cwd: &str, item: Option<&str>, request: &Value) -> Option<RequestDraft> {
         let method = request.get("method").and_then(Value::as_str)?;
         let provider_key = request.get("id")?.to_string();
         let params = request.get("params").unwrap_or(&Value::Null);
@@ -299,8 +360,8 @@ impl CodexTurns {
         Some(match method {
             "item/commandExecution/requestApproval" => {
                 let command = text("command")
+                    .or(item)
                     .map(str::to_owned)
-                    .or_else(|| item.map(|(_, summary)| summary.clone()))
                     .unwrap_or_default();
                 approval(
                     ProviderRequest::CodexCommand,
@@ -310,7 +371,7 @@ impl CodexTurns {
                 )
             }
             "item/fileChange/requestApproval" => {
-                let files = item.map(|(_, summary)| summary.clone()).unwrap_or_default();
+                let files = item.map(str::to_owned).unwrap_or_default();
                 approval(
                     ProviderRequest::CodexFileChange,
                     "apply_patch",
@@ -443,7 +504,7 @@ pub fn apply_notification(
         }
         return Ok(holding.kept);
     }
-    apply_to_bound(state, lease, turns, &session, report.message)?;
+    apply_to_bound(state, lease, turns, &session, report)?;
     Ok(true)
 }
 
@@ -529,8 +590,11 @@ fn apply_to_bound(
     lease: GenLease,
     turns: &mut CodexTurns,
     session: &SessionRecord,
-    mut message: Value,
+    report: Report,
 ) -> Result<()> {
+    let Report {
+        mut message, item, ..
+    } = report;
     let key = lease.key();
     let method = message
         .get("method")
@@ -659,7 +723,7 @@ fn apply_to_bound(
             if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
-            let Some(item) = params.get("item") else {
+            let Some(item) = item else {
                 return Ok(());
             };
             // The item's execution is settled before anything is recorded
@@ -670,9 +734,8 @@ fn apply_to_bound(
                 Owner::Execution(execution) => Some(execution.seq()),
                 Owner::Unbound => return Ok(()),
             };
-            if let Some(body) = turns.message(seq, method == "item/completed", item) {
-                state.append_execution_message(key, seq, body);
-            }
+            let body = turns.note(seq, item);
+            state.append_execution_message(key, seq, body);
         }
         "item/autoApprovalReview/completed" => {
             if !codex_thread_matches(session, params)? {
@@ -780,7 +843,7 @@ fn open_measured_server_request(
     let Some((cwd, item, execution)) = found else {
         return false;
     };
-    let Some(draft) = CodexTurns::request(&cwd, item.as_ref(), params) else {
+    let Some(draft) = CodexTurns::request(&cwd, item.as_deref().map(String::as_str), params) else {
         return false;
     };
     let fits = fits(&draft);
@@ -1207,6 +1270,29 @@ mod tests {
         let public = hub.with(|store| store.open_requests(key))[0].public();
         assert_eq!(public["tool"], "apply_patch");
         assert_eq!(public["summary"], "src/a.rs src/b.rs");
+    }
+
+    #[test]
+    fn a_started_commands_text_is_kept_as_it_came_never_copied() {
+        let (mut store, mut turns) = busy_store();
+        let command = "x".repeat(2 * 1024 * 1024);
+        let sent = command.as_ptr();
+        let mut started = json!({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "provider-turn",
+            "item": {"type": "commandExecution", "id": "cmd-1"}}});
+        started["params"]["item"]["command"] = serde_json::Value::String(command);
+        let lease = store.lease(store.key("codex:thread-1"));
+        apply_notification(&mut store, lease, &mut turns, Report::as_sent(started))
+            .unwrap_or_else(|error| panic!("failed to apply the item: {error}"));
+
+        let execution = store
+            .active_execution(lease)
+            .unwrap_or_else(|| panic!("turn_1 is not running"));
+        let approval = json!({"params": {"itemId": "cmd-1"}});
+        let kept = turns
+            .item_of(execution, &approval)
+            .map(|summary| summary.as_ptr());
+        assert_eq!(kept, Some(sent), "the command was copied");
     }
 
     #[test]
