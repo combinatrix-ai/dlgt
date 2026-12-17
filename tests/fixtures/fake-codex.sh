@@ -15,6 +15,10 @@
 #                                            <path> exists
 #   DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN=N
 #                                            then reports another whole turn
+#   DLGT_FAKE_START_AFTER_ACK=1              and at once after the
+#                                            acknowledgement starts a turn
+#                                            nobody submitted, held until
+#                                            interrupted
 # DLGT_FAKE_FOREIGN_ERROR_AT_TURN=N reports errors of another turn while turn
 # N runs.
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
@@ -154,6 +158,12 @@ while IFS= read -r line; do
           while [ ! -e "$DLGT_FAKE_HOLD_ACK_AFTER_REPORT" ]; do sleep 0.02; done
         fi
         reply "{\"turn\":{\"id\":\"$turn\"}}"
+        if [ -n "${DLGT_FAKE_START_AFTER_ACK:-}" ]; then
+          turns=$((turns + 1))
+          turn=turn-$turns
+          notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
+          holding=1
+        fi
         continue
       fi
       reply "{\"turn\":{\"id\":\"$turn\"}}"

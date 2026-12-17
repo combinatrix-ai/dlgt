@@ -608,6 +608,13 @@ fn apply_to_bound(
                 final_message,
                 error,
             )?;
+            // Codex ended a canceled execution's turn: the interrupt, that
+            // cancel's one control, has nothing left to stop. The cancel
+            // settles before the next report is read, so a turn Codex starts
+            // next becomes an execution of its own.
+            if state.cancel_provider_finished(execution) {
+                state.finish_cancel_control(execution);
+            }
             // The lifecycle records the result event; a report that matched
             // no execution is recorded here, as a diagnostic.
             let settled = completed

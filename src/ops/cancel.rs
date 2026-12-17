@@ -332,8 +332,9 @@ fn cancel_target_is_current(state: &State, execution: ExecLease) -> bool {
 /// What the Codex cancel of an execution still has to send.
 #[derive(Debug, PartialEq, Eq)]
 enum CodexInterrupt {
-    /// Nothing: the cancel no longer owns its Session, or Codex reported
-    /// the end of the turn on its own and the interrupt settled unsent.
+    /// Nothing: the cancel no longer owns its Session. Codex reporting the
+    /// end of the turn on its own settles the cancel with the interrupt
+    /// unsent.
     Settled,
     /// The `turn/start` response has not named the turn yet.
     Unnamed,
@@ -341,13 +342,8 @@ enum CodexInterrupt {
     Turn(String),
 }
 
-fn codex_interrupt(state: &mut State, execution: ExecLease) -> CodexInterrupt {
+fn codex_interrupt(state: &State, execution: ExecLease) -> CodexInterrupt {
     if !cancel_target_is_current(state, execution) {
-        return CodexInterrupt::Settled;
-    }
-    if state.cancel_provider_finished(execution) {
-        // An interrupt could only reach a turn that is already over.
-        state.finish_cancel_control(execution);
         return CodexInterrupt::Settled;
     }
     state
@@ -482,16 +478,13 @@ mod tests {
         report(&mut store, &mut turns, &completed("provider-turn"));
         claim_cancel(&mut store, execution, 1)
             .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
-        assert_eq!(
-            codex_interrupt(&mut store, execution),
-            CodexInterrupt::Unnamed
-        );
+        assert_eq!(codex_interrupt(&store, execution), CodexInterrupt::Unnamed);
 
         bind_turn(&mut store, &mut turns, execution, "provider-turn")
             .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
 
         assert_eq!(
-            codex_interrupt(&mut store, execution),
+            codex_interrupt(&store, execution),
             CodexInterrupt::Settled,
             "the cancel interrupts a turn Codex already reported over"
         );
@@ -506,7 +499,7 @@ mod tests {
         claim_cancel(&mut store, execution, 1)
             .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
         assert_eq!(
-            codex_interrupt(&mut store, execution),
+            codex_interrupt(&store, execution),
             CodexInterrupt::Turn("provider-turn".to_owned())
         );
 
@@ -514,10 +507,44 @@ mod tests {
         // then refuses the interrupt.
         report(&mut store, &mut turns, &completed("provider-turn"));
 
-        assert_eq!(
-            codex_interrupt(&mut store, execution),
-            CodexInterrupt::Settled
-        );
+        assert_eq!(codex_interrupt(&store, execution), CodexInterrupt::Settled);
         settled_idle(&store, execution);
+    }
+
+    #[test]
+    fn a_turn_codex_starts_right_after_a_canceled_turn_ended_runs_as_its_own_execution() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        report(&mut store, &mut turns, &started("A"));
+        report(&mut store, &mut turns, &completed("A"));
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        bind_turn(&mut store, &mut turns, execution, "A")
+            .unwrap_or_else(|error| panic!("failed to bind A: {error}"));
+        // Codex starts its next turn before the cancel worker looks again.
+        report(&mut store, &mut turns, &started("C"));
+
+        let key = execution.key();
+        let next = store.active_execution(store.lease(key));
+        assert_eq!(
+            next.and_then(|next| store.execution_of(next))
+                .and_then(ExecView::provider_turn_id),
+            Some("C"),
+            "turn C is an execution of its own"
+        );
+        assert_eq!(
+            store.execution_of(execution).map(ExecView::state),
+            Some(TurnState::Canceled)
+        );
+        // The cancel worker finds nothing to interrupt, and an interrupt it
+        // had already sent settles nothing of C.
+        assert_eq!(codex_interrupt(&store, execution), CodexInterrupt::Settled);
+        assert!(!store.finish_cancel_control(execution));
+        assert_eq!(store.active_execution(store.lease(key)), next);
+        assert_eq!(
+            store
+                .get_session("codex:thread-1")
+                .map(|session| session.state),
+            Some(SessionState::Busy)
+        );
     }
 }
