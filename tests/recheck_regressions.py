@@ -1198,6 +1198,45 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(interrupted, ["turn-2", "turn-3"])
         h.wait_state(session, "idle")
 
+    def cancel_refused_for_a_turn_the_thread_shows(self, h: Harness, statuses: str) -> tuple[str, dict]:
+        """Cancel turn 2, whose end was too large to hold, while the thread's
+        record still shows nothing of it, so the cancel interrupts the ended
+        turn and Codex refuses; each read after the refusal shows the turn
+        with the next of `statuses`. Returns the Session and the cancel's
+        reply."""
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_THREAD_READ_AFTER_REFUSAL": statuses,
+        }
+        return self.report_turn_before_its_response(h, extra, cancel=True)
+
+    def test_a_refused_interrupt_never_settles_a_turn_one_read_shows_failed_or_interrupted(self) -> None:
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                h = Harness()
+                try:
+                    # The next read shows the turn running: Codex refused to
+                    # interrupt a turn it still runs, which fails the Session.
+                    session, _ = self.cancel_refused_for_a_turn_the_thread_shows(h, f"{status},inProgress")
+                    h.wait_state(session, "failed")
+                finally:
+                    h.close()
+
+    def test_a_refused_interrupt_settles_a_turn_two_reads_in_a_row_show_failed_or_interrupted(self) -> None:
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                h = Harness()
+                try:
+                    session, canceled = self.cancel_refused_for_a_turn_the_thread_shows(h, status)
+                    self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+                    self.assertEqual(h.wait_state(session, "idle")["execution_seq"], 2)
+                    followup = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "third"})
+                    self.assertIn("result", followup, followup)
+                    self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+                finally:
+                    h.close()
+
     def test_a_turn_end_held_before_its_start_response_outlasts_the_ends_of_other_turns(self) -> None:
         for ends in ("1024x1", f"5x{900 * 1024}"):
             with self.subTest(ends=ends):

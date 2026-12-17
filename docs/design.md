@@ -362,7 +362,11 @@ for that execution are dispatched and settled; an old interrupt cannot reach
 a later execution.
 
 Codex quiescence comes from the matching `turn/completed` with
-`interrupted`.
+`interrupted`. When Codex refuses the interrupt for a turn that already
+ended, dlgt settles the cancel from the thread's record by the same rule as
+the 250 ms reconcile: a completed turn on one read, a failed or interrupted
+one only on two consecutive reads. A refusal for a turn the record does not
+show over fails the Session and stops its process.
 
 If a Codex `turn/start` acknowledgement has not arrived, dlgt retains the
 cancel intent and waits for that execution's provider turn ID before sending

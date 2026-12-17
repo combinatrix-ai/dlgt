@@ -413,7 +413,7 @@ impl CodexConnection {
                     if is_terminal(&connection.terminal_turns, &thread_id, &turn_id) {
                         return;
                     }
-                    match connection.read_turn_record(&thread_id, &turn_id, Some(&unconfirmed)) {
+                    match connection.read_turn_record(&thread_id, &turn_id, &unconfirmed) {
                         Ok(_) => {}
                         Err(_) if connection.closed() => return,
                         Err(_) => unconfirmed.forget(),
@@ -427,27 +427,35 @@ impl CodexConnection {
     }
 
     /// Settle a turn Codex refused to interrupt from its thread's record:
-    /// the turn may have ended on its own with an end dlgt did not keep. The
-    /// refusal already says the turn is not running, so one read finding it
-    /// over is enough, whatever its status. Returns whether dlgt counts the
-    /// turn ended.
+    /// the turn may have ended on its own with an end dlgt did not keep. As
+    /// for any reconciled turn, a completed one settles on one read and a
+    /// failed or interrupted one only once the next read shows the same, so
+    /// a record that shows the turn over twice in a row is read twice.
+    /// Returns whether dlgt counts the turn ended.
     pub fn reconcile_turn(&self, thread_id: &str, turn_id: &str) -> bool {
-        if !is_terminal(&self.terminal_turns, thread_id, turn_id) {
-            let _ = self.read_turn_record(thread_id, turn_id, None);
+        let unconfirmed = UnconfirmedEnd::default();
+        for _ in 0..2 {
+            if is_terminal(&self.terminal_turns, thread_id, turn_id) {
+                break;
+            }
+            match self.read_turn_record(thread_id, turn_id, &unconfirmed) {
+                Ok(response) if ended_turn(&response, turn_id).is_some() => {}
+                _ => break,
+            }
         }
         is_terminal(&self.terminal_turns, thread_id, turn_id)
     }
 
     /// Read the record of `turn_id`'s thread and end the turn when the
-    /// record shows it over: at once, or for a failed or interrupted turn
-    /// with `unconfirmed`, only once the previous read showed the same.
-    /// Bounded so a worker notices its turn settled soon after, even when a
-    /// read goes unanswered.
+    /// record shows it over: at once when it completed, and when it failed
+    /// or was interrupted only once `unconfirmed` holds the same status from
+    /// the previous read. Bounded so a worker notices its turn settled soon
+    /// after, even when a read goes unanswered.
     fn read_turn_record(
         &self,
         thread_id: &str,
         turn_id: &str,
-        unconfirmed: Option<&UnconfirmedEnd>,
+        unconfirmed: &UnconfirmedEnd,
     ) -> Result<Value> {
         self.request_with(
             "thread/read",
@@ -458,7 +466,7 @@ impl CodexConnection {
                 Arc::clone(&self.terminal_turns),
                 thread_id.to_owned(),
                 turn_id.to_owned(),
-                unconfirmed.cloned(),
+                unconfirmed.clone(),
             )),
         )
     }
@@ -924,30 +932,24 @@ impl UnconfirmedEnd {
 
 /// What the reader thread does with the response to a `thread/read` of
 /// `turn_id`'s thread: dispatch the turn's end when the record shows it over
-/// and `unconfirmed`, if given, confirms it. It runs before the next message
-/// is read, so a turn Codex starts right after the response finds this one
-/// ended.
+/// and `unconfirmed` confirms it. It runs before the next message is read,
+/// so a turn Codex starts right after the response finds this one ended.
 fn settle_from_record(
     handler: NotificationHandler,
     terminal_turns: TerminalTurns,
     thread_id: String,
     turn_id: String,
-    unconfirmed: Option<UnconfirmedEnd>,
+    unconfirmed: UnconfirmedEnd,
 ) -> OnResult {
-    Box::new(move |response: &Value| {
-        let Some(record) = ended_turn(response, &turn_id) else {
-            if let Some(unconfirmed) = &unconfirmed {
-                unconfirmed.forget();
+    Box::new(
+        move |response: &Value| match ended_turn(response, &turn_id) {
+            Some(record) if unconfirmed.confirms(record) => {
+                dispatch_reconciled(&handler, &terminal_turns, &thread_id, record.clone());
             }
-            return;
-        };
-        if unconfirmed
-            .as_ref()
-            .is_none_or(|unconfirmed| unconfirmed.confirms(record))
-        {
-            dispatch_reconciled(&handler, &terminal_turns, &thread_id, record.clone());
-        }
-    })
+            Some(_) => {}
+            None => unconfirmed.forget(),
+        },
+    )
 }
 
 /// Dispatch the end of `turn`, which its thread's record shows over.
@@ -1004,10 +1006,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AwaitedReply, NotificationHandler, Pending, PendingRequest, TerminalTurns, WriteCommand,
-        await_reply, dispatch_message, dispatch_notification, ended_turn, is_rollout_not_ready,
-        settle_from_record, terminal_reconciliation_ready, thread_name_set_params,
-        transport_closed, writer_loop,
+        AwaitedReply, NotificationHandler, Pending, PendingRequest, TerminalTurns, UnconfirmedEnd,
+        WriteCommand, await_reply, dispatch_message, dispatch_notification, ended_turn,
+        is_rollout_not_ready, settle_from_record, terminal_reconciliation_ready,
+        thread_name_set_params, transport_closed, writer_loop,
     };
     use crate::providers::Written;
     use crate::requests::DeliveryGate;
@@ -1224,7 +1226,7 @@ mod tests {
             Arc::clone(&terminal_turns),
             "thread".to_owned(),
             "turn-a".to_owned(),
-            None,
+            UnconfirmedEnd::default(),
         );
         if let Ok(mut pending) = pending.lock() {
             pending.insert(
@@ -1261,6 +1263,74 @@ mod tests {
             ])
         );
         assert!(matches!(replied.try_recv(), Ok(Ok(_))));
+    }
+
+    /// The statuses of the turn ends dispatched while Codex answers
+    /// consecutive reads of a thread's record with `statuses` for its turn,
+    /// the thread active while the turn is in progress and idle otherwise.
+    fn ends_after_reads(statuses: &[&str]) -> Vec<String> {
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let handler_ended = Arc::clone(&ended);
+        let handler: NotificationHandler = Arc::new(move |message, _bytes| {
+            if let Some(status) = message.pointer("/params/turn/status")
+                && let Ok(mut ended) = handler_ended.lock()
+            {
+                ended.push(status.as_str().unwrap_or_default().to_owned());
+            }
+            true
+        });
+        let terminal_turns: TerminalTurns = Arc::new(Mutex::new(HashSet::new()));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (writer, _commands) = std::sync::mpsc::channel();
+        let unconfirmed = UnconfirmedEnd::default();
+        for (id, status) in (1_u64..).zip(statuses) {
+            let (reply, _replied) = std::sync::mpsc::channel();
+            let on_result = settle_from_record(
+                Arc::clone(&handler),
+                Arc::clone(&terminal_turns),
+                "thread".to_owned(),
+                "turn".to_owned(),
+                unconfirmed.clone(),
+            );
+            if let Ok(mut pending) = pending.lock() {
+                pending.insert(
+                    id,
+                    PendingRequest {
+                        reply,
+                        on_result: Some(on_result),
+                    },
+                );
+            }
+            let thread = if *status == "inProgress" {
+                "active"
+            } else {
+                "idle"
+            };
+            let read = json!({
+                "id": id,
+                "result": {"thread": {
+                    "status": {"type": thread},
+                    "turns": [{"id": "turn", "status": status, "items": []}],
+                }},
+            });
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, read, 0);
+        }
+        ended.lock().map(|ended| ended.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_failed_or_interrupted_turn_ends_only_once_two_reads_in_a_row_show_it() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(ends_after_reads(&["completed"]), ["completed"]);
+        for status in ["failed", "interrupted"] {
+            assert_eq!(ends_after_reads(&[status]), none, "{status}");
+            assert_eq!(ends_after_reads(&[status, status]), [status], "{status}");
+            assert_eq!(
+                ends_after_reads(&[status, "inProgress", status]),
+                none,
+                "{status} shown again after the turn ran is a first sighting"
+            );
+        }
     }
 
     #[test]

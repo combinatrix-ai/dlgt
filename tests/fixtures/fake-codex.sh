@@ -40,6 +40,10 @@
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
 # already ended; DLGT_FAKE_FINISH_BEFORE_INTERRUPT=1 ends a held turn on its
 # own just before it reads the interrupt.
+# DLGT_FAKE_THREAD_READ_AFTER_REFUSAL=<status>[,<status>...] makes each
+# thread/read after a refused turn/interrupt report the refused turn with the
+# next status, the last one repeating: inProgress with the thread active, any
+# other status with the thread idle.
 # DLGT_FAKE_SERVER_REQUEST_ID=<id> asks every approval or form under the one
 # request ID <id> instead of a fresh one per turn.
 # DLGT_FAKE_WITHDRAW_FILE=<path> withdraws the first approval or form once
@@ -62,6 +66,7 @@ finished=
 holding=0
 asking=0
 reads=0
+refused=
 
 reply() {
   printf '{"id":%s,"result":%s}\n' "$id" "$1"
@@ -159,7 +164,15 @@ while IFS= read -r line; do
     *'"method":"thread/read"'*)
       if [ -n "${DLGT_FAKE_THREAD_READ_LOG:-}" ]; then echo read >>"$DLGT_FAKE_THREAD_READ_LOG"; fi
       reads=$((reads + 1))
-      if [ -n "${DLGT_FAKE_THREAD_READ_ENDED_AFTER:-}" ] \
+      if [ -n "$refused" ] && [ -n "${DLGT_FAKE_THREAD_READ_AFTER_REFUSAL:-}" ]; then
+        status=${DLGT_FAKE_THREAD_READ_AFTER_REFUSAL%%,*}
+        case "$DLGT_FAKE_THREAD_READ_AFTER_REFUSAL" in
+          *,*) DLGT_FAKE_THREAD_READ_AFTER_REFUSAL=${DLGT_FAKE_THREAD_READ_AFTER_REFUSAL#*,} ;;
+        esac
+        thread_status=idle
+        [ "$status" = inProgress ] && thread_status=active
+        reply "{\"thread\":{\"status\":{\"type\":\"$thread_status\"},\"turns\":[{\"id\":\"$refused\",\"status\":\"$status\",\"items\":[]}]}}"
+      elif [ -n "${DLGT_FAKE_THREAD_READ_ENDED_AFTER:-}" ] \
         && [ "$reads" -gt "$DLGT_FAKE_THREAD_READ_ENDED_AFTER" ]; then
         recorded=
         for ended_turn in $finished; do
@@ -314,6 +327,7 @@ while IFS= read -r line; do
       if [ -n "${DLGT_FAKE_REJECT_FINISHED_INTERRUPT:-}" ]; then
         case "$finished " in
           *" $target "*)
+            refused=$target
             printf '{"id":%s,"error":{"code":-32600,"message":"turn %s is not running"}}\n' "$id" "$target"
             continue
             ;;
