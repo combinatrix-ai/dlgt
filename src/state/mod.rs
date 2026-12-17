@@ -7,8 +7,10 @@ mod result;
 mod runtime;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -40,6 +42,9 @@ use runtime::Runtime;
 pub struct Hub {
     state: Mutex<State>,
     changed: Condvar,
+    /// Threads asleep until the next change.
+    #[cfg(test)]
+    sleeping: AtomicUsize,
 }
 
 impl Hub {
@@ -47,6 +52,8 @@ impl Hub {
         Self {
             state: Mutex::new(state),
             changed: Condvar::new(),
+            #[cfg(test)]
+            sleeping: AtomicUsize::new(0),
         }
     }
 
@@ -80,10 +87,7 @@ impl Hub {
     ) -> Option<R> {
         let mut state = self.lock();
         loop {
-            let found = {
-                let _abort = AbortOnUnwind::arm();
-                ready(&state)
-            };
+            let found = check(&state, &mut ready);
             if found.is_some() {
                 return found;
             }
@@ -91,10 +95,42 @@ impl Hub {
             if timeout.is_zero() {
                 return None;
             }
-            state = match self.changed.wait_timeout(state, timeout) {
+            state = self.sleep(state, Some(timeout));
+        }
+    }
+
+    /// Release the lock until the next change is noted or `timeout` passes.
+    fn sleep<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        timeout: Option<Duration>,
+    ) -> MutexGuard<'a, State> {
+        #[cfg(test)]
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        let state = match timeout {
+            Some(timeout) => match self.changed.wait_timeout(state, timeout) {
                 Ok((state, _)) => state,
                 Err(_) => std::process::abort(),
-            };
+            },
+            None => self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|_| std::process::abort()),
+        };
+        #[cfg(test)]
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
+        state
+    }
+
+    /// Return once a thread sleeps until the next change. The next `with`
+    /// takes the lock only after that thread released it to sleep, so a
+    /// change it commits reaches the sleeper only by waking it.
+    #[cfg(test)]
+    pub fn await_sleeper(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.sleeping.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "no thread waited for a change");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -118,6 +154,13 @@ impl Hub {
         // so a poisoned lock means the process is already going down.
         self.state.lock().unwrap_or_else(|_| std::process::abort())
     }
+}
+
+/// Run a waiter's check of the state, which aborts like a critical section
+/// if it panics.
+fn check<R>(state: &State, ready: &mut impl FnMut(&State) -> Option<R>) -> Option<R> {
+    let _abort = AbortOnUnwind::arm();
+    ready(state)
 }
 
 /// Aborts the daemon when a panic unwinds out of a critical section: the

@@ -41,7 +41,7 @@ impl State {
             handle: None,
             projection: Some(projection),
         });
-        self.retired.extend(previous);
+        self.retire(lease.key, previous);
     }
 
     /// Mark the generation `lease` names spawned and ready with `handle` as
@@ -71,7 +71,18 @@ impl State {
             slot.runtime
                 .take_if(|runtime| runtime.generation == lease.generation)
         });
-        self.retired.extend(retired);
+        self.retire(lease.key, retired);
+    }
+
+    /// Hand a runtime that left the Session `key` names to the Hub to drop
+    /// once the lock is released. Leaving is an observable change on its
+    /// own, whatever else the same step changes: a restart waits for the old
+    /// process to go.
+    pub(super) fn retire(&mut self, key: SessionKey, runtime: Option<Runtime>) {
+        if let Some(runtime) = runtime {
+            self.retired.push(runtime);
+            self.changed(key);
+        }
     }
 
     /// Runtimes left their Session since the last call.

@@ -2778,6 +2778,50 @@ fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
 }
 
 #[test]
+fn a_runtime_leaving_its_session_wakes_waiters_by_itself() {
+    let mut store = State::default();
+    let key = insert(&mut store, "claude:s1", "@s1");
+    mark_ready(&mut store, "claude:s1");
+    let generation = store.lease(key);
+    store.attach_projection(
+        generation,
+        ProviderProjection::Claude(ClaudeTurns::default()),
+    );
+    let hub = Hub::new(store);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (woke, left) = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            hub.wait_until(deadline, |state| {
+                state.projection(generation).is_none().then(Instant::now)
+            })
+        });
+        hub.await_sleeper();
+        let (before, after, changed_at, left) = hub.with(|state| {
+            let before = state.version();
+            // No lifecycle event comes with it.
+            state.retire_runtime(generation);
+            (
+                before,
+                state.version(),
+                state.changed_at(key),
+                Instant::now(),
+            )
+        });
+        assert!(after > before, "the runtime left unnoticed");
+        assert_eq!(changed_at, Some(after));
+        let woke = waiter
+            .join()
+            .unwrap_or_else(|_| panic!("the waiter panicked"));
+        (woke, left)
+    });
+    let woke = woke.unwrap_or_else(|| panic!("the waiter never saw the runtime leave"));
+    assert!(
+        woke.duration_since(left) < Duration::from_secs(5),
+        "the waiter slept until its deadline"
+    );
+}
+
+#[test]
 fn a_generation_projection_lives_until_its_process_exits() {
     let mut store = State::default();
     let key = insert(&mut store, "claude:s1", "@s1");

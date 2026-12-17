@@ -191,7 +191,7 @@ impl State {
         launch.evicted_result_seq = previous.evicted_result_seq;
         self.slots.insert(retained, launch);
         // A failed process can outlive its Session's end until it exits.
-        self.retired.extend(previous.runtime);
+        self.retire(retained, previous.runtime);
         if let Some(launched) = self.messages.remove(&key) {
             self.messages.entry(retained).or_default().absorb(launched);
         }
