@@ -545,15 +545,20 @@ impl State {
         self.slot(key).and_then(|slot| slot.last_provider_event_ms)
     }
 
-    /// Change one piece of the Session's metadata, noting the change only
+    /// Change one piece of the metadata of the Session the generation `lease`
+    /// names, while that generation owns it: what a launch or a process
+    /// reports describes its own generation only. The change is noted only
     /// when the value differs. Returns whether it did.
     fn set_meta<T: PartialEq>(
         &mut self,
-        key: SessionKey,
+        lease: GenLease,
         field: impl FnOnce(&mut SessionMeta) -> &mut T,
         value: T,
     ) -> bool {
-        let Some(slot) = self.slot_mut(key) else {
+        if !self.is_current(lease) {
+            return false;
+        }
+        let Some(slot) = self.slot_mut(lease.key) else {
             return false;
         };
         let current = field(&mut slot.meta);
@@ -561,19 +566,22 @@ impl State {
             return false;
         }
         *current = value;
-        self.changed(key);
+        self.changed(lease.key);
         true
     }
 
-    /// Record the mode the provider says it runs, when it differs from the
-    /// one the Session asked for.
+    /// Record the mode the process of the generation `lease` names says it
+    /// runs, when it differs from the one the Session asked for.
     pub fn set_effective_approvals(
         &mut self,
-        key: SessionKey,
+        lease: GenLease,
         effective: ApprovalsMode,
         reason: &str,
     ) -> bool {
-        let Some(slot) = self.slot_mut(key) else {
+        if !self.is_current(lease) {
+            return false;
+        }
+        let Some(slot) = self.slot_mut(lease.key) else {
             return false;
         };
         let approvals = &mut slot.meta.approvals;
@@ -583,42 +591,46 @@ impl State {
         approvals.effective = effective;
         approvals.reason = (effective != approvals.requested).then(|| reason.to_owned());
         slot.meta.updated_at_ms = now_ms();
-        self.changed(key);
+        self.changed(lease.key);
         true
     }
 
     /// Returns whether the reported authentication is new information.
-    pub fn set_auth(&mut self, key: SessionKey, auth: Auth) -> bool {
-        self.set_meta(key, |meta| &mut meta.auth, Some(auth))
+    pub fn set_auth(&mut self, lease: GenLease, auth: Auth) -> bool {
+        self.set_meta(lease, |meta| &mut meta.auth, Some(auth))
     }
 
-    pub fn set_auth_env(&mut self, key: SessionKey, names: Vec<String>) {
-        self.set_meta(key, |meta| &mut meta.auth_env, names);
+    pub fn set_auth_env(&mut self, lease: GenLease, names: Vec<String>) {
+        self.set_meta(lease, |meta| &mut meta.auth_env, names);
     }
 
-    pub fn set_home(&mut self, key: SessionKey, home: Option<String>) {
-        self.set_meta(key, |meta| &mut meta.home, home);
+    pub fn set_home(&mut self, lease: GenLease, home: Option<String>) {
+        self.set_meta(lease, |meta| &mut meta.home, home);
     }
 
     pub fn set_harness_spec(
         &mut self,
-        key: SessionKey,
+        lease: GenLease,
         spec: Option<crate::protocol::HarnessSpec>,
     ) {
-        self.set_meta(key, |meta| &mut meta.harness_spec, spec);
+        self.set_meta(lease, |meta| &mut meta.harness_spec, spec);
     }
 
-    pub fn set_agent_info(&mut self, key: SessionKey, info: Option<Value>) {
-        self.set_meta(key, |meta| &mut meta.agent_info, info);
+    pub fn set_agent_info(&mut self, lease: GenLease, info: Option<Value>) {
+        self.set_meta(lease, |meta| &mut meta.agent_info, info);
     }
 
-    pub fn set_resolved_model(&mut self, key: SessionKey, model: &str) {
-        self.set_meta(key, |meta| &mut meta.resolved_model, Some(model.to_owned()));
+    pub fn set_resolved_model(&mut self, lease: GenLease, model: &str) {
+        self.set_meta(
+            lease,
+            |meta| &mut meta.resolved_model,
+            Some(model.to_owned()),
+        );
     }
 
     /// Replace the launch selection a restart or resume reuses.
-    pub fn set_requested_approvals(&mut self, key: SessionKey, requested: ApprovalsMode) {
-        self.set_meta(key, |meta| &mut meta.approvals, Approvals::new(requested));
+    pub fn set_requested_approvals(&mut self, lease: GenLease, requested: ApprovalsMode) {
+        self.set_meta(lease, |meta| &mut meta.approvals, Approvals::new(requested));
     }
 
     // Usage and denials are published with an execution's result, so

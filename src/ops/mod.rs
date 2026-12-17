@@ -632,7 +632,7 @@ mod tests {
     fn session_home_appears_in_public_snapshot_and_resume_command() {
         let mut codex_store = ready_store("codex");
         codex_store.set_home(
-            codex_store.key("codex:thread-1"),
+            codex_store.lease(codex_store.key("codex:thread-1")),
             Some("/Users/tester/.codex-pfn".to_owned()),
         );
         let codex = codex_store
@@ -646,7 +646,7 @@ mod tests {
 
         let mut claude_store = ready_store("claude");
         claude_store.set_home(
-            claude_store.key("claude:thread-1"),
+            claude_store.lease(claude_store.key("claude:thread-1")),
             Some("/Users/tester/My Claude".to_owned()),
         );
         let claude = claude_store

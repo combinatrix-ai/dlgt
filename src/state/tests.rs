@@ -2127,7 +2127,7 @@ fn a_refused_approval_is_counted_on_the_running_execution() {
 fn the_effective_approvals_mode_reports_why_it_differs() {
     let mut store = ready_store();
     assert!(store.set_effective_approvals(
-        store.key("codex:thread-1"),
+        store.lease(store.key("codex:thread-1")),
         ApprovalsMode::Ask,
         "provider reported permission mode default"
     ));
@@ -2143,7 +2143,7 @@ fn the_effective_approvals_mode_reports_why_it_differs() {
         Some("provider reported permission mode default")
     );
     assert!(store.set_effective_approvals(
-        store.key("codex:thread-1"),
+        store.lease(store.key("codex:thread-1")),
         ApprovalsMode::Auto,
         "back"
     ));
@@ -2152,8 +2152,49 @@ fn the_effective_approvals_mode_reports_why_it_differs() {
             .get_session("codex:thread-1")
             .is_some_and(|session| session.approvals.reason.is_none())
     );
-    assert!(store.set_auth(store.key("codex:thread-1"), Auth::Subscription));
-    assert!(!store.set_auth(store.key("codex:thread-1"), Auth::Subscription));
+    assert!(store.set_auth(store.lease(store.key("codex:thread-1")), Auth::Subscription));
+    assert!(!store.set_auth(store.lease(store.key("codex:thread-1")), Auth::Subscription));
+}
+
+#[test]
+fn what_a_replaced_generation_reports_never_describes_its_replacement() {
+    let mut store = ready_store();
+    let old = store.lease(store.key("codex:thread-1"));
+    assert!(
+        store
+            .begin_session_restart(old, "codex:thread-1")
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    store.exited(old, "replaced");
+    let new = store
+        .start_restarted_session(old)
+        .unwrap_or_else(|| panic!("the replacement did not launch"));
+    assert!(store.set_auth(new, Auth::Subscription));
+    store.set_resolved_model(new, "new-model");
+
+    // The replaced process reports late, after its replacement started.
+    assert!(!store.set_auth(old, Auth::ApiKey));
+    store.set_resolved_model(old, "old-model");
+    store.set_agent_info(old, Some(json!({"name": "old-agent"})));
+    assert!(!store.set_effective_approvals(old, ApprovalsMode::Bypass, "old process"));
+
+    let session = store
+        .get_session("codex:thread-1")
+        .unwrap_or_else(|| panic!("session missing"));
+    assert_eq!(
+        (
+            session.auth,
+            session.resolved_model.as_deref(),
+            session.agent_info.as_ref(),
+            session.approvals.effective,
+        ),
+        (
+            Some(Auth::Subscription),
+            Some("new-model"),
+            None,
+            ApprovalsMode::Auto,
+        )
+    );
 }
 
 #[test]

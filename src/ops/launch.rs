@@ -170,9 +170,9 @@ impl Daemon {
         // by it.
         let key = lease.key();
         self.hub.with(|state| {
-            state.set_auth_env(key, auth_env.clone());
-            state.set_home(key, home.clone());
-            state.set_harness_spec(key, harness_spec.clone());
+            state.set_auth_env(lease, auth_env.clone());
+            state.set_home(lease, home.clone());
+            state.set_harness_spec(lease, harness_spec.clone());
         });
         let _provider_reservation = if let Some(provider_ref) = provider_ref.as_deref() {
             let reserved = self
@@ -670,9 +670,9 @@ impl Daemon {
         }
         self.hub.with(|state| {
             // The replacement process reports its own effective mode.
-            state.set_requested_approvals(key, session.approvals.requested);
-            state.set_auth_env(key, auth_env.clone());
-            state.set_home(key, next_home);
+            state.set_requested_approvals(replacement, session.approvals.requested);
+            state.set_auth_env(replacement, auth_env.clone());
+            state.set_home(replacement, next_home);
         });
         self.launch_runtime(replacement, &options, startup_deadline)
             .map_err(|error| {

@@ -114,7 +114,7 @@ impl Daemon {
         };
         if let Some(mode) = ready.get("current_permission_mode").and_then(Value::as_str) {
             self.hub
-                .with(|state| claude::apply_permission_mode(state, lease.key(), Some(mode)));
+                .with(|state| claude::apply_permission_mode(state, lease, Some(mode)));
         }
         Ok(Arc::new(AgentRuntime::Claude { process }))
     }

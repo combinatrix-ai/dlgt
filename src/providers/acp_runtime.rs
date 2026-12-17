@@ -27,7 +27,6 @@ impl Daemon {
         options: &LaunchOptions<'_>,
         startup_timeout: Duration,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
-        let key = lease.key();
         let harness = options.agent.as_str().to_owned();
         let spec = options.harness_spec.ok_or_else(|| LaunchError {
             error: coded(
@@ -175,9 +174,9 @@ impl Daemon {
             detail: Some(control.stderr_tail()),
         })?;
         self.hub.with(|state| {
-            state.set_agent_info(key, initialized.get("agentInfo").cloned());
+            state.set_agent_info(lease, initialized.get("agentInfo").cloned());
             if let Some(model) = resolved_model.as_deref() {
-                state.set_resolved_model(key, model);
+                state.set_resolved_model(lease, model);
             }
         });
         Ok(Arc::new(AgentRuntime::Acp {
@@ -929,7 +928,7 @@ mod tests {
     fn an_acp_session_without_an_approvals_mapping_reports_the_agent_default() {
         let mut store = ready_store("opencode");
         store.set_harness_spec(
-            store.key("opencode:thread-1"),
+            store.lease(store.key("opencode:thread-1")),
             Some(HarnessSpec {
                 command: vec!["opencode".to_owned(), "acp".to_owned()],
                 ..HarnessSpec::default()
@@ -950,8 +949,8 @@ mod tests {
     #[test]
     fn an_acp_session_with_an_approvals_mapping_reports_its_mode_and_resume_command() {
         let mut store = ready_store("agy");
-        store.set_harness_spec(store.key(AGY_SESSION), Some(agy_spec()));
-        store.set_requested_approvals(store.key(AGY_SESSION), ApprovalsMode::Ask);
+        store.set_harness_spec(store.lease(store.key(AGY_SESSION)), Some(agy_spec()));
+        store.set_requested_approvals(store.lease(store.key(AGY_SESSION)), ApprovalsMode::Ask);
         let session = store
             .get_session(AGY_SESSION)
             .unwrap_or_else(|| panic!("session missing"));

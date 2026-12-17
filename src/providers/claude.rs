@@ -706,7 +706,7 @@ pub fn apply_event(
                 }
             }
             if let Some(model) = text("model") {
-                state.set_resolved_model(key, model);
+                state.set_resolved_model(lease, model);
             }
             if let Some(source) = text("apiKeySource") {
                 let auth = if source == "none" {
@@ -714,7 +714,7 @@ pub fn apply_event(
                 } else {
                     Auth::ApiKey
                 };
-                if state.set_auth(key, auth) && auth == Auth::ApiKey {
+                if state.set_auth(lease, auth) && auth == Auth::ApiKey {
                     state.append_message(
                         key,
                         MessageBody::notice(&format!(
@@ -724,13 +724,13 @@ pub fn apply_event(
                     );
                 }
             }
-            apply_permission_mode(state, key, text("permissionMode"));
+            apply_permission_mode(state, lease, text("permissionMode"));
             if turns.run.engaged {
                 confirm_started(state, turns);
             }
         }
         (Some("system"), Some("status")) => {
-            apply_permission_mode(state, key, text("permissionMode"));
+            apply_permission_mode(state, lease, text("permissionMode"));
         }
         (Some("system"), Some("permission_denied")) => {
             let by = if session.approvals.effective == ApprovalsMode::Auto {
@@ -899,7 +899,7 @@ fn confirm_started(state: &mut State, turns: &ClaudeTurns) {
     }
 }
 
-pub fn apply_permission_mode(state: &mut State, key: SessionKey, mode: Option<&str>) {
+pub fn apply_permission_mode(state: &mut State, lease: GenLease, mode: Option<&str>) {
     let Some(mode) = mode else { return };
     let effective = match mode {
         "auto" => ApprovalsMode::Auto,
@@ -907,13 +907,13 @@ pub fn apply_permission_mode(state: &mut State, key: SessionKey, mode: Option<&s
         _ => ApprovalsMode::Ask,
     };
     let reason = format!("provider reported permission mode {mode}");
-    if state.set_effective_approvals(key, effective, &reason)
+    if state.set_effective_approvals(lease, effective, &reason)
         && state
-            .session(key)
+            .session(lease.key())
             .is_some_and(|session| session.approvals.requested != effective)
     {
         state.append_message(
-            key,
+            lease.key(),
             MessageBody::notice(&format!(
                 "approvals run as {}: {reason}",
                 effective.as_str()

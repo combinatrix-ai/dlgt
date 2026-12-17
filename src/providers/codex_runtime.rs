@@ -87,7 +87,7 @@ impl Daemon {
         };
         if let Some(model) = thread.get("model").and_then(Value::as_str) {
             self.hub
-                .with(|state| state.set_resolved_model(lease.key(), model));
+                .with(|state| state.set_resolved_model(lease, model));
         }
         control
             .set_thread_name(&thread_id, &provider_display_name(options.title))
