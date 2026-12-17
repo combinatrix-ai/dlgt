@@ -25,10 +25,10 @@ impl Daemon {
 
         let event_hub = Arc::clone(&self.hub);
         let event_process = Arc::clone(&process_slot);
-        let on_event = Arc::new(move |event: Value| {
+        let on_event = Arc::new(move |mut event: Value| {
             let actions = event_hub.with(|state| {
                 state.with_projection(lease, ProviderProjection::as_claude_mut, |state, turns| {
-                    claude::apply_event(state, lease, turns, &event)
+                    claude::apply_event(state, lease, turns, &mut event)
                 })
             });
             let Some(actions) = actions else {

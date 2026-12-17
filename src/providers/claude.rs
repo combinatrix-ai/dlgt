@@ -679,13 +679,15 @@ impl ClaudeTurns {
     }
 }
 
-/// Apply one Claude stream-json event to the Session.
+/// Apply one Claude stream-json event to the Session. Text the execution's
+/// result keeps is moved out of `event`, never copied: this runs inside the
+/// Hub, and the caller drops what is left once the lock is released.
 #[allow(clippy::too_many_lines)]
 pub fn apply_event(
     state: &mut State,
     lease: GenLease,
     turns: &mut ClaudeTurns,
-    event: &Value,
+    event: &mut Value,
 ) -> Result<Vec<Action>> {
     let key = lease.key();
     let Some(session) = state.session(key) else {
@@ -817,9 +819,6 @@ pub fn apply_event(
         }
         (Some("result"), subtype) => {
             turns.run.turn_open = false;
-            if let Some(result) = text("result").filter(|result| !result.is_empty()) {
-                turns.run.result_texts.push(result.to_owned());
-            }
             let failed = event.get("is_error").and_then(Value::as_bool) == Some(true)
                 || subtype.is_some_and(|subtype| subtype != "success");
             if failed && turns.run.failure.is_none() {
@@ -848,6 +847,11 @@ pub fn apply_event(
                 .map_or(0, |denials| {
                     u32::try_from(denials.len()).unwrap_or(u32::MAX)
                 });
+            if let Some(Value::String(result)) = event.get_mut("result").map(Value::take)
+                && !result.is_empty()
+            {
+                turns.run.result_texts.push(result);
+            }
             turns.settle(state)?;
         }
         (Some("control_request"), _) => {
@@ -930,22 +934,26 @@ fn content_blocks(event: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-fn apply_assistant(state: &mut State, key: SessionKey, turns: &mut ClaudeTurns, event: &Value) {
+fn apply_assistant(state: &mut State, key: SessionKey, turns: &mut ClaudeTurns, event: &mut Value) {
     let top_level = event.get("parent_tool_use_id").is_none_or(Value::is_null);
-    for block in content_blocks(event) {
+    let blocks = event
+        .pointer_mut("/message/content")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten();
+    for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
-                let text = block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let Some(Value::String(text)) = block.get_mut("text") else {
+                    continue;
+                };
                 if text.trim().is_empty() {
                     continue;
                 }
-                if top_level && turns.run.engaged {
-                    turns.run.last_assistant = Some(text.to_owned());
-                }
                 state.append_message(key, MessageBody::assistant(text));
+                if top_level && turns.run.engaged {
+                    turns.run.last_assistant = Some(std::mem::take(text));
+                }
             }
             Some("tool_use") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
@@ -972,15 +980,17 @@ fn apply_tool_results(state: &mut State, key: SessionKey, turns: &mut ClaudeTurn
             .unwrap_or_else(|| "tool".to_owned());
         let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
         let output = match block.get("content") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
+            Some(Value::String(text)) => brief(text),
+            Some(Value::Array(parts)) => brief(
+                &parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => brief(""),
         };
-        state.append_message(key, MessageBody::tool_result(&tool, ok, &brief(&output)));
+        state.append_message(key, MessageBody::tool_result(&tool, ok, &output));
     }
 }
 
@@ -1133,9 +1143,19 @@ mod tests {
     }
 
     fn apply(store: &mut State, turns: &mut ClaudeTurns, event: &Value) -> Vec<Action> {
+        apply_in_place(store, turns, &mut event.clone())
+    }
+
+    /// Apply `event` as the runtime does, letting the Session take what it
+    /// keeps out of it.
+    fn apply_in_place(
+        store: &mut State,
+        turns: &mut ClaudeTurns,
+        event: &mut Value,
+    ) -> Vec<Action> {
         let lease = store.lease(store.key(SESSION));
         apply_event(store, lease, turns, event)
-            .unwrap_or_else(|error| panic!("failed to apply {event}: {error}"))
+            .unwrap_or_else(|error| panic!("failed to apply an event: {error}"))
     }
 
     /// The execution the Session runs now.
@@ -1465,30 +1485,56 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_result_takes_the_text_claude_reported_instead_of_copying_it() {
+    fn a_result_keeps_the_text_claude_reported_without_copying_it() {
         let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
         apply(&mut store, &mut turns, &replay("u-prompt"));
-        apply(&mut store, &mut turns, &assistant("the streamed answer"));
-        let streamed_at = turns.run.last_assistant.as_deref().map(str::as_ptr);
-        apply(&mut store, &mut turns, &result(""));
-        assert_eq!(
-            turn_result(&store).final_message().map(str::as_ptr),
-            streamed_at
-        );
+        let mut reported = result("the reported answer");
+        let reported_at = reported["result"].as_str().map(str::as_ptr);
+        apply_in_place(&mut store, &mut turns, &mut reported);
+        let settled = turn_result(&store);
+        assert_eq!(settled.final_message(), Some("the reported answer"));
+        assert_eq!(settled.final_message().map(str::as_ptr), reported_at);
 
+        // A result an unread steer holds keeps the same text once it settles.
         let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
         apply(&mut store, &mut turns, &replay("u-prompt"));
         queue_steer(&mut store, &mut turns, "u-steer", "more");
-        apply(&mut store, &mut turns, &result("the reported answer"));
-        let reported_at = turns.run.result_texts.first().map(|text| text.as_ptr());
-        assert!(
-            reported_at.is_some(),
+        let mut reported = result("the held answer");
+        let reported_at = reported["result"].as_str().map(str::as_ptr);
+        apply_in_place(&mut store, &mut turns, &mut reported);
+        assert_eq!(
+            turn(&store).state(),
+            TurnState::Running,
             "the unread steer did not hold the result"
         );
         apply(&mut store, &mut turns, &lifecycle("u-steer", "cancelled"));
-        let result = turn_result(&store);
-        assert_eq!(result.final_message(), Some("the reported answer"));
-        assert_eq!(result.final_message().map(str::as_ptr), reported_at);
+        let settled = turn_result(&store);
+        assert_eq!(settled.final_message(), Some("the held answer"));
+        assert_eq!(settled.final_message().map(str::as_ptr), reported_at);
+    }
+
+    #[test]
+    fn a_result_without_text_keeps_the_streamed_answer_without_copying_it() {
+        let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
+        apply(&mut store, &mut turns, &replay("u-prompt"));
+        let mut streamed = assistant("the streamed answer");
+        let streamed_at = streamed
+            .pointer("/message/content/0/text")
+            .and_then(Value::as_str)
+            .map(str::as_ptr);
+        apply_in_place(&mut store, &mut turns, &mut streamed);
+        apply(&mut store, &mut turns, &result(""));
+        let settled = turn_result(&store);
+        assert_eq!(settled.final_message(), Some("the streamed answer"));
+        assert!(settled.final_text_recovered());
+        assert_eq!(settled.final_message().map(str::as_ptr), streamed_at);
+        assert_eq!(
+            messages(&store)
+                .last()
+                .and_then(|message| message["text"].as_str()),
+            Some("the streamed answer"),
+            "the streamed answer is still a message"
+        );
     }
 
     #[test]
