@@ -13,7 +13,7 @@ use crate::ops::public_session_locked;
 use crate::protocol::SessionState;
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
-use crate::state::{FrozenResult, SessionKey, State};
+use crate::state::{FrozenResult, Hub, SessionKey, State};
 
 /// Composite read bounds. Response size is part of the protocol: an LLM caller
 /// pays for every byte, so pagination is not optional implementation tuning.
@@ -28,154 +28,152 @@ const FETCH_MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Daemon {
-    /// One composite forward-delta read: current state, pending Requests,
-    /// newly terminalized results, lifecycle events, and the forward message
-    /// delta, from a cursor position. Every observation is a success; only
-    /// malformed requests, unknown Sessions, and unusable cursors are errors.
     pub(crate) fn fetch(&self, params: &Value) -> Result<Value> {
-        let options = self.fetch_options(params)?;
-        let deadline = Instant::now() + options.wait;
-        let mut bound: Option<i64> = None;
-        loop {
-            let cut = self.fetch_session_cut(&options, &mut bound)?;
-            let rendered = cut.render(&options)?;
-            if rendered.settled
-                || Instant::now() >= deadline
-                || self.hub.with(|state| state.shutting_down())
-            {
-                return self.publish(&options, rendered);
-            }
-            std::thread::sleep(FETCH_POLL_INTERVAL);
-        }
+        fetch(&self.hub, params)
     }
+}
 
-    /// Attach the response to a position.
-    ///
-    /// A poll whose watermark vector did not move keeps the caller's own
-    /// position rather than minting a new one: there is nothing new to name,
-    /// the caller has nothing to update, and an idle long poll cannot churn
-    /// the bounded set of retained positions. Internal bookkeeping can still
-    /// advance the vector beneath an empty public delta, which mints.
-    fn publish(&self, options: &FetchOptions, rendered: Rendered) -> Result<Value> {
-        let mut value = rendered.value;
-        if let Some(previous) = options.cursor.as_ref()
-            && *previous == rendered.cursor
-            && let Some(incoming) = options.incoming.as_ref()
+/// One composite forward-delta read: current state, pending Requests, newly
+/// terminalized results, lifecycle events, and the forward message delta,
+/// from a cursor position. Every observation is a success; only malformed
+/// requests, unknown Sessions, and unusable cursors are errors.
+fn fetch(hub: &Hub, params: &Value) -> Result<Value> {
+    let options = fetch_options(hub, params)?;
+    let deadline = Instant::now() + options.wait;
+    let mut bound: Option<i64> = None;
+    loop {
+        let cut = fetch_session_cut(hub, &options, &mut bound)?;
+        let rendered = cut.render(&options)?;
+        if rendered.settled || Instant::now() >= deadline || hub.with(|state| state.shutting_down())
         {
-            // Never longer than the reserved number, so the measured document
-            // can only shrink.
-            value["cursor"] = json!(incoming);
-            return Ok(value);
+            return publish(hub, &options, rendered);
         }
-        self.hub
-            .with(|state| state.store_cursor(options.scope, options.position, rendered.cursor))?;
-        Ok(value)
+        std::thread::sleep(FETCH_POLL_INTERVAL);
     }
+}
 
-    fn fetch_options(&self, params: &Value) -> Result<FetchOptions> {
-        let selector = params.get("session").and_then(Value::as_str);
-        let selector = selector
-            .context("fetch requires a Session selector")
-            .code(Code::InvalidArgument)?;
-        let wait_ms = params.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
-        if wait_ms > FETCH_MAX_WAIT_MS {
-            fail!(
-                InvalidArgument,
-                "invalid wait duration; the maximum long poll is 24h"
-            );
-        }
-        let max_bytes = usize::try_from(
-            params
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(FETCH_DEFAULT_MAX_BYTES as u64),
+/// Attach the response to a position.
+///
+/// A poll whose watermark vector did not move keeps the caller's own
+/// position rather than minting a new one: there is nothing new to name,
+/// the caller has nothing to update, and an idle long poll cannot churn
+/// the bounded set of retained positions. Internal bookkeeping can still
+/// advance the vector beneath an empty public delta, which mints.
+fn publish(hub: &Hub, options: &FetchOptions, rendered: Rendered) -> Result<Value> {
+    let mut value = rendered.value;
+    if let Some(previous) = options.cursor.as_ref()
+        && *previous == rendered.cursor
+        && let Some(incoming) = options.incoming.as_ref()
+    {
+        // Never longer than the reserved number, so the measured document
+        // can only shrink.
+        value["cursor"] = json!(incoming);
+        return Ok(value);
+    }
+    hub.with(|state| state.store_cursor(options.scope, options.position, rendered.cursor))?;
+    Ok(value)
+}
+
+fn fetch_options(hub: &Hub, params: &Value) -> Result<FetchOptions> {
+    let selector = params.get("session").and_then(Value::as_str);
+    let selector = selector
+        .context("fetch requires a Session selector")
+        .code(Code::InvalidArgument)?;
+    let wait_ms = params.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+    if wait_ms > FETCH_MAX_WAIT_MS {
+        fail!(
+            InvalidArgument,
+            "invalid wait duration; the maximum long poll is 24h"
+        );
+    }
+    let max_bytes = usize::try_from(
+        params
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(FETCH_DEFAULT_MAX_BYTES as u64),
+    )
+    .unwrap_or(FETCH_DEFAULT_MAX_BYTES)
+    .min(FETCH_HARD_MAX_BYTES);
+    if max_bytes == 0 {
+        fail!(
+            InvalidArgument,
+            "invalid max_bytes; the response budget must be positive"
+        );
+    }
+    let message_limit = match params.get("messages").unwrap_or(&Value::Null) {
+        Value::Bool(false) => 0,
+        // Absent means the documented default: the message delta is on.
+        Value::Null | Value::Bool(true) => FETCH_MESSAGE_PAGE,
+        Value::Number(count) => usize::try_from(
+            count
+                .as_u64()
+                .filter(|count| *count > 0)
+                .context("invalid message budget; use a positive count")
+                .code(Code::InvalidArgument)?
+                .min(FETCH_MESSAGE_MAX as u64),
         )
-        .unwrap_or(FETCH_DEFAULT_MAX_BYTES)
-        .min(FETCH_HARD_MAX_BYTES);
-        if max_bytes == 0 {
-            fail!(
-                InvalidArgument,
-                "invalid max_bytes; the response budget must be positive"
-            );
-        }
-        let message_limit = match params.get("messages").unwrap_or(&Value::Null) {
-            Value::Bool(false) => 0,
-            // Absent means the documented default: the message delta is on.
-            Value::Null | Value::Bool(true) => FETCH_MESSAGE_PAGE,
-            Value::Number(count) => usize::try_from(
-                count
-                    .as_u64()
-                    .filter(|count| *count > 0)
-                    .context("invalid message budget; use a positive count")
-                    .code(Code::InvalidArgument)?
-                    .min(FETCH_MESSAGE_MAX as u64),
-            )
-            .unwrap_or(FETCH_MESSAGE_PAGE),
-            _ => fail!(
-                InvalidArgument,
-                "invalid messages selection; use a boolean or a count"
-            ),
+        .unwrap_or(FETCH_MESSAGE_PAGE),
+        _ => fail!(
+            InvalidArgument,
+            "invalid messages selection; use a boolean or a count"
+        ),
+    };
+    let from_start = params
+        .get("from_start")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Resolve through the ID index so a pre-rekey public ID, which a
+    // key-bound cursor implies is still valid, keeps addressing the same
+    // logical Session. The scope, the caller's position in it, and this
+    // response's position are taken in one critical section, so a resume
+    // cannot forward the scope between them.
+    let (scope, incoming, cursor, position, instance_id) = hub.with(|state| -> Result<_> {
+        let scope = state
+            .resolve(selector)
+            .with_context(|| format!("session not found: {selector}"))
+            .code(Code::NotFound)?;
+        let incoming = incoming_position(params)?;
+        let cursor = match incoming.as_deref() {
+            Some(position) => Some(state.resolve_cursor(scope, position)?),
+            // The start of everything this daemon retains for the Session.
+            None if from_start => Some(cursor::Cursor::new()),
+            None => None,
         };
-        let from_start = params
-            .get("from_start")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        // Resolve through the ID index so a pre-rekey public ID, which a
-        // key-bound cursor implies is still valid, keeps addressing the same
-        // logical Session. The scope, the caller's position in it, and this
-        // response's position are taken in one critical section, so a resume
-        // cannot forward the scope between them.
-        let (scope, incoming, cursor, position, instance_id) =
-            self.hub.with(|state| -> Result<_> {
-                let scope = state
-                    .resolve(selector)
-                    .with_context(|| format!("session not found: {selector}"))
-                    .code(Code::NotFound)?;
-                let incoming = incoming_position(params)?;
-                let cursor = match incoming.as_deref() {
-                    Some(position) => Some(state.resolve_cursor(scope, position)?),
-                    // The start of everything this daemon retains for the Session.
-                    None if from_start => Some(cursor::Cursor::new()),
-                    None => None,
-                };
-                // A response that advances the observation takes the scope's
-                // next position. It is reserved before rendering so the
-                // document can carry its own number while it is being measured.
-                let position = state.reserve_cursor(scope);
-                Ok((
-                    scope,
-                    incoming,
-                    cursor,
-                    position,
-                    state.instance_id().to_owned(),
-                ))
-            })?;
-        Ok(FetchOptions {
+        // A response that advances the observation takes the scope's
+        // next position. It is reserved before rendering so the
+        // document can carry its own number while it is being measured.
+        let position = state.reserve_cursor(scope);
+        Ok((
             scope,
-            position,
             incoming,
             cursor,
-            wait: Duration::from_millis(wait_ms),
-            message_limit,
-            max_bytes,
-            instance_id,
-        })
-    }
+            position,
+            state.instance_id().to_owned(),
+        ))
+    })?;
+    Ok(FetchOptions {
+        scope,
+        position,
+        incoming,
+        cursor,
+        wait: Duration::from_millis(wait_ms),
+        message_limit,
+        max_bytes,
+        instance_id,
+    })
+}
 
-    fn fetch_session_cut(&self, options: &FetchOptions, bound: &mut Option<i64>) -> Result<Cut> {
-        let (mut cut, messages) = self
-            .hub
-            .with(|state| take_session_cut(state, options, bound))?;
-        // Message bodies serialize outside the critical section.
-        if let Some(source) = cut.sources.first_mut() {
-            source.messages = messages
-                .messages
-                .iter()
-                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-                .collect();
-        }
-        Ok(cut)
+fn fetch_session_cut(hub: &Hub, options: &FetchOptions, bound: &mut Option<i64>) -> Result<Cut> {
+    let (mut cut, messages) = hub.with(|state| take_session_cut(state, options, bound))?;
+    // Message bodies serialize outside the critical section.
+    if let Some(source) = cut.sources.first_mut() {
+        source.messages = messages
+            .messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+            .collect();
     }
+    Ok(cut)
 }
 
 /// Everything one fetch observes, taken in one critical section. Message
