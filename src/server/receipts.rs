@@ -18,8 +18,14 @@ use crate::state::{SessionKey, State};
 const REQUEST_RECEIPT_LIMIT: usize = 1024;
 
 impl Daemon {
-    /// Position an observation cursor immediately before an acceptance.
-    pub(crate) fn acceptance_cursor(state: &mut State, key: SessionKey) -> Result<String> {
+    /// Run `accept` and position an observation cursor immediately before
+    /// what it accepted. Only an acceptance that succeeds mints the cursor: a
+    /// refused one must not cost the Session a retained position.
+    pub(crate) fn accept_with_cursor<T>(
+        state: &mut State,
+        key: SessionKey,
+        accept: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<(T, String)> {
         if state.session(key).is_none() {
             fail!(NotFound, "session not found");
         }
@@ -31,10 +37,13 @@ impl Daemon {
             px: None,
             po: 0,
         });
+        let accepted = accept(state)?;
+        // `current_key` resolves every forward, so storing under it in the
+        // same critical section cannot be refused.
         let scope = state.current_key(key);
         let position = state.reserve_cursor(scope);
         state.store_cursor(scope, position, cursor)?;
-        Ok(position.to_string())
+        Ok((accepted, position.to_string()))
     }
 
     /// Run an acceptance exactly once per caller-supplied request ID.
@@ -286,8 +295,12 @@ mod tests {
     use serde_json::json;
 
     use super::{ReceiptLedger, refresh_submission_receipt};
+    use crate::cursor::MAX_SESSION_CURSORS;
+    use crate::protocol::SessionState;
+    use crate::server::Daemon;
     use crate::server::rpc::classify_error;
     use crate::server::tests::ready_store;
+    use crate::state::State;
 
     #[test]
     fn pending_submission_receipt_upgrades_across_session_rekey() {
@@ -314,6 +327,42 @@ mod tests {
         assert_eq!(receipt["submission"], "confirmed");
         assert!(receipt.get("hint").is_none());
         assert!(receipt.get("action").is_none());
+    }
+
+    #[test]
+    fn a_refused_acceptance_never_costs_a_retained_cursor() {
+        let mut store = ready_store("claude");
+        let key = store.key("claude:thread-1");
+        let replaced = store.lease(key);
+        assert!(
+            store
+                .begin_session_restart(replaced, "claude:thread-1")
+                .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+        );
+        store.exited(replaced, "replaced");
+        assert!(store.start_restarted_session(replaced).is_some());
+        assert!(store.set_session_state(key, SessionState::Idle));
+        let mint = |store: &mut State| {
+            let ((), cursor) = Daemon::accept_with_cursor(store, key, |_| Ok(()))
+                .unwrap_or_else(|error| panic!("failed to mint a cursor: {error}"));
+            cursor
+        };
+        let oldest = mint(&mut store);
+        for _ in 1..MAX_SESSION_CURSORS {
+            mint(&mut store);
+        }
+
+        let refused = Daemon::accept_with_cursor(&mut store, key, |state| {
+            state.submit_turn(replaced, "turn_stale", false)
+        })
+        .err()
+        .unwrap_or_else(|| panic!("the replaced generation accepted a prompt"));
+
+        assert_eq!(classify_error(&refused), "SESSION_UNAVAILABLE");
+        assert!(
+            store.resolve_cursor(key, &oldest).is_ok(),
+            "a refused acceptance evicted the oldest retained cursor"
+        );
     }
 
     #[test]

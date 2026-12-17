@@ -98,17 +98,18 @@ impl Daemon {
         // prompt will be written to. The execution and the provider's record
         // of the prompt it waits for become visible as one step, before the
         // transport write can begin.
-        let (execution, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
-            let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-            let execution = state.submit_turn(runtime.lease, &turn_id, false)?;
-            match state.projection_mut(runtime.lease) {
-                Some(ProviderProjection::Claude(turns)) => {
-                    turns.begin(execution, claude_uuid.as_deref().unwrap_or_default());
+        let (execution, acceptance_cursor) = self.hub.with(|state| {
+            Self::accept_with_cursor(state, key, |state| {
+                let execution = state.submit_turn(runtime.lease, &turn_id, false)?;
+                match state.projection_mut(runtime.lease) {
+                    Some(ProviderProjection::Claude(turns)) => {
+                        turns.begin(execution, claude_uuid.as_deref().unwrap_or_default());
+                    }
+                    Some(ProviderProjection::Acp(acp_turn)) => acp_turn.begin(execution),
+                    _ => {}
                 }
-                Some(ProviderProjection::Acp(acp_turn)) => acp_turn.begin(execution),
-                _ => {}
-            }
-            Ok((execution, acceptance_cursor))
+                Ok(execution)
+            })
         })?;
         // Build a receipt-safe snapshot before provider delivery. After the
         // delivery boundary, internal observation failures must degrade to a
@@ -402,10 +403,13 @@ impl Daemon {
         if !state.execution_is_current(delivery.execution) {
             return Err(delivery.ended());
         }
-        let cursor = Self::acceptance_cursor(state, delivery.execution.key())?;
-        if !state.begin_steer_attempt(delivery.execution, delivery.attempt_id, delivery.text) {
-            return Err(delivery.ended());
-        }
+        let ((), cursor) = Self::accept_with_cursor(state, delivery.execution.key(), |state| {
+            if state.begin_steer_attempt(delivery.execution, delivery.attempt_id, delivery.text) {
+                Ok(())
+            } else {
+                Err(delivery.ended())
+            }
+        })?;
         Ok(cursor)
     }
 

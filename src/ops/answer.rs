@@ -60,8 +60,11 @@ impl Daemon {
         let AnswerClaim::Started(attempt_id) = claim else {
             fail!(RequestFailed, "answer attempt could not be claimed");
         };
-        let cursor = match self.hub.with(|state| Self::acceptance_cursor(state, key)) {
-            Ok(cursor) => cursor,
+        let cursor = match self
+            .hub
+            .with(|state| Self::accept_with_cursor(state, key, |_| Ok(())))
+        {
+            Ok(((), cursor)) => cursor,
             Err(error) => {
                 if let Some(execution) = execution {
                     self.hub.with(|state| {

@@ -29,7 +29,7 @@ use anyhow::Result;
 use crate::error::fail;
 
 /// Vectors retained per single-Session scope.
-const MAX_SESSION_CURSORS: usize = 64;
+pub(crate) const MAX_SESSION_CURSORS: usize = 64;
 /// Vectors retained across every scope.
 const MAX_TOTAL_CURSORS: usize = 4096;
 
