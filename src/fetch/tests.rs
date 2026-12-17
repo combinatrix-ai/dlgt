@@ -48,7 +48,6 @@ fn test_turn(execution_seq: i64, text: &str) -> crate::protocol::TurnRecord {
         id: format!("turn_{execution_seq}"),
         session: fixture_key(),
         execution_seq,
-        prompt: "p".to_owned(),
         state: TurnState::Completed,
         provider_turn_id: None,
         final_message: Some(text.to_owned()),

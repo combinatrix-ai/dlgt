@@ -522,7 +522,7 @@ mod tests {
     fn busy_public_session_exposes_bounded_diagnostic_ages() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_busy", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_busy", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
         let session = store
@@ -577,7 +577,7 @@ mod tests {
     fn public_result_exposes_sequence_but_not_internal_turn_identity() {
         let mut store = ready_store("codex");
         let turn = store
-            .insert_turn("turn_private", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_private", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert_eq!(turn.seq(), 1);
         assert!(store.mark_turn_started(store.exec("turn_private"), Some("provider_private")));
@@ -606,7 +606,7 @@ mod tests {
     fn restart_interrupt_result_uses_a_structured_error_object() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_restart", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_restart", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         let generation = store.lease(store.key("codex:thread-1"));
         assert!(

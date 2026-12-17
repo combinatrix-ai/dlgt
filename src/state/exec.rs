@@ -49,9 +49,9 @@ impl State {
     /// Submit a prompt on the Session's current generation, as a test that
     /// owns the whole Session does.
     #[cfg(test)]
-    pub fn insert_turn(&mut self, id: &str, key: SessionKey, prompt: &str) -> Result<ExecLease> {
+    pub fn insert_turn(&mut self, id: &str, key: SessionKey) -> Result<ExecLease> {
         let lease = self.lease(key);
-        self.submit_turn(lease, id, prompt, false)
+        self.submit_turn(lease, id, false)
     }
 
     /// The lease of the execution named `id`, which a test knows exists.
@@ -81,7 +81,6 @@ impl State {
         &mut self,
         lease: GenLease,
         id: &str,
-        prompt: &str,
         acknowledged: bool,
     ) -> Result<ExecLease> {
         if self.turns.contains_key(id) {
@@ -105,7 +104,6 @@ impl State {
             id: id.to_owned(),
             session: key,
             execution_seq,
-            prompt: prompt.to_owned(),
             state: if acknowledged {
                 TurnState::Running
             } else {

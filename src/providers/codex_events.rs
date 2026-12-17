@@ -307,8 +307,7 @@ pub fn apply_notification(
             // Codex started a turn dlgt did not submit: it becomes a new
             // execution so its result stays observable.
             let turn_id = format!("turn_{}", Uuid::new_v4().simple());
-            let prompt = codex_turn_prompt(params);
-            let execution = state.submit_turn(lease, &turn_id, &prompt, true)?;
+            let execution = state.submit_turn(lease, &turn_id, true)?;
             state.mark_turn_started(execution, Some(provider_turn_id));
         }
         "error" => {
@@ -592,23 +591,6 @@ fn local_execution_for_provider(
         .then_some(execution)
 }
 
-fn codex_turn_prompt(params: &Value) -> String {
-    params
-        .pointer("/turn/items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
-        .and_then(|item| item.get("content"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|input| input.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|input| input.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn codex_final_message(params: &Value) -> Option<String> {
     params
         .get("turn")
@@ -712,7 +694,7 @@ mod tests {
     fn busy_store() -> (State, CodexItems) {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         // The turn/start response binds the provider turn, as CodexStart does.
         assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
@@ -896,7 +878,7 @@ mod tests {
                         false,
                     )
                     .unwrap_or(false)
-                    && store.insert_turn("turn_2", key, "second").is_ok()
+                    && store.insert_turn("turn_2", key).is_ok()
                     && store.mark_turn_started(store.exec("turn_2"), Some("provider-turn-2"))
             });
             assert!(replaced, "the next execution did not start");
@@ -934,7 +916,7 @@ mod tests {
                 store.start_restarted_session(generation).is_some()
                     && store.set_session_running(key)
                     && store.set_session_state(key, SessionState::Idle)
-                    && store.insert_turn("turn_2", key, "second").is_ok()
+                    && store.insert_turn("turn_2", key).is_ok()
                     && store.mark_turn_started(store.exec("turn_2"), Some("provider-turn"))
             });
             assert!(
@@ -1131,7 +1113,7 @@ mod tests {
     fn a_start_notification_never_binds_a_turn_awaiting_its_start_response() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         apply_codex_notification(
             &mut store,
@@ -1154,7 +1136,7 @@ mod tests {
     fn codex_retry_error_does_not_finish_before_authoritative_completion() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         apply_codex_notification(
@@ -1220,7 +1202,7 @@ mod tests {
     fn codex_terminal_event_quiesces_without_resurrecting_a_canceled_turn() {
         let mut store = ready_store("codex");
         store
-            .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+            .insert_turn("turn_1", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);

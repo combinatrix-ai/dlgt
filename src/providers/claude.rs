@@ -1106,7 +1106,7 @@ mod tests {
         assert!(store.set_session_running(store.key(SESSION)));
         assert!(store.set_session_state(store.key(SESSION), SessionState::Idle));
         let execution = store
-            .insert_turn("turn_1", store.key(SESSION), "prompt")
+            .insert_turn("turn_1", store.key(SESSION))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.set_session_state(store.key(SESSION), SessionState::Busy));
         let mut turns = ClaudeTurns::default();
@@ -1317,7 +1317,7 @@ mod tests {
         apply(&mut store, &mut turns, &replay("u-prompt"));
         apply(&mut store, &mut turns, &result("done"));
         let second = store
-            .insert_turn("turn_2", store.key(SESSION), "next")
+            .insert_turn("turn_2", store.key(SESSION))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         turns.begin(second, "u-second");
         assert!(
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(session.approvals.effective, ApprovalsMode::Auto);
 
         let second = store
-            .insert_turn("turn_2", store.key(SESSION), "second")
+            .insert_turn("turn_2", store.key(SESSION))
             .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
         assert!(store.set_session_state(store.key(SESSION), SessionState::Busy));
         turns.begin(second, "u-second");

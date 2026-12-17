@@ -100,7 +100,7 @@ impl Daemon {
         // transport write can begin.
         let (execution, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
             let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-            let execution = state.submit_turn(runtime.lease, &turn_id, prompt, false)?;
+            let execution = state.submit_turn(runtime.lease, &turn_id, false)?;
             match state.projection_mut(runtime.lease) {
                 Some(ProviderProjection::Claude(turns)) => {
                     turns.begin(execution, claude_uuid.as_deref().unwrap_or_default());

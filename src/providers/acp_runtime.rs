@@ -724,7 +724,7 @@ mod tests {
     fn prompted_agy() -> (Hub, GenLease) {
         let mut store = ready_store("agy");
         let turn = store
-            .insert_turn("turn_1", store.key(AGY_SESSION), "hello")
+            .insert_turn("turn_1", store.key(AGY_SESSION))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         let generation = store.lease(store.key(AGY_SESSION));
         let mut acp_turn = AcpTurnState::default();

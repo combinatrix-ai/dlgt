@@ -375,7 +375,6 @@ pub struct TurnRecord {
     pub id: String,
     pub session: SessionKey,
     pub execution_seq: i64,
-    pub prompt: String,
     pub state: TurnState,
     pub provider_turn_id: Option<String>,
     pub final_message: Option<String>,

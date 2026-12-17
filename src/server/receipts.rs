@@ -293,7 +293,7 @@ mod tests {
     fn pending_submission_receipt_upgrades_across_session_rekey() {
         let mut store = ready_store("claude");
         store
-            .insert_turn("turn_1", store.key("claude:thread-1"), "hello")
+            .insert_turn("turn_1", store.key("claude:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         let key = store.key("claude:thread-1");

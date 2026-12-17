@@ -74,7 +74,7 @@ fn insert_lease(store: &mut State, id: &str, alias: &str) -> GenLease {
 /// Run one execution of the Session `key` names to a completed result.
 fn complete(store: &mut State, key: SessionKey, turn_id: &str) {
     store
-        .insert_turn(turn_id, key, "prompt")
+        .insert_turn(turn_id, key)
         .unwrap_or_else(|error| panic!("failed to insert {turn_id}: {error}"));
     assert!(store.mark_turn_started(store.exec(turn_id), Some(turn_id)));
     assert!(
@@ -128,7 +128,7 @@ fn retains_the_requested_approvals_mode() {
 fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
     let mut store = ready_store();
     let first = store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-1")));
     assert!(
@@ -151,7 +151,7 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
     assert!(store.start_restarted_session(old_generation).is_some());
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_2", store.key("codex:thread-1"), "second")
+        .insert_turn("turn_2", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_2"), Some("provider-2")));
     assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Busy));
@@ -195,7 +195,7 @@ fn retains_session_turn_and_event() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     let turn = store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert_eq!(
         store.execution_of(turn).map(ExecView::state),
@@ -230,7 +230,7 @@ fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "agy:conversation-1");
     store
-        .insert_turn("turn_1", store.key("agy:conversation-1"), "hello")
+        .insert_turn("turn_1", store.key("agy:conversation-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), None));
 
@@ -272,7 +272,7 @@ fn an_active_state_is_not_a_provider_finish_state() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
 
@@ -315,7 +315,7 @@ fn unscoped_event_reads_include_session_events() {
 fn a_running_execution_never_hides_the_previous_result() {
     let mut store = ready_store();
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("p1")));
     assert!(
@@ -329,7 +329,7 @@ fn a_running_execution_never_hides_the_previous_result() {
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
     );
     store
-        .insert_turn("turn_2", store.key("codex:thread-1"), "second")
+        .insert_turn("turn_2", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_2"), Some("p2")));
 
@@ -466,7 +466,7 @@ fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
 fn retained_events_survive_result_eviction_and_rekey_unchanged() {
     let mut store = ready_store();
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
     assert!(
@@ -732,7 +732,7 @@ fn process_exit_interrupts_active_turn() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let generation = store.lease(store.key("codex:thread-1"));
     store.exited(generation, "agent exited");
@@ -750,7 +750,7 @@ fn process_exit_interrupts_active_turn() {
 fn a_terminal_result_ignores_every_late_report() {
     let mut store = ready_store();
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let generation = store.lease(store.key("codex:thread-1"));
     assert!(store.cancel_execution(store.exec("turn_1"), 1));
@@ -790,7 +790,7 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");
     store
-        .insert_turn("turn_1", key, "hello")
+        .insert_turn("turn_1", key)
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let request_id = store
         .open_request(running(&store, key), approval_draft("provider-1"))
@@ -834,11 +834,11 @@ fn only_one_turn_can_claim_a_session() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
     assert!(
         store
-            .insert_turn("turn_2", store.key("codex:thread-1"), "second")
+            .insert_turn("turn_2", store.key("codex:thread-1"))
             .is_err()
     );
 }
@@ -863,7 +863,7 @@ fn claude_cannot_claim_a_turn_before_session_start() {
 
     assert!(
         store
-            .insert_turn("turn_1", store.key("claude:session"), "first")
+            .insert_turn("turn_1", store.key("claude:session"))
             .is_err()
     );
 }
@@ -886,7 +886,7 @@ fn stop_must_match_a_running_provider_turn() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-1")));
     assert!(
@@ -929,7 +929,7 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), None));
     assert!(
@@ -938,7 +938,7 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
             .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
     );
     store
-        .insert_turn("turn_2", store.key("codex:thread-1"), "second")
+        .insert_turn("turn_2", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
     assert!(!store.cancel_turn(store.exec("turn_1")));
     let session = store
@@ -965,7 +965,7 @@ fn active_cancel_waits_for_provider_quiescence() {
         .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
     mark_ready(&mut store, "codex:thread-1");
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "first")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
     store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
@@ -1084,7 +1084,7 @@ fn launch_id_rekeys_every_retained_session_record() {
         .unwrap_or_else(|error| panic!("failed to insert launch Session: {error}"));
     mark_ready(&mut store, "internal:ABC12345");
     let turn = store
-        .insert_turn("turn_rekey", store.key("internal:ABC12345"), "hello")
+        .insert_turn("turn_rekey", store.key("internal:ABC12345"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     store.record_event(
         Some(store.key("internal:ABC12345")),
@@ -1454,7 +1454,7 @@ fn approval_draft(provider_key: &str) -> RequestDraft {
 fn busy_store() -> State {
     let mut store = ready_store();
     store
-        .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
+        .insert_turn("turn_1", store.key("codex:thread-1"))
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Busy));
     store
@@ -1652,7 +1652,7 @@ fn only_observable_changes_advance_the_change_stamps() {
     );
 
     store
-        .insert_turn("turn_1", worker, "prompt")
+        .insert_turn("turn_1", worker)
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     assert!(store.version() > version);
     assert_eq!(store.changed_at(worker), Some(store.version()));
@@ -1854,7 +1854,7 @@ fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");
     store
-        .insert_turn("turn_1", key, "prompt")
+        .insert_turn("turn_1", key)
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let hub = Hub::new(store);
     let deadline = Instant::now() + Duration::from_secs(5);
