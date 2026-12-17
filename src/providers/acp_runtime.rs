@@ -67,7 +67,7 @@ impl Daemon {
                     .get()
                     .and_then(Weak::upgrade)
                     .is_some_and(|connection| {
-                        handle_acp_request(&event_hub, lease, &message, |id, response| {
+                        handle_acp_request(&event_hub, lease, message, |id, response| {
                             let _ = connection.respond_server_request(id, response);
                         })
                     }),
@@ -429,23 +429,73 @@ fn append_to(state: &mut State, execution: ExecLease, body: MessageBody) {
     state.append_execution_message(execution.key(), Some(execution.seq()), body);
 }
 
-fn acp_permission_draft(id: &str, params: &Value, cwd: Option<String>) -> RequestDraft {
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-    let text = |key: &str| tool_call.get(key).and_then(Value::as_str);
-    RequestDraft {
-        kind: RequestKind::Approval,
-        provider_key: id.to_owned(),
-        provider: ProviderRequest::AcpPermission {
-            options: params.get("options").cloned().unwrap_or_else(|| json!([])),
-        },
-        tool: text("kind").or(text("title")).unwrap_or("tool").to_owned(),
-        summary: text("title").unwrap_or("Approval required").to_owned(),
-        input: tool_call.get("rawInput").cloned().unwrap_or(Value::Null),
-        cwd,
-        reason: None,
-        text: None,
-        choices: Vec::new(),
-    }
+/// What an agent's permission or elicitation request asks of the caller.
+enum AgentAsk {
+    /// A Request to open, once the Hub fills in the Session's working
+    /// directory.
+    Open(Box<RequestDraft>),
+    /// A URL-mode elicitation, which dlgt declines.
+    Url,
+}
+
+/// Work out what the agent request `method` asks, moving what its draft
+/// keeps out of `params` rather than copying it: the agent's JSON can be any
+/// size, and this runs before the Hub's lock is taken.
+fn agent_ask(id: &str, method: &str, mut params: Value) -> Option<AgentAsk> {
+    let draft = match method {
+        "session/request_permission" => {
+            let options = params
+                .get_mut("options")
+                .map_or_else(|| json!([]), Value::take);
+            let mut tool_call = params.get_mut("toolCall").map_or(Value::Null, Value::take);
+            let text = |key: &str| tool_call.get(key).and_then(Value::as_str);
+            let tool = text("kind").or(text("title")).unwrap_or("tool").to_owned();
+            let summary = text("title").unwrap_or("Approval required").to_owned();
+            RequestDraft {
+                kind: RequestKind::Approval,
+                provider_key: id.to_owned(),
+                provider: ProviderRequest::AcpPermission { options },
+                tool,
+                summary,
+                input: tool_call
+                    .get_mut("rawInput")
+                    .map_or(Value::Null, Value::take),
+                cwd: None,
+                reason: None,
+                text: None,
+                choices: Vec::new(),
+            }
+        }
+        "elicitation/create" => {
+            let form = params
+                .get("mode")
+                .and_then(|mode| mode.get("form").or(Some(mode)))
+                .is_some_and(|mode| mode.as_str() == Some("form") || mode.get("schema").is_some());
+            if !form {
+                return Some(AgentAsk::Url);
+            }
+            let schema = params
+                .pointer("/mode/schema")
+                .or_else(|| params.get("requestedSchema"))
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"object"}));
+            let asked = params.get("message").and_then(Value::as_str);
+            RequestDraft {
+                kind: RequestKind::Question,
+                provider_key: id.to_owned(),
+                provider: ProviderRequest::AcpElicitation { schema },
+                tool: "elicitation".to_owned(),
+                summary: asked.unwrap_or("Additional input requested").to_owned(),
+                text: asked.map(str::to_owned),
+                input: params,
+                cwd: None,
+                reason: None,
+                choices: Vec::new(),
+            }
+        }
+        _ => return None,
+    };
+    Some(AgentAsk::Open(Box::new(draft)))
 }
 
 /// What became of an agent request.
@@ -465,25 +515,33 @@ enum AgentRequest {
 fn handle_acp_request(
     hub: &Hub,
     lease: GenLease,
-    message: &Value,
+    mut message: Value,
     respond: impl FnOnce(&str, &Value),
 ) -> bool {
-    let Some(id) = message.get("id") else {
+    let Some(id) = message.get("id").map(Value::to_string) else {
         return false;
     };
-    let id = id.to_string();
+    let params = message.get_mut("params").map_or(Value::Null, Value::take);
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    // Taken only once a prompt can use it, so an ask nothing opens is
+    // dropped after the lock is released.
+    let mut ask = agent_ask(&id, method, params);
+    if ask.is_none() {
+        return false;
+    }
     let handled = hub.with(|state| {
         state.with_projection(lease, ProviderProjection::as_acp_mut, |state, turn| {
             let Some(prompt) = turn.prompt.as_mut() else {
+                return AgentRequest::Ignored;
+            };
+            let Some(ask) = ask.take() else {
                 return AgentRequest::Ignored;
             };
             let execution = prompt.execution;
             state.mark_turn_started(execution, None);
             state.touch_provider(execution.key());
             flush_chunks(state, prompt);
-            open_acp_request(state, execution, &id, method, &params)
+            open_acp_request(state, execution, ask)
         })
     });
     match handled.unwrap_or(AgentRequest::Ignored) {
@@ -496,66 +554,30 @@ fn handle_acp_request(
     }
 }
 
-fn open_acp_request(
-    state: &mut State,
-    execution: ExecLease,
-    id: &str,
-    method: &str,
-    params: &Value,
-) -> AgentRequest {
-    let cwd = state
-        .session(execution.key())
-        .map(|session| session.meta.cwd);
-    let draft = match method {
-        "session/request_permission" => acp_permission_draft(id, params, cwd),
-        "elicitation/create" => {
-            let form = params
-                .get("mode")
-                .and_then(|mode| mode.get("form").or(Some(mode)))
-                .is_some_and(|mode| mode.as_str() == Some("form") || mode.get("schema").is_some());
-            if !form {
-                append_to(
-                    state,
-                    execution,
-                    MessageBody::notice("ACP URL-mode elicitation was declined"),
-                );
-                return AgentRequest::Refused(json!({"action":"decline"}));
-            }
-            let schema = params
-                .pointer("/mode/schema")
-                .or_else(|| params.get("requestedSchema"))
-                .cloned()
-                .unwrap_or_else(|| json!({"type":"object"}));
-            RequestDraft {
-                kind: RequestKind::Question,
-                provider_key: id.to_owned(),
-                provider: ProviderRequest::AcpElicitation { schema },
-                tool: "elicitation".to_owned(),
-                summary: params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Additional input requested")
-                    .to_owned(),
-                input: params.clone(),
-                cwd,
-                reason: None,
-                text: params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                choices: Vec::new(),
-            }
+fn open_acp_request(state: &mut State, execution: ExecLease, ask: AgentAsk) -> AgentRequest {
+    let mut draft = match ask {
+        AgentAsk::Open(draft) => draft,
+        AgentAsk::Url => {
+            append_to(
+                state,
+                execution,
+                MessageBody::notice("ACP URL-mode elicitation was declined"),
+            );
+            return AgentRequest::Refused(json!({"action":"decline"}));
         }
-        _ => return AgentRequest::Ignored,
     };
-    if state.open_request(execution, draft).is_some() {
-        return AgentRequest::Opened;
-    }
-    AgentRequest::Refused(if method == "session/request_permission" {
+    let refusal = if matches!(draft.provider, ProviderRequest::AcpPermission { .. }) {
         json!({"outcome":{"outcome":"cancelled"}})
     } else {
         json!({"action":"decline"})
-    })
+    };
+    draft.cwd = state
+        .session(execution.key())
+        .map(|session| session.meta.cwd);
+    if state.open_request(execution, *draft).is_some() {
+        return AgentRequest::Opened;
+    }
+    AgentRequest::Refused(refusal)
 }
 
 /// Keep what the agent said in the prompt it was running when it went away.
@@ -752,7 +774,7 @@ mod tests {
         std::thread::scope(|scope| {
             let (written, write) = mpsc::channel();
             let agent_reader = scope.spawn(move || {
-                handle_acp_request(hub, generation, request, |id, response| {
+                handle_acp_request(hub, generation, request.clone(), |id, response| {
                     let (release, released) = mpsc::channel::<()>();
                     if written
                         .send((id.to_owned(), response.clone(), release))
@@ -824,6 +846,58 @@ mod tests {
         let store = hub.with(std::mem::take);
         let uid = store.key(AGY_SESSION);
         assert!(store.open_requests(uid).is_empty());
+    }
+
+    #[test]
+    fn an_agent_requests_json_is_kept_as_it_came_never_copied() {
+        let (hub, generation) = prompted_agy();
+        let command = "x".repeat(2 * 1024 * 1024);
+        let command_sent = command.as_ptr();
+        let mut permission = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"toolCallId": "call_1", "kind": "execute", "title": "run it",
+                             "rawInput": {}},
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+            },
+        });
+        permission["params"]["toolCall"]["rawInput"]["command"] = Value::String(command);
+        let context = "y".repeat(2 * 1024 * 1024);
+        let context_sent = context.as_ptr();
+        let mut form = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "elicitation/create",
+            "params": {"mode": "form", "message": "Name it", "requestedSchema": {"type": "object"}},
+        });
+        form["params"]["context"] = Value::String(context);
+        for request in [permission, form] {
+            assert!(handle_acp_request(&hub, generation, request, |_, _| {
+                panic!("the agent request was refused")
+            }));
+        }
+
+        let opened = hub.with(|store| store.open_requests(store.key(AGY_SESSION)));
+        let kept = |index: usize, pointer: &str| {
+            opened[index]
+                .draft
+                .input
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::as_ptr)
+        };
+        assert_eq!(
+            kept(0, "/command"),
+            Some(command_sent),
+            "the raw input was copied"
+        );
+        assert_eq!(
+            kept(1, "/context"),
+            Some(context_sent),
+            "the form's params were copied"
+        );
     }
 
     #[test]
