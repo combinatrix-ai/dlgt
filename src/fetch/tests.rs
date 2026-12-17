@@ -1317,3 +1317,129 @@ fn a_long_poll_returns_once_the_daemon_shuts_down() {
 
     response(&waiting, PROMPTLY);
 }
+
+#[test]
+fn a_diagnostic_event_after_a_full_event_page_never_marks_has_more() {
+    let (state, a, _) = two_sessions();
+    let hub = Arc::new(Hub::new(state));
+    let cursor = position_of_a(&hub);
+    hub.with(|state| {
+        for attempt in 1..=64 {
+            state.record_provider_retry_event(Some(a), None, attempt);
+        }
+        state.record_event(Some(a), None, "provider.stderr");
+    });
+    let value = super::fetch(&hub, &json!({"session": "@a", "cursor": cursor}))
+        .unwrap_or_else(|error| panic!("fetch failed: {error}"));
+    assert_eq!(value["reason"], "change");
+    assert_eq!(value["has_more"], false);
+    assert_eq!(
+        value["sessions"][0]["events"].as_array().map(Vec::len),
+        Some(64)
+    );
+
+    // A 65th public event does mark has_more and delivers on the next page.
+    hub.with(|state| {
+        state.record_provider_retry_event(Some(a), None, 65);
+    });
+    let full = super::fetch(&hub, &json!({"session": "@a", "cursor": cursor}))
+        .unwrap_or_else(|error| panic!("fetch failed: {error}"));
+    assert_eq!(full["reason"], "page_full");
+    assert_eq!(full["has_more"], true);
+    assert_eq!(
+        full["sessions"][0]["events"].as_array().map(Vec::len),
+        Some(64)
+    );
+
+    let next = super::fetch(&hub, &json!({"session": "@a", "cursor": full["cursor"]}))
+        .unwrap_or_else(|error| panic!("next fetch failed: {error}"));
+    assert_eq!(
+        next["sessions"][0]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_busy_long_poll_wakes_when_clock_digit_growth_fills_a_tight_budget() {
+    let (mut state, a, _) = two_sessions();
+    submit(&mut state, a, "turn_1");
+    let hub = Arc::new(Hub::new(state));
+    let cursor = position_of_a(&hub);
+    hub.with(|state| {
+        state.record_provider_retry_event(Some(a), None, 1);
+        state.record_provider_retry_event(Some(a), None, 2);
+    });
+    // Wait until busy_for_ms is comfortably 2-digit (10..99ms) or 3-digit (100..999ms)
+    // and measure exact bytes so gaining 1 digit overflows max_bytes.
+    std::thread::sleep(Duration::from_millis(15));
+    let initial = super::fetch(&hub, &json!({"session": "@a", "cursor": cursor}))
+        .unwrap_or_else(|error| panic!("initial fetch failed: {error}"));
+    let exact_bytes = serde_json::to_vec(&initial)
+        .unwrap_or_else(|error| panic!("serialize failed: {error}"))
+        .len();
+    // Budget matches the current document plus the compact CLI wrapper overhead.
+    let tight_budget = exact_bytes + 11;
+    let started = Instant::now();
+    let waited = super::fetch(
+        &hub,
+        &json!({
+            "session": "@a",
+            "cursor": cursor,
+            "max_bytes": tight_budget,
+            "wait_ms": 3000,
+        }),
+    )
+    .unwrap_or_else(|error| panic!("waited fetch failed: {error}"));
+    let elapsed = started.elapsed();
+    assert_eq!(waited["reason"], "page_full");
+    assert_eq!(waited["has_more"], true);
+    assert_eq!(
+        waited["sessions"][0]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "waited {elapsed:?} instead of waking on busy_for_ms digit rollover"
+    );
+}
+
+#[test]
+fn an_idle_deadline_advances_event_watermarks_without_rerendering() {
+    let (state, a, b) = two_sessions();
+    let hub = Arc::new(Hub::new(state));
+    let wait = Duration::from_millis(150);
+
+    // 1. Baseline idle poll: B emits events during A's wait; A does not re-render
+    //    yet stores the up-to-date event watermark at deadline.
+    let waiting = wait_on_a(&hub, &Value::Null, wait, |_| {});
+    hub.await_sleeper();
+    let latest_b = hub.with(|state| {
+        for _ in 0..50 {
+            state.record_event(Some(b), None, "provider.stderr");
+        }
+        state.latest_event_seq()
+    });
+    let (baseline, baseline_renders) = response(&waiting, wait + PROMPTLY);
+    assert_eq!(baseline["reason"], "snapshot");
+    assert_eq!(baseline_renders, 1);
+    let stored = hub
+        .with(|state| state.resolve_cursor(a, baseline["cursor"].as_str().unwrap_or("")))
+        .unwrap_or_else(|error| panic!("resolve baseline cursor: {error}"));
+    assert_eq!(stored.e, latest_b);
+
+    // 2. Positioned idle poll: A receives a hidden diagnostic during wait; A does
+    //    not re-render yet mints a cursor past the diagnostic so replay echoes it.
+    let start_cursor = baseline["cursor"].clone();
+    let waiting = wait_on_a(&hub, &start_cursor, wait, |_| {});
+    hub.await_sleeper();
+    hub.with(|state| {
+        state.record_event(Some(a), None, "provider.stderr");
+    });
+    let (waited, positioned_renders) = response(&waiting, wait + PROMPTLY);
+    assert_eq!(waited["reason"], "timeout");
+    assert_eq!(positioned_renders, 1);
+    assert_ne!(waited["cursor"], start_cursor);
+    let replay = super::fetch(&hub, &json!({"session": "@a", "cursor": waited["cursor"]}))
+        .unwrap_or_else(|error| panic!("replay fetch failed: {error}"));
+    assert_eq!(replay["cursor"], waited["cursor"]);
+}

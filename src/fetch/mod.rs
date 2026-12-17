@@ -42,19 +42,59 @@ fn fetch(hub: &Hub, params: &Value) -> Result<Value> {
     let mut bound: Option<i64> = None;
     loop {
         let (cut, basis) = fetch_session_cut(hub, &options, &mut bound)?;
+        let after_cut = Instant::now();
         #[cfg(test)]
         tests::rendering();
         let rendered = cut.render(&options)?;
         if rendered.settled || basis.shutting_down || Instant::now() >= deadline {
             return publish(hub, &options, rendered);
         }
-        let outdated = hub.wait_until(deadline, |state| basis.outdated(state).then_some(()));
+        let wake_at = basis
+            .clock_rollover(after_cut, rendered.headroom)
+            .map_or(deadline, |rollover| rollover.min(deadline));
+        let outdated = hub.wait_until(wake_at, |state| basis.outdated(state).then_some(()));
         // Nothing the cut read changed, so the response already rendered is
         // still current, unless it reports ages the clock alone advances.
-        if outdated.is_none() && !basis.clocked {
-            return publish(hub, &options, rendered);
+        if outdated.is_none() && !basis.is_clocked() {
+            return publish_idle(hub, &options, &basis, rendered);
         }
     }
+}
+
+/// Publish a response rendered before an idle wait that timed out with no
+/// observable change. Advance only the internal event watermark when the
+/// Session still matches `basis` and retention has not passed `event_floor`,
+/// so a baseline does not lag behind other Sessions' events and a positioned
+/// read does not re-scan hidden diagnostics—without re-rendering.
+fn publish_idle(
+    hub: &Hub,
+    options: &FetchOptions,
+    basis: &Basis,
+    mut rendered: Rendered,
+) -> Result<Value> {
+    let mut value = rendered.value;
+    let reused = hub.with(|state| {
+        if !basis.outdated(state) {
+            let current_event_seq = if options.baseline() {
+                state.latest_event_seq()
+            } else {
+                state.latest_session_event_seq(options.scope)
+            };
+            rendered.cursor.e = rendered.cursor.e.max(current_event_seq);
+        }
+        if let Some(previous) = options.cursor.as_ref()
+            && *previous == rendered.cursor
+            && let Some(incoming) = options.incoming.as_ref()
+        {
+            return Ok::<_, anyhow::Error>(Some(incoming.clone()));
+        }
+        state.store_cursor(options.scope, options.position, rendered.cursor)?;
+        Ok(None)
+    })?;
+    if let Some(incoming) = reused {
+        value["cursor"] = json!(incoming);
+    }
+    Ok(value)
 }
 
 /// Attach the response to a position.
@@ -367,12 +407,25 @@ struct Basis {
     /// publish a position retention already passed.
     event_floor: i64,
     shutting_down: bool,
-    /// The cut reports a busy Session's ages, which grow with the clock alone.
-    clocked: bool,
+    /// Busy Session ages (`busy_for_ms`, `quiet_for_ms`) as captured in the
+    /// cut, which grow with the clock alone.
+    clocked_ages: Option<(u64, u64)>,
 }
 
 impl Basis {
     fn of(state: &State, options: &FetchOptions, cut: &Cut) -> Self {
+        let clocked_ages = (cut.state == Some(SessionState::Busy)).then(|| {
+            let session = cut.sources.first().map(|source| &source.session);
+            let busy_ms = session
+                .and_then(|value| value.get("busy_for_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let quiet_ms = session
+                .and_then(|value| value.get("quiet_for_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (busy_ms, quiet_ms)
+        });
         Self {
             scope: options.scope,
             changed_at: state.changed_at(options.scope),
@@ -382,8 +435,29 @@ impl Basis {
                 options.event_position()
             },
             shutting_down: state.shutting_down(),
-            clocked: cut.state == Some(SessionState::Busy),
+            clocked_ages,
         }
+    }
+
+    const fn is_clocked(&self) -> bool {
+        self.clocked_ages.is_some()
+    }
+
+    /// When a tight byte budget leaves less room than decimal-digit growth
+    /// of `busy_for_ms` / `quiet_for_ms` could consume, return the earliest
+    /// instant either field gains a digit so a resulting `page_full` fires
+    /// without waiting for the full deadline.
+    fn clock_rollover(&self, after_cut: Instant, headroom: usize) -> Option<Instant> {
+        const MAX_CLOCK_DIGIT_GROWTH: usize = 40;
+        if headroom >= MAX_CLOCK_DIGIT_GROWTH {
+            return None;
+        }
+        let (busy_ms, quiet_ms) = self.clocked_ages?;
+        let delta_ms = [ms_to_next_digit(busy_ms), ms_to_next_digit(quiet_ms)]
+            .into_iter()
+            .flatten()
+            .min()?;
+        after_cut.checked_add(Duration::from_millis(delta_ms.saturating_add(1)))
     }
 
     fn outdated(&self, state: &State) -> bool {
@@ -391,6 +465,14 @@ impl Basis {
             || state.changed_at(self.scope) != self.changed_at
             || state.evicted_event_seq() > self.event_floor
     }
+}
+
+fn ms_to_next_digit(age_ms: u64) -> Option<u64> {
+    let mut boundary = 10_u64;
+    while boundary <= age_ms {
+        boundary = boundary.checked_mul(10)?;
+    }
+    Some(boundary - age_ms)
 }
 
 /// Everything one Session could contribute. The builder decides what actually
@@ -449,14 +531,16 @@ fn normalized_page(state: &State, key: SessionKey, after: i64, limit: usize) -> 
     let mut watermark = after;
     let mut has_more = false;
     for event in state.read_events(Some(key), after) {
+        let Some(value) = normalize_event(&event) else {
+            watermark = event.seq;
+            continue;
+        };
         if page.len() >= limit {
             has_more = true;
             break;
         }
         watermark = event.seq;
-        if let Some(value) = normalize_event(&event) {
-            page.push(value);
-        }
+        page.push(value);
     }
     (page, has_more, watermark)
 }

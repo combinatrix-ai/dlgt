@@ -68,6 +68,9 @@ impl State {
             execution_seq,
             result_status,
         });
+        if let Some(slot) = session.and_then(|key| self.slots.get_mut(&key)) {
+            slot.latest_event_seq = slot.latest_event_seq.max(seq);
+        }
         // Diagnostics and pre-bind launch events are filtered out by `fetch`:
         // neither is observable on its own, though any retention eviction they
         // force is.
@@ -139,6 +142,12 @@ impl State {
 
     pub const fn latest_event_seq(&self) -> i64 {
         self.next_event_seq
+    }
+
+    /// Highest lifecycle event sequence recorded for `key`, including hidden
+    /// diagnostics.
+    pub fn latest_session_event_seq(&self, key: SessionKey) -> i64 {
+        self.slot(key).map_or(0, |slot| slot.latest_event_seq)
     }
 
     /// Drop one retained result, as result retention eventually does.

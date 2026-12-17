@@ -249,6 +249,9 @@ struct SessionSlot {
     executions: BTreeMap<i64, ExecutionEntry>,
     /// Highest execution sequence whose result retention evicted.
     evicted_result_seq: i64,
+    /// Highest lifecycle event sequence recorded for this Session, including
+    /// hidden diagnostics.
+    latest_event_seq: i64,
     /// When the provider last emitted any event.
     last_provider_event_ms: Option<i64>,
     /// Diagnostics retained when the Session failed before it became ready.
@@ -396,6 +399,7 @@ impl State {
                 lifecycle,
                 executions: BTreeMap::new(),
                 evicted_result_seq: 0,
+                latest_event_seq: 0,
                 last_provider_event_ms: None,
                 launch_failure: None,
                 changed_at: 0,

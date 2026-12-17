@@ -72,6 +72,8 @@ pub(super) struct Rendered {
     /// The long poll is finished: either something wake-worthy happened or the
     /// requested binding is satisfied.
     pub(super) settled: bool,
+    /// Unused bytes remaining under the response byte budget.
+    pub(super) headroom: usize,
 }
 
 /// Assembles a response one unit at a time.
@@ -591,10 +593,12 @@ impl<'a> Builder<'a> {
             } else {
                 self.cut.baseline || self.delivered()
             };
+        let headroom = self.budget().saturating_sub(length);
         Ok(Rendered {
             value,
             cursor: self.cursor(),
             settled,
+            headroom,
         })
     }
 }
