@@ -124,39 +124,29 @@ impl Daemon {
         std::thread::Builder::new()
             .name("dlgt-codex-cancel".to_owned())
             .spawn(move || {
-                loop {
-                    let provider_turn_id = match hub.with(|state| codex_interrupt(state, execution))
-                    {
-                        CodexInterrupt::Settled => return,
-                        CodexInterrupt::Unnamed => None,
-                        CodexInterrupt::Turn(provider_turn_id) => Some(provider_turn_id),
-                    };
-                    if let Some(provider_turn_id) = provider_turn_id {
-                        if let Err(error) = control.interrupt_turn(&thread_id, &provider_turn_id) {
-                            // Codex refuses to interrupt a turn that ended on
-                            // its own while the interrupt was on its way, and
-                            // dlgt may not have kept the end it reported. An
-                            // end dlgt keeps settles the cancel; only a
-                            // refusal for a turn Codex still runs fails the
-                            // Session.
-                            if control.reconcile_turn(&thread_id, &provider_turn_id) {
-                                return;
-                            }
-                            let message = sanitize_message(&error.to_string());
-                            let failed = hub.with(|state| {
-                                matches!(codex_interrupt(state, execution), CodexInterrupt::Turn(_))
-                                    && state.fail_execution(execution, "cancel_failed", &message)
-                            });
-                            if failed {
-                                control.force_stop();
-                            }
-                            return;
-                        }
-                        hub.with(|state| state.finish_cancel_control(execution));
+                let Some(provider_turn_id) = codex_turn_to_interrupt(&hub, execution) else {
+                    return;
+                };
+                if let Err(error) = control.interrupt_turn(&thread_id, &provider_turn_id) {
+                    // Codex refuses to interrupt a turn that ended on its own
+                    // while the interrupt was on its way, and dlgt may not
+                    // have kept the end it reported. An end dlgt keeps
+                    // settles the cancel; only a refusal for a turn Codex
+                    // still runs fails the Session.
+                    if control.reconcile_turn(&thread_id, &provider_turn_id) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let message = sanitize_message(&error.to_string());
+                    let failed = hub.with(|state| {
+                        matches!(codex_interrupt(state, execution), CodexInterrupt::Turn(_))
+                            && state.fail_execution(execution, "cancel_failed", &message)
+                    });
+                    if failed {
+                        control.force_stop();
+                    }
+                    return;
                 }
+                hub.with(|state| state.finish_cancel_control(execution));
             })
             .context("failed to start Codex cancellation worker")?;
         Ok(())
@@ -360,6 +350,23 @@ fn codex_interrupt(state: &State, execution: ExecLease) -> CodexInterrupt {
         })
 }
 
+/// Wait, past any caller's timeout, until the cancel of `execution` names
+/// the provider turn to interrupt. `None` once nothing is left to send: the
+/// cancel no longer owns its Session, or the daemon is shutting down and
+/// stops the process itself.
+fn codex_turn_to_interrupt(hub: &Hub, execution: ExecLease) -> Option<String> {
+    hub.wait(|state| {
+        if state.shutting_down() {
+            return Some(None);
+        }
+        match codex_interrupt(state, execution) {
+            CodexInterrupt::Settled => Some(None),
+            CodexInterrupt::Unnamed => None,
+            CodexInterrupt::Turn(provider_turn_id) => Some(Some(provider_turn_id)),
+        }
+    })
+}
+
 fn fail_cancelled_turn(hub: &Hub, execution: ExecLease, message: &str) {
     hub.with(|state| state.fail_execution(execution, "cancel_failed", &sanitize_message(message)));
 }
@@ -408,11 +415,14 @@ pub(crate) fn spawn_claude_cancel_control(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
 
-    use super::{CodexInterrupt, await_cancel, claim_cancel, codex_interrupt};
+    use super::{
+        CodexInterrupt, await_cancel, claim_cancel, codex_interrupt, codex_turn_to_interrupt,
+    };
     use crate::error::{Code, code_of};
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::codex_events::{CodexTurns, Report, apply_notification, bind_turn};
@@ -557,6 +567,82 @@ mod tests {
             error.to_string(),
             "captured execution disappeared while cancellation was in progress"
         );
+    }
+
+    /// The Hub over `store` once `execution` is canceled with its interrupt
+    /// still to send.
+    fn canceled(mut store: State, execution: ExecLease) -> Arc<Hub> {
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        Arc::new(Hub::new(store))
+    }
+
+    /// What the Codex cancel worker of `execution` goes on to interrupt,
+    /// when `act` commits a change while the worker sleeps. The worker runs
+    /// detached, so one that never wakes fails the test instead of hanging
+    /// it.
+    fn worker_after(
+        hub: &Arc<Hub>,
+        execution: ExecLease,
+        act: impl FnOnce(&Hub),
+    ) -> Option<String> {
+        let (found, receive) = mpsc::channel();
+        let worker = Arc::clone(hub);
+        std::thread::spawn(move || {
+            let _ = found.send(codex_turn_to_interrupt(&worker, execution));
+        });
+        hub.await_sleeper();
+        act(hub);
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("the cancel worker slept through the change"))
+    }
+
+    #[test]
+    fn a_cancel_worker_interrupts_a_turn_named_after_its_caller_gave_up() {
+        let (store, mut turns, execution) = awaiting_start();
+        let hub = canceled(store, execution);
+        let interrupted = worker_after(&hub, execution, |hub| {
+            let gave_up = await_cancel(hub, execution, Instant::now() + Duration::from_millis(20))
+                .err()
+                .unwrap_or_else(|| panic!("the cancel settled with its turn unnamed"));
+            assert_eq!(code_of(&gave_up), Some(Code::CancelTimeout));
+            hub.with(|state| bind_turn(state, &mut turns, execution, "provider-turn"))
+                .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
+        });
+        assert_eq!(interrupted.as_deref(), Some("provider-turn"));
+    }
+
+    #[test]
+    fn a_cancel_worker_sends_nothing_once_codex_reported_the_turn_over() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        // The turn ends before the `turn/start` response names it.
+        report(&mut store, &mut turns, &started("provider-turn"));
+        report(&mut store, &mut turns, &completed("provider-turn"));
+        let hub = canceled(store, execution);
+        let interrupted = worker_after(&hub, execution, |hub| {
+            hub.with(|state| bind_turn(state, &mut turns, execution, "provider-turn"))
+                .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
+        });
+        assert_eq!(interrupted, None);
+    }
+
+    #[test]
+    fn a_cancel_worker_sends_nothing_once_its_process_exited() {
+        let (store, _, execution) = awaiting_start();
+        let hub = canceled(store, execution);
+        let interrupted = worker_after(&hub, execution, |hub| {
+            hub.with(|state| state.exited(execution.gen_lease(), "provider exited"));
+        });
+        assert_eq!(interrupted, None);
+    }
+
+    #[test]
+    fn a_cancel_worker_stops_when_the_daemon_shuts_down() {
+        let (store, _, execution) = awaiting_start();
+        let hub = canceled(store, execution);
+        let interrupted = worker_after(&hub, execution, |hub| hub.with(State::begin_shutdown));
+        assert_eq!(interrupted, None);
     }
 
     #[test]

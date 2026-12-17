@@ -99,6 +99,19 @@ impl Hub {
         }
     }
 
+    /// Wait with no deadline until `ready` finds what it is waiting for, for
+    /// work that outlives the caller that started it. `ready` must also find
+    /// whatever ends the work early, such as shutdown.
+    pub fn wait<R>(&self, mut ready: impl FnMut(&State) -> Option<R>) -> R {
+        let mut state = self.lock();
+        loop {
+            if let Some(found) = check(&state, &mut ready) {
+                return found;
+            }
+            state = self.sleep(state, None);
+        }
+    }
+
     /// Release the lock until the next change is noted or `timeout` passes.
     fn sleep<'a>(
         &self,
