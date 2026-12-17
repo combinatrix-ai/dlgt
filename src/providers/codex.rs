@@ -46,7 +46,14 @@ const CALLER_REQUESTS: [&str; 5] = [
 /// it came as, and says whether dlgt took it: a server request it refuses
 /// gets an error reply, and a turn's end it did not keep is not counted seen.
 type NotificationHandler = Arc<dyn Fn(Value, usize) -> bool + Send + Sync>;
-type OnReply = Box<dyn FnOnce(Result<&Value, &str>) + Send>;
+
+enum ReplyEvent<'a> {
+    Ok(u64, &'a Value),
+    Error,
+    Abandoned(u64),
+}
+
+type OnReply = Box<dyn FnOnce(ReplyEvent<'_>) + Send>;
 
 struct PendingRequest {
     reply: Sender<Result<Value, String>>,
@@ -293,8 +300,8 @@ impl CodexConnection {
             "turn/start",
             json!({"threadId": thread_id, "input": [text_input(prompt)]}),
             REQUEST_TIMEOUT,
-            Some(Box::new(move |reply: Result<&Value, &str>| {
-                if let Ok(result) = reply
+            Some(Box::new(move |reply: ReplyEvent<'_>| {
+                if let ReplyEvent::Ok(_, result) = reply
                     && let Some(turn_id) = started_turn_id(result)
                 {
                     on_started(turn_id);
@@ -624,8 +631,14 @@ fn await_reply(
 }
 
 fn forget_reply(pending: &Pending, id: u64) {
-    if let Ok(mut pending) = pending.lock() {
-        pending.remove(&id);
+    let request = pending
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(&id));
+    if let Some(request) = request
+        && let Some(on_reply) = request.on_reply
+    {
+        on_reply(ReplyEvent::Abandoned(id));
     }
 }
 
@@ -807,7 +820,10 @@ fn dispatch_message(
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             };
             if let Some(on_reply) = request.on_reply {
-                on_reply(result.as_ref().map_err(String::as_str));
+                match &result {
+                    Ok(value) => on_reply(ReplyEvent::Ok(id, value)),
+                    Err(_) => on_reply(ReplyEvent::Error),
+                }
             }
             let _ = request.reply.send(result);
         }
@@ -908,25 +924,28 @@ fn ended_turn<'a>(response: &'a Value, turn_id: &str) -> Option<&'a Value> {
     }
 }
 
+type UnconfirmedEndMap = HashMap<(String, String), (u64, String)>;
+
 /// The status a read of a thread's record showed each turn fail or be
-/// interrupted with, shared across every `thread/read` caller on the
-/// connection so interleaved reads observe one consecutive history.
+/// interrupted with, paired with that read's request ID and shared across
+/// every `thread/read` caller on the connection so interleaved replies and
+/// timeouts observe one ordered history.
 #[derive(Clone, Default)]
-struct UnconfirmedEnds(Arc<Mutex<HashMap<(String, String), String>>>);
+struct UnconfirmedEnds(Arc<Mutex<UnconfirmedEndMap>>);
 
 impl UnconfirmedEnds {
     /// Whether the end `record` shows counts now: a completion at once, a
     /// failure or interruption once the previous read for the same turn
     /// showed the same status.
-    fn confirms(&self, thread_id: &str, turn_id: &str, record: &Value) -> bool {
+    fn confirms(&self, thread_id: &str, turn_id: &str, request_id: u64, record: &Value) -> bool {
         let Ok(mut pending) = self.0.lock() else {
             return false;
         };
         let key = (thread_id.to_owned(), turn_id.to_owned());
-        let mut previous = pending.remove(&key);
+        let mut previous = pending.remove(&key).map(|(_, status)| status);
         let ready = terminal_reconciliation_ready(&mut previous, record);
         if !ready && let Some(status) = previous {
-            pending.insert(key, status);
+            pending.insert(key, (request_id, status));
         }
         ready
     }
@@ -936,6 +955,20 @@ impl UnconfirmedEnds {
     fn forget(&self, thread_id: &str, turn_id: &str) {
         if let Ok(mut pending) = self.0.lock() {
             pending.remove(&(thread_id.to_owned(), turn_id.to_owned()));
+        }
+    }
+
+    /// Forget an unconfirmed sighting recorded by an earlier request than
+    /// `abandoned_id`, without erasing a sighting from a newer request.
+    fn forget_before(&self, thread_id: &str, turn_id: &str, abandoned_id: u64) {
+        if let Ok(mut pending) = self.0.lock() {
+            let key = (thread_id.to_owned(), turn_id.to_owned());
+            if pending
+                .get(&key)
+                .is_some_and(|(seen_id, _)| *seen_id < abandoned_id)
+            {
+                pending.remove(&key);
+            }
         }
     }
 }
@@ -951,17 +984,24 @@ fn settle_from_record(
     turn_id: String,
     unconfirmed: UnconfirmedEnds,
 ) -> OnReply {
-    Box::new(move |reply: Result<&Value, &str>| {
+    Box::new(move |reply: ReplyEvent<'_>| {
         if is_terminal(&terminal_turns, &thread_id, &turn_id) {
             unconfirmed.forget(&thread_id, &turn_id);
             return;
         }
-        let Ok(response) = reply else {
-            unconfirmed.forget(&thread_id, &turn_id);
-            return;
+        let (request_id, response) = match reply {
+            ReplyEvent::Ok(request_id, response) => (request_id, response),
+            ReplyEvent::Error => {
+                unconfirmed.forget(&thread_id, &turn_id);
+                return;
+            }
+            ReplyEvent::Abandoned(request_id) => {
+                unconfirmed.forget_before(&thread_id, &turn_id, request_id);
+                return;
+            }
         };
         match ended_turn(response, &turn_id) {
-            Some(record) if unconfirmed.confirms(&thread_id, &turn_id, record) => {
+            Some(record) if unconfirmed.confirms(&thread_id, &turn_id, request_id, record) => {
                 dispatch_reconciled(&handler, &terminal_turns, &thread_id, record.clone());
             }
             Some(_) => {}
@@ -1027,7 +1067,7 @@ mod tests {
     use super::{
         AwaitedReply, NotificationHandler, Pending, PendingRequest, TerminalTurns, UnconfirmedEnds,
         WriteCommand, await_reply, dispatch_message, dispatch_notification, ended_turn,
-        is_rollout_not_ready, settle_from_record, terminal_reconciliation_ready,
+        forget_reply, is_rollout_not_ready, settle_from_record, terminal_reconciliation_ready,
         thread_name_set_params, transport_closed, writer_loop,
     };
     use crate::providers::Written;
@@ -1514,6 +1554,159 @@ mod tests {
                     ordered("turn/completed", "turn-a"),
                     ordered("turn/started", "turn-c"),
                 ]),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_out_thread_read_clears_earlier_unconfirmed_sighting() {
+        for status in ["failed", "interrupted"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let handler_seen = Arc::clone(&seen);
+            let handler: NotificationHandler = Arc::new(move |message, _bytes| {
+                let status = message
+                    .pointer("/params/turn/status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Ok(mut seen) = handler_seen.lock() {
+                    seen.push(status);
+                }
+                true
+            });
+            let terminal_turns: TerminalTurns = Arc::new(Mutex::new(HashSet::new()));
+            let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+            let (writer, _commands) = std::sync::mpsc::channel();
+            let shared_unconfirmed = UnconfirmedEnds::default();
+
+            for id in 1..=4 {
+                let (reply, _replied) = std::sync::mpsc::channel();
+                let callback = settle_from_record(
+                    Arc::clone(&handler),
+                    Arc::clone(&terminal_turns),
+                    "thread".to_owned(),
+                    "turn-a".to_owned(),
+                    shared_unconfirmed.clone(),
+                );
+                if let Ok(mut pending) = pending.lock() {
+                    pending.insert(
+                        id,
+                        PendingRequest {
+                            reply,
+                            on_reply: Some(callback),
+                        },
+                    );
+                }
+            }
+            let record = |id: u64, turn_status: &str| {
+                json!({
+                    "id": id,
+                    "result": {"thread": {
+                        "status": {"type": "idle"},
+                        "turns": [{"id": "turn-a", "status": turn_status, "items": []}],
+                    }},
+                })
+            };
+            let late_error = json!({
+                "id": 2,
+                "error": {"code": -32000, "message": "late error after timeout"},
+            });
+
+            // X (id=1) -> timeout (id=2) -> late error (id=2) -> X (id=3) -> completed (id=4):
+            // id=2 timing out clears id=1's sighting, so id=3 does not falsely confirm
+            // and completed (id=4) is what settles the turn.
+            dispatch_message(
+                &writer,
+                &pending,
+                &handler,
+                &terminal_turns,
+                record(1, status),
+                0,
+            );
+            forget_reply(&pending, 2);
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, late_error, 0);
+            dispatch_message(
+                &writer,
+                &pending,
+                &handler,
+                &terminal_turns,
+                record(3, status),
+                0,
+            );
+            assert_eq!(seen.lock().map(|s| s.clone()).ok(), Some(Vec::new()));
+            dispatch_message(
+                &writer,
+                &pending,
+                &handler,
+                &terminal_turns,
+                record(4, "completed"),
+                0,
+            );
+            assert_eq!(
+                seen.lock().map(|s| s.clone()).ok(),
+                Some(vec!["completed".to_owned()]),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn older_abandoned_thread_read_keeps_newer_unconfirmed_sighting() {
+        for status in ["failed", "interrupted"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let handler_seen = Arc::clone(&seen);
+            let handler: NotificationHandler = Arc::new(move |message, _bytes| {
+                let status = message
+                    .pointer("/params/turn/status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Ok(mut seen) = handler_seen.lock() {
+                    seen.push(status);
+                }
+                true
+            });
+            let terminal_turns: TerminalTurns = Arc::new(Mutex::new(HashSet::new()));
+            let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+            let (writer, _commands) = std::sync::mpsc::channel();
+            let shared_unconfirmed = UnconfirmedEnds::default();
+
+            for id in 5..=7 {
+                let (reply, _replied) = std::sync::mpsc::channel();
+                let callback = settle_from_record(
+                    Arc::clone(&handler),
+                    Arc::clone(&terminal_turns),
+                    "thread".to_owned(),
+                    "turn-b".to_owned(),
+                    shared_unconfirmed.clone(),
+                );
+                if let Ok(mut pending) = pending.lock() {
+                    pending.insert(
+                        id,
+                        PendingRequest {
+                            reply,
+                            on_reply: Some(callback),
+                        },
+                    );
+                }
+            }
+            let record = |id: u64| {
+                json!({
+                    "id": id,
+                    "result": {"thread": {
+                        "status": {"type": "idle"},
+                        "turns": [{"id": "turn-b", "status": status, "items": []}],
+                    }},
+                })
+            };
+
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, record(6), 0);
+            forget_reply(&pending, 5);
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, record(7), 0);
+            assert_eq!(
+                seen.lock().map(|s| s.clone()).ok(),
+                Some(vec![status.to_owned()]),
                 "{status}"
             );
         }
