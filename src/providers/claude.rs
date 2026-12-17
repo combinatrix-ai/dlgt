@@ -691,15 +691,21 @@ impl ClaudeTurns {
 }
 
 /// Apply one Claude stream-json event to the Session. Text the execution's
-/// result keeps is moved out of `event`, never copied: this runs inside the
-/// Hub, and the caller drops what is left once the lock is released.
+/// result keeps is moved out of `event`, and the Request a permission
+/// request opens is the draft `event` came with, never copied: this runs
+/// inside the Hub, and the caller drops what is left once the lock is
+/// released.
 #[allow(clippy::too_many_lines)]
 pub fn apply_event(
     state: &mut State,
     lease: GenLease,
     turns: &mut ClaudeTurns,
-    event: &mut Value,
+    event: &mut Event,
 ) -> Result<Vec<Action>> {
+    let Event {
+        value: event,
+        draft,
+    } = event;
     let key = lease.key();
     let Some(session) = state.session(key) else {
         return Ok(Vec::new());
@@ -869,12 +875,11 @@ pub fn apply_event(
             let Some(provider_key) = text("request_id") else {
                 return Ok(actions);
             };
-            let request = event.get("request").unwrap_or(&Value::Null);
             let refuse = |reason| Action::Refuse {
                 request_id: provider_key.to_owned(),
                 reason,
             };
-            if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+            if draft.is_none() {
                 actions.push(refuse("dlgt does not handle this control request"));
                 return Ok(actions);
             }
@@ -885,7 +890,11 @@ pub fn apply_event(
                         .is_some_and(|execution| execution.state() == TurnState::Running)
             });
             let opened = running.and_then(|execution| {
-                state.open_request(execution, tool_request(&session.cwd, provider_key, request))
+                let mut draft = draft.take()?;
+                if draft.kind == RequestKind::Approval {
+                    draft.cwd = Some(session.cwd.clone());
+                }
+                state.open_request(execution, draft)
             });
             if opened.is_none() {
                 state.append_message(
@@ -1050,19 +1059,45 @@ pub fn brief(output: &str) -> String {
     line[..end].to_owned()
 }
 
-fn tool_request(cwd: &str, provider_key: &str, request: &Value) -> RequestDraft {
+/// A Claude stream-json event made ready for the Hub before its lock is
+/// taken: a `can_use_tool` control request comes with the Request it asks
+/// for, drafted from the event itself.
+pub struct Event {
+    value: Value,
+    draft: Option<RequestDraft>,
+}
+
+impl Event {
+    pub fn new(mut value: Value) -> Self {
+        let draft = tool_request(&mut value);
+        Self { value, draft }
+    }
+}
+
+/// Draft the Request a `can_use_tool` control request asks for, moving its
+/// tool input out of `event` rather than copying it: the input can be any
+/// size, and the Hub only stores the draft. The Hub fills in an approval's
+/// working directory, which is the Session's.
+fn tool_request(event: &mut Value) -> Option<RequestDraft> {
+    if event.get("type").and_then(Value::as_str) != Some("control_request") {
+        return None;
+    }
+    let provider_key = event.get("request_id").and_then(Value::as_str)?.to_owned();
+    let request = event.get_mut("request")?;
+    if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+        return None;
+    }
+    let input = request.get_mut("input").map_or(Value::Null, Value::take);
     let tool = request
         .get("tool_name")
         .and_then(Value::as_str)
-        .unwrap_or("tool");
-    let input = request.get("input").cloned().unwrap_or(Value::Null);
+        .unwrap_or("tool")
+        .to_owned();
     let questions = input
         .get("questions")
         .and_then(Value::as_array)
-        .filter(|_| tool == "AskUserQuestion")
-        .cloned()
-        .unwrap_or_default();
-    if !questions.is_empty() {
+        .filter(|questions| tool == "AskUserQuestion" && !questions.is_empty());
+    if let Some(questions) = questions {
         let texts = questions
             .iter()
             .filter_map(|question| question.get("question").and_then(Value::as_str))
@@ -1080,39 +1115,34 @@ fn tool_request(cwd: &str, provider_key: &str, request: &Value) -> RequestDraft 
         } else {
             Vec::new()
         };
-        return RequestDraft {
+        return Some(RequestDraft {
             kind: RequestKind::Question,
-            provider_key: provider_key.to_owned(),
-            provider: ProviderRequest::ClaudeQuestion {
-                input: input.clone(),
-                questions: texts.clone(),
-            },
-            tool: tool.to_owned(),
+            provider_key,
+            tool,
             summary: String::new(),
             input,
             cwd: None,
             reason: None,
             text: Some(texts.join("\n")),
+            provider: ProviderRequest::ClaudeQuestion { questions: texts },
             choices,
-        };
+        });
     }
-    RequestDraft {
+    Some(RequestDraft {
         kind: RequestKind::Approval,
-        provider_key: provider_key.to_owned(),
-        provider: ProviderRequest::ClaudeTool {
-            input: input.clone(),
-        },
-        tool: tool.to_owned(),
+        provider_key,
+        provider: ProviderRequest::ClaudeTool,
+        tool,
         summary: input_summary(&input),
         input,
-        cwd: Some(cwd.to_owned()),
+        cwd: None,
         reason: ["decision_reason", "description"]
             .iter()
             .find_map(|key| request.get(key).and_then(Value::as_str))
             .map(str::to_owned),
         text: None,
         choices: Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1121,7 +1151,7 @@ mod tests {
 
     use std::sync::Arc;
 
-    use super::{Action, ClaudeTurns, apply_event};
+    use super::{Action, ClaudeTurns, Event, apply_event};
     use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
     use crate::state::{ExecLease, ExecView, FrozenResult, NewSession, State};
 
@@ -1165,7 +1195,7 @@ mod tests {
         event: &mut Value,
     ) -> Vec<Action> {
         let lease = store.lease(store.key(SESSION));
-        apply_event(store, lease, turns, event)
+        apply_event(store, lease, turns, &mut Event::new(std::mem::take(event)))
             .unwrap_or_else(|error| panic!("failed to apply an event: {error}"))
     }
 
@@ -1615,6 +1645,22 @@ mod tests {
         }
         assert!(store.open_requests(uid).is_empty());
         assert_eq!(state(&store), SessionState::Busy);
+    }
+
+    #[test]
+    fn a_permissions_tool_input_is_kept_as_it_came_never_copied() {
+        let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
+        apply(&mut store, &mut turns, &replay("u-prompt"));
+        let command = "x".repeat(2 * 1024 * 1024);
+        let sent = command.as_ptr();
+        let mut asked = json!({"type": "control_request", "request_id": "p1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {}}});
+        asked["request"]["input"]["command"] = Value::String(command);
+        apply_in_place(&mut store, &mut turns, &mut asked);
+
+        let pending = store.open_requests(store.key(SESSION));
+        let kept = pending[0].draft.input["command"].as_str().map(str::as_ptr);
+        assert_eq!(kept, Some(sent), "the tool input was copied");
     }
 
     #[test]

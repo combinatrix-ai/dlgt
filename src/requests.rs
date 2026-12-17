@@ -130,13 +130,12 @@ pub struct Resolution {
 /// How a Request is answered on its provider's own channel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderRequest {
-    /// Claude `can_use_tool` for an ordinary tool.
-    ClaudeTool {
-        input: Value,
-    },
-    /// Claude `can_use_tool` for `AskUserQuestion`.
+    /// Claude `can_use_tool` for an ordinary tool. The draft's input is the
+    /// tool input, which an allow returns as `updatedInput`.
+    ClaudeTool,
+    /// Claude `can_use_tool` for `AskUserQuestion`. The draft's input is the
+    /// tool input, which the answer returns with its answers added.
     ClaudeQuestion {
-        input: Value,
         questions: Vec<String>,
     },
     CodexCommand,
@@ -399,20 +398,20 @@ impl RequestRecord {
             Answer::Text(_) | Answer::Choice(_) | Answer::Json(_) => Outcome::Answered,
         };
         let payload = match &draft.provider {
-            ProviderRequest::ClaudeTool { input } => match answer {
+            ProviderRequest::ClaudeTool => match answer {
                 Answer::Deny { message } => json!({
                     "behavior": "deny",
                     "message": message.as_deref().unwrap_or("Denied by the caller."),
                 }),
-                _ => json!({"behavior": "allow", "updatedInput": input}),
+                _ => json!({"behavior": "allow", "updatedInput": draft.input}),
             },
-            ProviderRequest::ClaudeQuestion { input, questions } => {
+            ProviderRequest::ClaudeQuestion { questions } => {
                 let reply = self.answer_text(answer)?;
                 let answers = questions
                     .iter()
                     .map(|question| (question.clone(), json!(reply)))
                     .collect::<Map<_, _>>();
-                let mut updated = input.clone();
+                let mut updated = draft.input.clone();
                 if let Some(object) = updated.as_object_mut() {
                     object.insert("answers".to_owned(), Value::Object(answers));
                 }
@@ -1070,9 +1069,10 @@ mod tests {
         let mut table = RequestTable::default();
         let input = json!({"command": "touch a"});
         let record = table.open(
-            approval(ProviderRequest::ClaudeTool {
+            RequestDraft {
                 input: input.clone(),
-            }),
+                ..approval(ProviderRequest::ClaudeTool)
+            },
             None,
             1,
         );
@@ -1090,10 +1090,12 @@ mod tests {
 
         let asked = json!({"questions": [{"question": "Which color?"}]});
         let record = table.open(
-            question(ProviderRequest::ClaudeQuestion {
+            RequestDraft {
                 input: asked,
-                questions: vec!["Which color?".to_owned()],
-            }),
+                ..question(ProviderRequest::ClaudeQuestion {
+                    questions: vec!["Which color?".to_owned()],
+                })
+            },
             None,
             1,
         );
