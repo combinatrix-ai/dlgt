@@ -3,9 +3,10 @@ mod exec;
 mod ids;
 mod lease;
 mod requests;
+mod result;
 mod runtime;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,13 +19,16 @@ use crate::lifecycle::{Effect, Event, Lifecycle, Outcome as RunOutcome, Refusal}
 use crate::messages::MessageLog;
 use crate::protocol::{
     Approvals, ApprovalsMode, Auth, EventRecord, SessionMeta, SessionRecord, SessionState,
-    TurnRecord, TurnState,
+    TurnState,
 };
 use crate::requests::RequestTable;
 pub use exec::ExecView;
+use exec::ExecutionEntry;
 use ids::IdIndex;
 pub use ids::{BindError, SessionKey};
 pub use lease::{ExecLease, GenLease};
+use result::Ending;
+pub use result::FrozenResult;
 pub use runtime::LiveRuntime;
 use runtime::Runtime;
 
@@ -153,12 +157,9 @@ pub struct State {
     ids: IdIndex,
     /// Provider conversations a launch is resuming, to that launch.
     provider_reservations: HashMap<String, SessionKey>,
-    turns: HashMap<String, TurnRecord>,
     events: VecDeque<EventRecord>,
     /// Highest lifecycle sequence already evicted by retention.
     evicted_event_seq: i64,
-    /// Highest execution sequence whose result was evicted, per Session.
-    evicted_result_seq: HashMap<SessionKey, i64>,
     messages: HashMap<SessionKey, MessageLog>,
     requests: HashMap<SessionKey, RequestTable>,
     steer_attempts: HashMap<String, SteerAttempt>,
@@ -187,6 +188,11 @@ struct SessionSlot {
     /// The authority for this Session's phase, active execution, and owning
     /// provider generation.
     lifecycle: Lifecycle,
+    /// Every execution retention keeps, by sequence: the running one, if
+    /// any, and the frozen results.
+    executions: BTreeMap<i64, ExecutionEntry>,
+    /// Highest execution sequence whose result retention evicted.
+    evicted_result_seq: i64,
     /// When the provider last emitted any event.
     last_provider_event_ms: Option<i64>,
     /// Diagnostics retained when the Session failed before it became ready.
@@ -277,12 +283,6 @@ impl State {
         self.slots.get_mut(&key)
     }
 
-    /// Whether `turn` belongs to the Session `key`, including a turn its
-    /// launch accepted before it resumed a retained Session.
-    fn owns(&self, key: SessionKey, turn: &TurnRecord) -> bool {
-        self.ids.current(turn.session) == self.ids.current(key)
-    }
-
     /// Note an observable change to the Session `key` names.
     fn changed(&mut self, key: SessionKey) {
         self.version += 1;
@@ -333,6 +333,8 @@ impl State {
                 },
                 published: !session.id.starts_with("internal:"),
                 lifecycle,
+                executions: BTreeMap::new(),
+                evicted_result_seq: 0,
                 last_provider_event_ms: None,
                 launch_failure: None,
                 changed_at: 0,
@@ -476,7 +478,7 @@ impl State {
                     turn_id,
                     outcome,
                     reason,
-                } => self.end_turn(&turn_id, outcome, reason, detail),
+                } => self.end_turn(key, &turn_id, outcome, reason, detail),
             }
         }
         self.enforce_result_retention(key);
@@ -619,29 +621,19 @@ impl State {
         self.set_meta(key, |meta| &mut meta.approvals, Approvals::new(requested));
     }
 
-    // A published result never changes. Reports that arrive after an
-    // execution became terminal (late usage, late denials, a late start
-    // acknowledgement for a canceled execution) are not applied to it. An
-    // execution's usage and denials are published with its result, so
-    // recording them early is not an observable change.
+    // A report that arrives after an execution froze its result, such as
+    // usage after a cancel, finds no running execution to land on.
 
     pub fn set_turn_usage(&mut self, lease: ExecLease, usage: Value) {
-        if let Some(turn) = self.turn_mut(lease)
-            && !turn.state.is_terminal()
-        {
-            turn.usage = Some(usage);
+        if let Some(running) = self.running_mut(lease) {
+            running.usage = Some(usage);
         }
     }
 
     /// Raise an execution's denial count to what the provider itself counted.
     pub fn raise_denied_requests(&mut self, lease: ExecLease, count: u32) {
-        if let Some(turn) = self.turn_mut(lease)
-            && !turn.state.is_terminal()
-        {
-            turn.provider_denials = turn.provider_denials.max(count);
-            turn.denied_requests = turn
-                .denied_requests
-                .max(turn.recorded_denials.max(turn.provider_denials));
+        if let Some(running) = self.running_mut(lease) {
+            running.raise_provider_denials(count);
         }
     }
 
@@ -649,29 +641,27 @@ impl State {
     /// Eviction is recorded so a cursor that predates it reports a gap instead
     /// of silently skipping a result.
     fn enforce_result_retention(&mut self, key: SessionKey) {
-        let mut terminal = self
-            .turns
-            .values()
-            .filter(|turn| self.owns(key, turn) && turn.state.is_terminal())
-            .map(|turn| {
+        let Some(slot) = self.slot_mut(key) else {
+            return;
+        };
+        let results = slot
+            .results()
+            .map(|result| {
                 (
-                    turn.execution_seq,
-                    turn.id.clone(),
-                    turn.final_message.as_ref().map_or(0, String::len),
+                    result.execution_seq(),
+                    result.final_message().map_or(0, str::len),
                 )
             })
             .collect::<Vec<_>>();
-        terminal.sort_by_key(|(seq, _, _)| *seq);
-        let mut bytes = terminal.iter().map(|(_, _, len)| *len).sum::<usize>();
+        let mut bytes = results.iter().map(|(_, len)| *len).sum::<usize>();
         let mut index = 0;
-        while index + 1 < terminal.len()
-            && (terminal.len() - index > RESULT_RETENTION || bytes > RESULT_BODY_RETENTION)
+        while index + 1 < results.len()
+            && (results.len() - index > RESULT_RETENTION || bytes > RESULT_BODY_RETENTION)
         {
-            let (seq, id, len) = &terminal[index];
-            self.turns.remove(id);
-            bytes = bytes.saturating_sub(*len);
-            let floor = self.evicted_result_seq.entry(key).or_default();
-            *floor = (*floor).max(*seq);
+            let (seq, len) = results[index];
+            slot.executions.remove(&seq);
+            bytes = bytes.saturating_sub(len);
+            slot.evicted_result_seq = slot.evicted_result_seq.max(seq);
             index += 1;
         }
         if index > 0 {
@@ -688,19 +678,18 @@ impl State {
     /// Give an execution whose process is going away its terminal result.
     fn end_turn(
         &mut self,
+        key: SessionKey,
         turn_id: &str,
         outcome: RunOutcome,
         reason: &str,
         detail: Option<(&str, &str)>,
     ) {
-        let Some(turn) = self.turns.get_mut(turn_id) else {
+        let Some((seq, entry)) = self
+            .slot_mut(key)
+            .and_then(|slot| slot.execution_named_mut(turn_id))
+        else {
             return;
         };
-        // A published result never changes: a canceled execution stays
-        // canceled even if its provider fails afterwards.
-        if !turn.state.is_active() {
-            return;
-        }
         let (code, message) = detail.unwrap_or(match reason {
             "session_restarted" => (
                 "interrupted",
@@ -716,13 +705,18 @@ impl State {
                 "the provider failed before execution completed",
             ),
         });
-        turn.state = match outcome {
+        let status = match outcome {
             RunOutcome::Completed => TurnState::Completed,
             RunOutcome::Failed => TurnState::Failed,
             RunOutcome::Interrupted => TurnState::Interrupted,
         };
-        turn.error = Some(json!({"code": code, "message": message}));
-        turn.completed_at_ms = Some(now_ms());
+        entry.freeze(
+            seq,
+            Ending {
+                error: Some(json!({"code": code, "message": message})),
+                ..Ending::bare(status)
+            },
+        );
     }
 }
 

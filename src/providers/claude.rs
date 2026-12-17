@@ -1082,9 +1082,11 @@ fn tool_request(cwd: &str, provider_key: &str, request: &Value) -> RequestDraft 
 mod tests {
     use serde_json::{Value, json};
 
+    use std::sync::Arc;
+
     use super::{Action, ClaudeTurns, apply_event};
-    use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnRecord, TurnState};
-    use crate::state::{ExecLease, NewSession, State};
+    use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
+    use crate::state::{ExecLease, ExecView, FrozenResult, NewSession, State};
 
     const SESSION: &str = "claude:s1";
 
@@ -1163,11 +1165,17 @@ mod tests {
             .state
     }
 
-    fn turn(store: &State) -> TurnRecord {
+    fn turn(store: &State) -> ExecView<'_> {
         store
             .get_turn("turn_1")
-            .cloned()
             .unwrap_or_else(|| panic!("turn missing"))
+    }
+
+    fn turn_result(store: &State) -> Arc<FrozenResult> {
+        turn(store)
+            .result()
+            .cloned()
+            .unwrap_or_else(|| panic!("turn has no result"))
     }
 
     fn messages(store: &State) -> Vec<Value> {
@@ -1184,9 +1192,9 @@ mod tests {
     fn a_turn_is_confirmed_when_claude_starts_it_and_ends_on_its_result() {
         let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
         apply(&mut store, &mut turns, &lifecycle("u-prompt", "queued"));
-        assert!(turn(&store).started_at_ms.is_none());
+        assert!(turn(&store).started_at_ms().is_none());
         apply(&mut store, &mut turns, &lifecycle("u-prompt", "started"));
-        assert_eq!(turn(&store).state, TurnState::Running);
+        assert_eq!(turn(&store).state(), TurnState::Running);
         apply(
             &mut store,
             &mut turns,
@@ -1213,11 +1221,11 @@ mod tests {
         assert_eq!(state(&store), SessionState::Busy);
         apply(&mut store, &mut turns, &result("Found one race."));
 
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Completed);
-        assert_eq!(turn.final_message.as_deref(), Some("Found one race."));
-        assert!(!turn.final_text_recovered);
-        assert_eq!(turn.usage, Some(json!({"input_tokens": 1})));
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Completed);
+        assert_eq!(result.final_message(), Some("Found one race."));
+        assert!(!result.final_text_recovered());
+        assert_eq!(result.usage(), Some(&json!({"input_tokens": 1})));
         assert_eq!(state(&store), SessionState::Idle);
         let messages = messages(&store);
         assert_eq!(
@@ -1245,8 +1253,8 @@ mod tests {
         assert_eq!(state(&store), SessionState::Busy);
         apply(&mut store, &mut turns, &result("DONE BANANA"));
 
-        assert_eq!(turn(&store).state, TurnState::Completed);
-        assert_eq!(turn(&store).final_message.as_deref(), Some("DONE BANANA"));
+        assert_eq!(turn(&store).state(), TurnState::Completed);
+        assert_eq!(turn_result(&store).final_message(), Some("DONE BANANA"));
         let messages = messages(&store);
         assert_eq!(messages[0]["kind"], "steer");
         assert_eq!(messages[0]["delivered"], false);
@@ -1267,22 +1275,22 @@ mod tests {
             SessionState::Busy,
             "a result with an unread steer does not end the execution"
         );
-        assert_eq!(turn(&store).state, TurnState::Running);
+        assert_eq!(turn(&store).state(), TurnState::Running);
 
         apply(&mut store, &mut turns, &lifecycle("u-steer", "started"));
         apply(&mut store, &mut turns, &replay("u-steer"));
         assert_eq!(state(&store), SessionState::Busy);
         apply(&mut store, &mut turns, &result("PAPAYA"));
 
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Completed);
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Completed);
         assert_eq!(
-            turn.final_message.as_deref(),
+            result.final_message(),
             Some("STORY_END\n\nPAPAYA"),
             "the continuation belongs to the execution that accepted the steer"
         );
         assert_eq!(state(&store), SessionState::Idle);
-        assert_eq!(turn.execution_seq, 1);
+        assert_eq!(result.execution_seq(), 1);
     }
 
     #[test]
@@ -1298,7 +1306,7 @@ mod tests {
         assert!(turns.unread().is_empty());
         apply(&mut store, &mut turns, &interrupted());
 
-        assert_eq!(turn(&store).state, TurnState::Canceled);
+        assert_eq!(turn(&store).state(), TurnState::Canceled);
         assert_eq!(state(&store), SessionState::Idle);
         let messages = messages(&store);
         assert_eq!(messages[0]["kind"], "steer");
@@ -1363,7 +1371,7 @@ mod tests {
             .settle(&mut store)
             .unwrap_or_else(|error| panic!("failed to settle cancel: {error}"));
         assert_eq!(state(&store), SessionState::Idle);
-        assert_eq!(turn(&store).state, TurnState::Canceled);
+        assert_eq!(turn(&store).state(), TurnState::Canceled);
     }
 
     #[test]
@@ -1372,7 +1380,7 @@ mod tests {
         assert!(store.cancel_turn(store.exec("turn_1")));
         apply(&mut store, &mut turns, &lifecycle("u-prompt", "cancelled"));
         assert_eq!(state(&store), SessionState::Idle);
-        assert_eq!(turn(&store).state, TurnState::Canceled);
+        assert_eq!(turn(&store).state(), TurnState::Canceled);
     }
 
     #[test]
@@ -1383,15 +1391,12 @@ mod tests {
         // this execution's prompt is still waiting to start.
         apply(&mut store, &mut turns, &result("someone else's answer"));
         assert_eq!(state(&store), SessionState::Busy);
-        assert_eq!(turn(&store).state, TurnState::Submitted);
+        assert_eq!(turn(&store).state(), TurnState::Submitted);
 
         apply(&mut store, &mut turns, &lifecycle("u-prompt", "started"));
         apply(&mut store, &mut turns, &replay("u-prompt"));
         apply(&mut store, &mut turns, &result("the real answer"));
-        assert_eq!(
-            turn(&store).final_message.as_deref(),
-            Some("the real answer")
-        );
+        assert_eq!(turn_result(&store).final_message(), Some("the real answer"));
         assert_eq!(state(&store), SessionState::Idle);
     }
 
@@ -1405,10 +1410,10 @@ mod tests {
         apply(&mut store, &mut turns, &lifecycle("u-prompt", "started"));
         apply(&mut store, &mut turns, &replay("u-prompt"));
         apply(&mut store, &mut turns, &result(""));
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Completed);
-        assert_ne!(turn.final_message.as_deref(), Some("someone else's answer"));
-        assert!(!turn.final_text_recovered);
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Completed);
+        assert_ne!(result.final_message(), Some("someone else's answer"));
+        assert!(!result.final_text_recovered());
     }
 
     #[test]
@@ -1421,9 +1426,9 @@ mod tests {
             &json!({"type": "result", "subtype": "success", "is_error": true,
                     "result": "API Error: overloaded"}),
         );
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Failed);
-        assert!(turn.error.as_ref().is_some_and(|error| {
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Failed);
+        assert!(result.error().is_some_and(|error| {
             error["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("API Error: overloaded"))
@@ -1437,10 +1442,10 @@ mod tests {
         apply(&mut store, &mut turns, &replay("u-prompt"));
         apply(&mut store, &mut turns, &assistant("the streamed answer"));
         apply(&mut store, &mut turns, &result(""));
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Completed);
-        assert_eq!(turn.final_message.as_deref(), Some("the streamed answer"));
-        assert!(turn.final_text_recovered);
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Completed);
+        assert_eq!(result.final_message(), Some("the streamed answer"));
+        assert!(result.final_text_recovered());
     }
 
     #[test]
@@ -1579,7 +1584,7 @@ mod tests {
                     "apiKeySource": "apiKeyHelper"}),
         );
         assert!(actions.is_empty());
-        assert_eq!(turn(&store).state, TurnState::Running);
+        assert_eq!(turn(&store).state(), TurnState::Running);
         let session = store
             .get_session(SESSION)
             .unwrap_or_else(|| panic!("session missing"));
@@ -1602,7 +1607,7 @@ mod tests {
                     "model": "claude-test", "permissionMode": "auto"}),
         );
         assert!(actions.is_empty());
-        assert_eq!(turn(&store).state, TurnState::Submitted);
+        assert_eq!(turn(&store).state(), TurnState::Submitted);
         assert_eq!(
             store.get_session(SESSION).and_then(|session| session.auth),
             None
@@ -1678,10 +1683,11 @@ mod tests {
         assert_eq!(denial["kind"], "approval");
         assert_eq!(denial["decision"], "denied");
         assert_eq!(denial["by"], "provider_policy");
-        let turn = turn(&store);
-        assert_eq!(turn.state, TurnState::Completed);
+        let result = turn_result(&store);
+        assert_eq!(result.status(), TurnState::Completed);
         assert_eq!(
-            turn.denied_requests, 1,
+            result.denied_requests(),
+            1,
             "a completed result still says a needed tool was denied"
         );
     }

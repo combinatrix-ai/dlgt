@@ -183,6 +183,12 @@ impl State {
         launch.published = true;
         launch.meta.created_at_ms = launch.meta.created_at_ms.min(previous.meta.created_at_ms);
         launch.meta.updated_at_ms = now_ms();
+        // The resumed Session keeps the results it retained, ahead of
+        // anything the launch ran before it bound the ID.
+        let mut executions = previous.executions;
+        executions.append(&mut launch.executions);
+        launch.executions = executions;
+        launch.evicted_result_seq = previous.evicted_result_seq;
         self.slots.insert(retained, launch);
         // A failed process can outlive its Session's end until it exits.
         self.retired.extend(previous.runtime);
@@ -191,7 +197,6 @@ impl State {
         }
         self.requests.remove(&key);
         self.cursors.forget(key);
-        self.evicted_result_seq.remove(&key);
         self.ids.resumed.insert(key, retained);
         self.changed(retained);
         Ok(GenLease {

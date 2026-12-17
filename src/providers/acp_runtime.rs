@@ -710,7 +710,7 @@ mod tests {
     use crate::protocol::{ApprovalsMode, HarnessSpec, TurnState};
     use crate::providers::{AcpTurnState, ProviderProjection};
     use crate::server::tests::ready_store;
-    use crate::state::{GenLease, Hub};
+    use crate::state::{ExecView, GenLease, Hub};
 
     const AGY_SESSION: &str = "agy:thread-1";
 
@@ -742,7 +742,7 @@ mod tests {
     }
 
     fn turn_state(hub: &Hub) -> TurnState {
-        hub.with(|state| state.get_turn("turn_1").map(|turn| turn.state))
+        hub.with(|state| state.get_turn("turn_1").map(ExecView::state))
             .unwrap_or_else(|| panic!("turn missing"))
     }
 

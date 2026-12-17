@@ -1,47 +1,200 @@
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-use super::{ExecLease, FinishTurn, GenLease, SessionKey, State, SteerAttempt, now_ms};
+use super::result::{Ending, FrozenResult};
+use super::{
+    ExecLease, FinishTurn, GenLease, SessionKey, SessionSlot, State, SteerAttempt, now_ms,
+};
 use crate::error::fail;
 use crate::lifecycle::{Event, Execution as Active, Outcome as RunOutcome};
 use crate::messages::MessageBody;
-use crate::protocol::{SessionState, TurnRecord, TurnState};
+use crate::protocol::{SessionState, TurnState};
+
+/// One execution of a Session: the names it runs under, and what it has
+/// become.
+pub(super) struct ExecutionEntry {
+    /// The internal turn ID diagnostic events carry.
+    pub(super) turn_id: String,
+    /// The provider's name for the turn, once the provider acknowledged it.
+    /// An execution canceled before then still learns it afterwards: it is
+    /// how the cancel reaches the provider turn.
+    pub(super) provider_turn_id: Option<String>,
+    pub(super) execution: Execution,
+}
+
+pub(super) enum Execution {
+    Running(RunningExecution),
+    /// Shared with every reader, and never written again.
+    Done(Arc<FrozenResult>),
+}
+
+/// What an execution records while it runs. Its usage and denials are
+/// published with its result, so recording them is not an observable change.
+pub(super) struct RunningExecution {
+    pub(super) created_at_ms: i64,
+    /// Set once the provider acknowledged the execution.
+    pub(super) started_at_ms: Option<i64>,
+    pub(super) usage: Option<Value>,
+    /// Denials dlgt recorded as messages, and the provider's own total.
+    /// Claude's total includes the caller's denials, so the published count
+    /// is the larger of the two rather than their sum.
+    recorded_denials: u32,
+    provider_denials: u32,
+}
+
+impl RunningExecution {
+    pub(super) const fn state(&self) -> TurnState {
+        if self.started_at_ms.is_some() {
+            TurnState::Running
+        } else {
+            TurnState::Submitted
+        }
+    }
+
+    pub(super) fn denied_requests(&self) -> u32 {
+        self.recorded_denials.max(self.provider_denials)
+    }
+
+    pub(super) fn record_denial(&mut self) {
+        self.recorded_denials += 1;
+    }
+
+    /// Raise the denial count to what the provider itself counted.
+    pub(super) fn raise_provider_denials(&mut self, count: u32) {
+        self.provider_denials = self.provider_denials.max(count);
+    }
+}
+
+impl ExecutionEntry {
+    fn new(turn_id: &str, acknowledged: bool) -> Self {
+        let now = now_ms();
+        Self {
+            turn_id: turn_id.to_owned(),
+            provider_turn_id: None,
+            execution: Execution::Running(RunningExecution {
+                created_at_ms: now,
+                started_at_ms: acknowledged.then_some(now),
+                usage: None,
+                recorded_denials: 0,
+                provider_denials: 0,
+            }),
+        }
+    }
+
+    pub(super) const fn running(&self) -> Option<&RunningExecution> {
+        match &self.execution {
+            Execution::Running(running) => Some(running),
+            Execution::Done(_) => None,
+        }
+    }
+
+    pub(super) fn running_mut(&mut self) -> Option<&mut RunningExecution> {
+        match &mut self.execution {
+            Execution::Running(running) => Some(running),
+            Execution::Done(_) => None,
+        }
+    }
+
+    pub(super) const fn result(&self) -> Option<&Arc<FrozenResult>> {
+        match &self.execution {
+            Execution::Running(_) => None,
+            Execution::Done(result) => Some(result),
+        }
+    }
+
+    /// Publish the running execution `seq` names with how it ended. An
+    /// execution freezes once: a published result, a canceled one included,
+    /// keeps what it says whatever the provider reports afterwards.
+    pub(super) fn freeze(&mut self, seq: i64, ending: Ending) {
+        if let Execution::Running(running) = &self.execution {
+            self.execution = Execution::Done(Arc::new(FrozenResult::new(seq, running, ending)));
+        }
+    }
+}
+
+impl SessionSlot {
+    /// The execution `turn_id` names. Events name the newest one most.
+    pub(super) fn execution_named(&self, turn_id: &str) -> Option<(i64, &ExecutionEntry)> {
+        self.executions
+            .iter()
+            .rev()
+            .find(|(_, entry)| entry.turn_id == turn_id)
+            .map(|(&seq, entry)| (seq, entry))
+    }
+
+    pub(super) fn execution_named_mut(
+        &mut self,
+        turn_id: &str,
+    ) -> Option<(i64, &mut ExecutionEntry)> {
+        self.executions
+            .iter_mut()
+            .rev()
+            .find(|(_, entry)| entry.turn_id == turn_id)
+            .map(|(&seq, entry)| (seq, entry))
+    }
+
+    /// The results retention keeps, oldest first.
+    pub(super) fn results(&self) -> impl DoubleEndedIterator<Item = &Arc<FrozenResult>> {
+        self.executions.values().filter_map(ExecutionEntry::result)
+    }
+}
 
 /// What a reader can see of one execution, running or finished.
 #[derive(Clone, Copy)]
 pub struct ExecView<'a> {
-    turn: &'a TurnRecord,
+    seq: i64,
+    entry: &'a ExecutionEntry,
 }
 
 impl<'a> ExecView<'a> {
     pub const fn seq(self) -> i64 {
-        self.turn.execution_seq
+        self.seq
     }
 
     /// The internal turn ID diagnostic events carry.
     pub fn turn_id(self) -> &'a str {
-        &self.turn.id
+        &self.entry.turn_id
     }
 
-    pub const fn state(self) -> TurnState {
-        self.turn.state
+    pub fn state(self) -> TurnState {
+        match &self.entry.execution {
+            Execution::Running(running) => running.state(),
+            Execution::Done(result) => result.status(),
+        }
     }
 
     pub fn provider_turn_id(self) -> Option<&'a str> {
-        self.turn.provider_turn_id.as_deref()
+        self.entry.provider_turn_id.as_deref()
     }
 
-    pub const fn created_at_ms(self) -> i64 {
-        self.turn.created_at_ms
+    pub fn created_at_ms(self) -> i64 {
+        match &self.entry.execution {
+            Execution::Running(running) => running.created_at_ms,
+            Execution::Done(result) => result.created_at_ms(),
+        }
     }
 
-    pub const fn started_at_ms(self) -> Option<i64> {
-        self.turn.started_at_ms
+    pub fn started_at_ms(self) -> Option<i64> {
+        match &self.entry.execution {
+            Execution::Running(running) => running.started_at_ms,
+            Execution::Done(result) => result.started_at_ms(),
+        }
     }
 
-    /// The execution's terminal result, once it has one.
-    pub fn result(self) -> Option<&'a TurnRecord> {
-        self.turn.state.is_terminal().then_some(self.turn)
+    /// The execution's frozen result, once it has one.
+    pub const fn result(self) -> Option<&'a Arc<FrozenResult>> {
+        self.entry.result()
+    }
+
+    /// Approvals denied so far, running or finished.
+    #[cfg(test)]
+    pub fn denied_requests(self) -> u32 {
+        match &self.entry.execution {
+            Execution::Running(running) => running.denied_requests(),
+            Execution::Done(result) => result.denied_requests(),
+        }
     }
 }
 
@@ -54,23 +207,31 @@ impl State {
         self.submit_turn(lease, id, false)
     }
 
+    /// The execution named `id`, in whichever Session holds it.
+    #[cfg(test)]
+    fn named(&self, id: &str) -> Option<(SessionKey, ExecView<'_>)> {
+        self.slots.iter().find_map(|(&key, slot)| {
+            let (seq, entry) = slot.execution_named(id)?;
+            Some((key, ExecView { seq, entry }))
+        })
+    }
+
     /// The lease of the execution named `id`, which a test knows exists.
     #[cfg(test)]
     pub fn exec(&self, id: &str) -> ExecLease {
-        let turn = self
-            .turns
-            .get(id)
+        let (key, execution) = self
+            .named(id)
             .unwrap_or_else(|| panic!("no execution has turn ID {id}"));
         ExecLease {
-            owner: self.lease(turn.session),
-            seq: turn.execution_seq,
+            owner: self.lease(key),
+            seq: execution.seq,
         }
     }
 
-    /// The execution named `id`, as a test reads its record.
+    /// The execution named `id`, as a test reads it.
     #[cfg(test)]
-    pub fn get_turn(&self, id: &str) -> Option<&TurnRecord> {
-        self.turns.get(id)
+    pub fn get_turn(&self, id: &str) -> Option<ExecView<'_>> {
+        self.named(id).map(|(_, execution)| execution)
     }
 
     /// Accept a prompt for the generation `lease` names: reserve its
@@ -83,46 +244,18 @@ impl State {
         id: &str,
         acknowledged: bool,
     ) -> Result<ExecLease> {
-        if self.turns.contains_key(id) {
-            bail!("turn id already exists");
-        }
         let key = self.ids.current(lease.key);
-        let Some(slot) = self.slots.get(&key) else {
+        let Some(slot) = self.slots.get_mut(&key) else {
             fail!(NotFound, "session not found");
         };
+        if slot.execution_named(id).is_some() {
+            bail!("turn id already exists");
+        }
         let session_id = slot.meta.id.clone();
-        let execution_seq = self
-            .turns
-            .values()
-            .filter(|turn| self.owns(key, turn))
-            .map(|turn| turn.execution_seq)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let now = now_ms();
-        let turn = TurnRecord {
-            id: id.to_owned(),
-            session: key,
-            execution_seq,
-            state: if acknowledged {
-                TurnState::Running
-            } else {
-                TurnState::Submitted
-            },
-            provider_turn_id: None,
-            final_message: None,
-            final_text_recovered: false,
-            denied_requests: 0,
-            recorded_denials: 0,
-            provider_denials: 0,
-            error: None,
-            created_at_ms: now,
-            started_at_ms: acknowledged.then_some(now),
-            completed_at_ms: None,
-            usage: None,
-        };
-        // The turn must exist before the transition records its events.
-        self.turns.insert(id.to_owned(), turn);
+        let execution_seq = slot.executions.last_key_value().map_or(0, |(&seq, _)| seq) + 1;
+        // The execution must exist before the transition records its events.
+        slot.executions
+            .insert(execution_seq, ExecutionEntry::new(id, acknowledged));
         let submitted = self.transition(
             lease,
             &Event::Submit {
@@ -133,7 +266,9 @@ impl State {
             None,
         );
         if let Err(refusal) = submitted {
-            self.turns.remove(id);
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.executions.remove(&execution_seq);
+            }
             return Err(refusal.into_error(&session_id));
         }
         Ok(ExecLease {
@@ -173,32 +308,28 @@ impl State {
             .then_some(execution)
     }
 
-    pub(super) fn turn(&self, lease: ExecLease) -> Option<&TurnRecord> {
-        let key = self.ids.current(lease.key());
-        self.turns
-            .values()
-            .find(|turn| self.ids.current(turn.session) == key && turn.execution_seq == lease.seq)
+    pub(super) fn execution_entry(&self, lease: ExecLease) -> Option<&ExecutionEntry> {
+        self.slot(lease.key())?.executions.get(&lease.seq)
     }
 
-    pub(super) fn turn_mut(&mut self, lease: ExecLease) -> Option<&mut TurnRecord> {
-        let ids = &self.ids;
-        let key = ids.current(lease.key());
-        self.turns
-            .values_mut()
-            .find(|turn| ids.current(turn.session) == key && turn.execution_seq == lease.seq)
+    fn execution_entry_mut(&mut self, lease: ExecLease) -> Option<&mut ExecutionEntry> {
+        self.slot_mut(lease.key())?.executions.get_mut(&lease.seq)
+    }
+
+    /// The execution `lease` names, while it still runs.
+    pub(super) fn running_mut(&mut self, lease: ExecLease) -> Option<&mut RunningExecution> {
+        self.execution_entry_mut(lease)?.running_mut()
     }
 
     /// The execution numbered `seq` in the Session `key` names.
     pub fn execution(&self, key: SessionKey, seq: i64) -> Option<ExecView<'_>> {
-        self.turns
-            .values()
-            .find(|turn| self.owns(key, turn) && turn.execution_seq == seq)
-            .map(|turn| ExecView { turn })
+        let entry = self.slot(key)?.executions.get(&seq)?;
+        Some(ExecView { seq, entry })
     }
 
     /// The execution `lease` names, running or finished.
     pub fn execution_of(&self, lease: ExecLease) -> Option<ExecView<'_>> {
-        self.turn(lease).map(|turn| ExecView { turn })
+        self.execution(lease.key(), lease.seq)
     }
 
     /// The execution bound to `provider_turn_id` in this Session, if any.
@@ -207,30 +338,25 @@ impl State {
         key: SessionKey,
         provider_turn_id: &str,
     ) -> Option<i64> {
-        self.turns
-            .values()
-            .find(|turn| {
-                self.owns(key, turn) && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
-            })
-            .map(|turn| turn.execution_seq)
+        self.slot(key)?
+            .executions
+            .iter()
+            .find(|(_, entry)| entry.provider_turn_id.as_deref() == Some(provider_turn_id))
+            .map(|(&seq, _)| seq)
     }
 
-    /// Newest retained *terminal* result. An execution that is still running
-    /// must not hide the answer the caller has not read yet.
-    pub fn latest_terminal_turn(&self, key: SessionKey) -> Option<&TurnRecord> {
-        self.turns
-            .values()
-            .filter(|turn| self.owns(key, turn) && turn.state.is_terminal())
-            .max_by_key(|turn| turn.execution_seq)
+    /// Newest retained result. An execution that is still running must not
+    /// hide the answer the caller has not read yet.
+    pub fn latest_result(&self, key: SessionKey) -> Option<Arc<FrozenResult>> {
+        self.slot(key)?.results().next_back().cloned()
     }
 
     /// The newest execution's sequence, running or finished.
     pub fn latest_execution_seq(&self, key: SessionKey) -> Option<i64> {
-        self.turns
-            .values()
-            .filter(|turn| self.owns(key, turn))
-            .map(|turn| turn.execution_seq)
-            .max()
+        self.slot(key)?
+            .executions
+            .last_key_value()
+            .map(|(&seq, _)| seq)
     }
 
     /// The provider acknowledged the execution `lease` names, binding it to
@@ -240,20 +366,18 @@ impl State {
         if !self.is_current(lease.owner) {
             return false;
         }
-        let Some(turn) = self.turn_mut(lease) else {
+        let Some(entry) = self.execution_entry_mut(lease) else {
             return false;
         };
-        if !matches!(turn.state, TurnState::Submitted | TurnState::Canceled) {
-            return false;
+        match &mut entry.execution {
+            Execution::Running(running) if running.started_at_ms.is_none() => {
+                running.started_at_ms = Some(now_ms());
+            }
+            Execution::Done(result) if result.status() == TurnState::Canceled => {}
+            _ => return false,
         }
-        if turn.state == TurnState::Submitted {
-            turn.state = TurnState::Running;
-        }
-        if turn.provider_turn_id.is_none() {
-            turn.provider_turn_id = provider_turn_id.map(str::to_owned);
-        }
-        if !turn.state.is_terminal() {
-            turn.started_at_ms.get_or_insert_with(now_ms);
+        if entry.provider_turn_id.is_none() {
+            entry.provider_turn_id = provider_turn_id.map(str::to_owned);
         }
         self.changed(lease.key());
         let _ = self.transition(lease.owner, &Event::Started { seq: lease.seq }, None);
@@ -346,30 +470,34 @@ impl State {
         if self.active(lease).is_none() {
             return Ok(false);
         }
-        let Some(turn) = self.turn_mut(lease) else {
+        let Some(entry) = self.execution_entry_mut(lease) else {
             return Ok(false);
         };
         if provider_turn_id.is_some()
-            && turn.provider_turn_id.is_some()
-            && turn.provider_turn_id.as_deref() != provider_turn_id
+            && entry.provider_turn_id.is_some()
+            && entry.provider_turn_id.as_deref() != provider_turn_id
         {
             return Ok(false);
         }
-        let canceled = if turn.state == TurnState::Canceled {
-            true
-        } else if turn.state.is_active() {
-            turn.state = state;
-            if turn.provider_turn_id.is_none() {
-                turn.provider_turn_id = provider_turn_id.map(str::to_owned);
+        let canceled = match entry.result() {
+            Some(result) if result.status() == TurnState::Canceled => true,
+            Some(_) => return Ok(false),
+            None => {
+                if entry.provider_turn_id.is_none() {
+                    entry.provider_turn_id = provider_turn_id.map(str::to_owned);
+                }
+                entry.freeze(
+                    lease.seq,
+                    Ending {
+                        status: state,
+                        final_message: final_message.map(str::to_owned),
+                        final_text_recovered: recovered,
+                        error: error.cloned(),
+                    },
+                );
+                self.changed(lease.key());
+                false
             }
-            turn.final_message = final_message.map(str::to_owned);
-            turn.final_text_recovered = recovered;
-            turn.error = error.cloned();
-            turn.completed_at_ms = Some(now_ms());
-            self.changed(lease.key());
-            false
-        } else {
-            return Ok(false);
         };
         let settled = self
             .transition(
@@ -393,7 +521,11 @@ impl State {
     /// still to dispatch. Its canceled result is final at once; the Session
     /// stays canceling until the provider side settles.
     pub fn cancel_execution(&mut self, lease: ExecLease, controls: usize) -> bool {
-        if !self.turn(lease).is_some_and(|turn| turn.state.is_active()) {
+        if self
+            .execution_entry(lease)
+            .and_then(ExecutionEntry::running)
+            .is_none()
+        {
             return false;
         }
         if self
@@ -409,9 +541,8 @@ impl State {
         {
             return false;
         }
-        if let Some(turn) = self.turn_mut(lease) {
-            turn.state = TurnState::Canceled;
-            turn.completed_at_ms = Some(now_ms());
+        if let Some(entry) = self.execution_entry_mut(lease) {
+            entry.freeze(lease.seq, Ending::bare(TurnState::Canceled));
         }
         true
     }
@@ -442,8 +573,9 @@ impl State {
     /// The execution `lease` names is terminal and no longer owns its
     /// Session.
     pub fn cancel_execution_complete(&self, lease: ExecLease) -> bool {
-        self.turn(lease)
-            .is_some_and(|turn| turn.state.is_terminal())
+        self.execution_entry(lease)
+            .and_then(ExecutionEntry::result)
+            .is_some()
             && self
                 .slot(lease.key())
                 .and_then(|slot| slot.lifecycle.active())
@@ -470,13 +602,16 @@ impl State {
         lease: ExecLease,
         provider_turn_id: Option<&str>,
     ) -> bool {
-        let Some(turn) = self.turn(lease) else {
+        let Some(entry) = self.execution_entry(lease) else {
             return false;
         };
-        if turn.state != TurnState::Canceled
+        let canceled = entry
+            .result()
+            .is_some_and(|result| result.status() == TurnState::Canceled);
+        if !canceled
             || provider_turn_id.is_some()
-                && turn.provider_turn_id.is_some()
-                && turn.provider_turn_id.as_deref() != provider_turn_id
+                && entry.provider_turn_id.is_some()
+                && entry.provider_turn_id.as_deref() != provider_turn_id
         {
             return false;
         }
@@ -498,7 +633,10 @@ impl State {
             .is_some_and(|slot| slot.state() == SessionState::Busy);
         if !busy
             || self.active(lease).is_none()
-            || !self.turn(lease).is_some_and(|turn| turn.state.is_active())
+            || self
+                .execution_entry(lease)
+                .and_then(ExecutionEntry::running)
+                .is_none()
             || self.steer_attempts.contains_key(attempt_id)
         {
             return false;
@@ -528,8 +666,8 @@ impl State {
         };
         let owned_attempt = attempt == lease
             && self
-                .turn(attempt)
-                .is_some_and(|turn| delivered || turn.state.is_active());
+                .execution_entry(attempt)
+                .is_some_and(|entry| delivered || entry.running().is_some());
         let execution_is_active = self
             .slot(lease.key())
             .is_some_and(|slot| slot.state() == SessionState::Busy)

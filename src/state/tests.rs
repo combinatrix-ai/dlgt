@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::{
-    BindError, EVENT_RETENTION, ExecLease, ExecView, GenLease, Hub, NewSession, SessionKey, State,
+    BindError, EVENT_RETENTION, ExecLease, ExecView, FrozenResult, GenLease, Hub, NewSession,
+    SessionKey, State,
 };
 use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
@@ -96,8 +98,17 @@ fn execution_seqs(store: &State, key: SessionKey, after: i64) -> Vec<i64> {
         .results_after(key, after, 16)
         .0
         .iter()
-        .map(|turn| turn.execution_seq)
+        .map(|result| result.execution_seq())
         .collect()
+}
+
+/// The result the execution named `id` published, as the Session stores it.
+fn result_of(store: &State, id: &str) -> Arc<FrozenResult> {
+    store
+        .get_turn(id)
+        .and_then(ExecView::result)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} has no result"))
 }
 
 #[test]
@@ -172,7 +183,7 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
         "a stale callback changed the newer execution"
     );
     assert_eq!(
-        store.get_turn("turn_2").map(|turn| turn.state),
+        store.get_turn("turn_2").map(ExecView::state),
         Some(TurnState::Running)
     );
 }
@@ -242,7 +253,7 @@ fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
         store
             .get_turn("turn_1")
             .unwrap_or_else(|| panic!("turn missing"))
-            .state,
+            .state(),
         TurnState::Canceled
     );
     assert_eq!(
@@ -291,7 +302,7 @@ fn an_active_state_is_not_a_provider_finish_state() {
         store
             .get_turn("turn_1")
             .unwrap_or_else(|| panic!("turn missing"))
-            .state,
+            .state(),
         TurnState::Running
     );
 }
@@ -338,10 +349,10 @@ fn a_running_execution_never_hides_the_previous_result() {
         Some(2)
     );
     let retained = store
-        .latest_terminal_turn(store.key("codex:thread-1"))
+        .latest_result(store.key("codex:thread-1"))
         .unwrap_or_else(|| panic!("the previous result was hidden by the active turn"));
-    assert_eq!(retained.execution_seq, 1);
-    assert_eq!(retained.final_message.as_deref(), Some("first-answer"));
+    assert_eq!(retained.execution_seq(), 1);
+    assert_eq!(retained.final_message(), Some("first-answer"));
 }
 
 #[test]
@@ -736,12 +747,10 @@ fn process_exit_interrupts_active_turn() {
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let generation = store.lease(store.key("codex:thread-1"));
     store.exited(generation, "agent exited");
-    let turn = store
-        .get_turn("turn_1")
-        .unwrap_or_else(|| panic!("turn missing"));
-    assert_eq!(turn.state, TurnState::Failed);
+    let result = result_of(&store, "turn_1");
+    assert_eq!(result.status(), TurnState::Failed);
     assert_eq!(
-        turn.error.as_ref().map(|error| error["message"].as_str()),
+        result.error().map(|error| error["message"].as_str()),
         Some(Some("agent exited"))
     );
 }
@@ -754,7 +763,7 @@ fn a_terminal_result_ignores_every_late_report() {
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let generation = store.lease(store.key("codex:thread-1"));
     assert!(store.cancel_execution(store.exec("turn_1"), 1));
-    let published = store.get_turn("turn_1").map(|turn| format!("{turn:?}"));
+    let published = result_of(&store, "turn_1");
 
     store.set_turn_usage(
         store.exec("turn_1"),
@@ -774,15 +783,159 @@ fn a_terminal_result_ignores_every_late_report() {
             "x",
         ),
     );
+    let completed = store
+        .complete_turn_if_matching(store.exec("turn_1"), None, Some("late answer"), false)
+        .unwrap_or_else(|error| panic!("late completion was refused: {error}"));
+    assert!(!completed, "a late completion replaced the canceled result");
     store.exited(generation, "late exit");
 
-    let mut after = store
-        .get_turn("turn_1")
-        .cloned()
-        .unwrap_or_else(|| panic!("turn missing"));
-    // The provider's own turn ID is routing data, not part of the result.
-    after.provider_turn_id = None;
-    assert_eq!(Some(format!("{after:?}")), published);
+    let stored = result_of(&store, "turn_1");
+    assert!(
+        Arc::ptr_eq(&published, &stored),
+        "the published result was replaced"
+    );
+    assert_eq!(stored.status(), TurnState::Canceled);
+    assert_eq!(stored.final_message(), None);
+    assert_eq!(stored.usage(), None);
+    assert_eq!(stored.denied_requests(), 0);
+    assert_eq!(stored.error(), None);
+    // The cancel still reaches the provider turn the late acknowledgement
+    // named.
+    assert_eq!(
+        store
+            .get_turn("turn_1")
+            .and_then(ExecView::provider_turn_id),
+        Some("provider-late")
+    );
+}
+
+/// Run one execution of the Session `key` to completion with `body`.
+fn complete_with(store: &mut State, key: SessionKey, id: &str, body: &str) {
+    let execution = store
+        .insert_turn(id, key)
+        .unwrap_or_else(|error| panic!("failed to submit {id}: {error}"));
+    let completed = store
+        .complete_turn_if_matching(execution, None, Some(body), false)
+        .unwrap_or_else(|error| panic!("failed to complete {id}: {error}"));
+    assert!(completed, "{id} did not complete");
+}
+
+/// Every retained result's execution sequence, oldest first.
+fn retained_seqs(store: &State, key: SessionKey) -> Vec<i64> {
+    store
+        .results_after(key, 0, usize::MAX)
+        .0
+        .iter()
+        .map(|result| result.execution_seq())
+        .collect()
+}
+
+#[test]
+fn result_retention_keeps_the_newest_128_results_and_publishes_the_eviction() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    for seq in 1..=127 {
+        complete_with(&mut store, key, &format!("turn_{seq}"), "answer");
+    }
+    let version = store.version();
+    complete_with(&mut store, key, "turn_128", "answer");
+    let without_eviction = store.version() - version;
+    assert_eq!(retained_seqs(&store, key), (1..=128).collect::<Vec<_>>());
+    assert_eq!(store.evicted_result_seq(key), 0);
+
+    let version = store.version();
+    complete_with(&mut store, key, "turn_129", "answer");
+    assert_eq!(
+        store.version() - version,
+        without_eviction + 1,
+        "an eviction is an observable change of its own"
+    );
+    assert_eq!(store.changed_at(key), Some(store.version()));
+    assert_eq!(retained_seqs(&store, key), (2..=129).collect::<Vec<_>>());
+    assert_eq!(store.evicted_result_seq(key), 1);
+
+    // A running execution has no result to count or to evict.
+    let running = store
+        .insert_turn("turn_130", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_130: {error}"));
+    assert_eq!(running.seq(), 130);
+    assert_eq!(retained_seqs(&store, key), (2..=129).collect::<Vec<_>>());
+    assert_eq!(store.latest_result_seq(key), 129);
+    assert_eq!(store.latest_execution_seq(key), Some(130));
+}
+
+#[test]
+fn result_retention_bounds_result_bodies_but_keeps_the_latest_result() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    let six_mib = "x".repeat(6 * 1024 * 1024);
+    complete_with(&mut store, key, "turn_1", &six_mib);
+    complete_with(&mut store, key, "turn_2", &six_mib);
+    assert_eq!(retained_seqs(&store, key), [1, 2]);
+    complete_with(&mut store, key, "turn_3", &six_mib);
+    assert_eq!(
+        retained_seqs(&store, key),
+        [2, 3],
+        "18 MiB of bodies exceeds the bound"
+    );
+    assert_eq!(store.evicted_result_seq(key), 1);
+    complete_with(&mut store, key, "turn_4", &"x".repeat(17 * 1024 * 1024));
+    assert_eq!(
+        retained_seqs(&store, key),
+        [4],
+        "the latest result stays even when it alone exceeds the bound"
+    );
+    assert_eq!(store.evicted_result_seq(key), 3);
+}
+
+#[test]
+fn a_resumed_session_keeps_its_results_and_their_eviction_floor() {
+    let mut store = State::default();
+    let retained = insert(&mut store, "claude:retained", "@worker");
+    mark_ready(&mut store, "claude:retained");
+    for seq in 1..=129 {
+        complete_with(&mut store, retained, &format!("turn_{seq}"), "answer");
+    }
+    store.set_session_stopped(retained);
+    let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
+    mark_ready(&mut store, "internal:LAUNCH01");
+    assert!(store.reserve_provider_session("claude:retained", launch));
+    assert_eq!(
+        bind(&mut store, "internal:LAUNCH01", "claude:retained"),
+        retained
+    );
+
+    assert_eq!(
+        retained_seqs(&store, retained),
+        (2..=129).collect::<Vec<_>>()
+    );
+    assert_eq!(store.evicted_result_seq(retained), 1);
+    let next = store
+        .insert_turn("turn_next", retained)
+        .unwrap_or_else(|error| panic!("failed to submit to the resumed Session: {error}"));
+    assert_eq!(
+        next.seq(),
+        130,
+        "the resumed Session continues its numbering"
+    );
+}
+
+#[test]
+fn readers_share_the_stored_result_instead_of_copying_its_body() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    complete_with(&mut store, key, "turn_1", &"x".repeat(1024 * 1024));
+    let stored = result_of(&store, "turn_1");
+
+    let (page, _) = store.results_after(key, 0, 4);
+    let paged = page
+        .first()
+        .unwrap_or_else(|| panic!("results_after returned no result"));
+    assert!(Arc::ptr_eq(&stored, paged));
+    let latest = store
+        .latest_result(key)
+        .unwrap_or_else(|| panic!("no latest result"));
+    assert!(Arc::ptr_eq(&stored, &latest));
 }
 
 #[test]
@@ -1589,12 +1742,12 @@ fn a_refused_approval_is_counted_on_the_running_execution() {
         );
     }
     assert_eq!(
-        store.get_turn("turn_1").map(|turn| turn.denied_requests),
+        store.get_turn("turn_1").map(ExecView::denied_requests),
         Some(2)
     );
     store.raise_denied_requests(store.exec("turn_1"), 1);
     assert_eq!(
-        store.get_turn("turn_1").map(|turn| turn.denied_requests),
+        store.get_turn("turn_1").map(ExecView::denied_requests),
         Some(2),
         "the provider's own count never lowers what dlgt observed"
     );
@@ -1863,8 +2016,8 @@ fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
             hub.wait_until(deadline, |state| {
                 state
                     .get_turn("turn_1")
-                    .filter(|turn| turn.state == TurnState::Running)
-                    .map(|turn| turn.provider_turn_id.clone())
+                    .filter(|turn| turn.state() == TurnState::Running)
+                    .map(|turn| turn.provider_turn_id().map(str::to_owned))
             })
         });
         hub.with(|state| state.mark_turn_started(state.exec("turn_1"), Some("provider-turn")));

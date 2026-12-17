@@ -1,5 +1,6 @@
 mod render;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9,10 +10,10 @@ use crate::cursor;
 use crate::error::{Code, WithCode, coded, fail};
 use crate::fetch::render::{Rendered, SCHEMA_VERSION, retention_gap, validate_continuation};
 use crate::ops::public_session_locked;
-use crate::protocol::{SessionState, TurnRecord};
+use crate::protocol::SessionState;
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
-use crate::state::{SessionKey, State};
+use crate::state::{FrozenResult, SessionKey, State};
 
 /// Composite read bounds. Response size is part of the protocol: an LLM caller
 /// pays for every byte, so pagination is not optional implementation tuning.
@@ -208,12 +209,12 @@ fn take_session_cut(
     };
 
     let (results, results_more) = if baseline {
-        let latest = state.latest_terminal_turn(key).cloned();
+        let latest = state.latest_result(key);
         // A baseline delivers only the latest retained result. Anchor the
         // watermark immediately below it so a chunked body resumes on the
         // same result instead of restarting from the oldest retained one.
-        if let Some(turn) = latest.as_ref() {
-            position.x = turn.execution_seq - 1;
+        if let Some(result) = latest.as_ref() {
+            position.x = result.execution_seq() - 1;
             position.px = None;
             position.po = 0;
         }
@@ -354,7 +355,8 @@ struct BucketSource {
     requests_more: bool,
     gaps: Vec<Value>,
     events: Vec<Value>,
-    results: Vec<TurnRecord>,
+    /// Shared with the Session, so taking the cut copies no result body.
+    results: Vec<Arc<FrozenResult>>,
     results_more: bool,
     /// Messages after `incoming.m`, ascending, each carrying its `seq`.
     messages: Vec<Value>,

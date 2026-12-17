@@ -1,16 +1,17 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::{
     BucketSource, Cut, FETCH_DEFAULT_MAX_BYTES, FETCH_EVENT_PAGE, FETCH_HARD_MAX_BYTES,
-    FETCH_MESSAGE_PAGE, FetchOptions,
+    FETCH_MESSAGE_PAGE, FetchOptions, take_session_cut,
 };
 use crate::fetch::render::{cli_wrapper_overhead, retention_gap, validate_continuation};
 use crate::ops::public_session;
-use crate::protocol::{ApprovalsMode, SessionState, TurnState};
+use crate::protocol::{ApprovalsMode, SessionState};
 use crate::server::rpc::{SESSION_METADATA_LIMITS, classify_error, validate_session_metadata};
-use crate::state::{NewSession, SessionKey, State};
+use crate::state::{FrozenResult, NewSession, SessionKey, State};
 
 /// A Session key for fixtures the renderer never looks up.
 fn fixture_key() -> SessionKey {
@@ -43,24 +44,8 @@ fn fetch_options(max_bytes: usize, cursor: Option<crate::cursor::Cursor>) -> Fet
     }
 }
 
-fn test_turn(execution_seq: i64, text: &str) -> crate::protocol::TurnRecord {
-    crate::protocol::TurnRecord {
-        id: format!("turn_{execution_seq}"),
-        session: fixture_key(),
-        execution_seq,
-        state: TurnState::Completed,
-        provider_turn_id: None,
-        final_message: Some(text.to_owned()),
-        final_text_recovered: false,
-        denied_requests: 0,
-        recorded_denials: 0,
-        provider_denials: 0,
-        error: None,
-        created_at_ms: 0,
-        started_at_ms: Some(0),
-        completed_at_ms: Some(1),
-        usage: None,
-    }
+fn test_turn(execution_seq: i64, text: &str) -> Arc<FrozenResult> {
+    Arc::new(FrozenResult::completed(execution_seq, text))
 }
 
 fn lifecycle_events(range: std::ops::RangeInclusive<i64>) -> Vec<Value> {
@@ -94,7 +79,7 @@ struct SourceSpec {
     session: Value,
     requests: Vec<Value>,
     events: Vec<Value>,
-    results: Vec<crate::protocol::TurnRecord>,
+    results: Vec<Arc<FrozenResult>>,
     messages: Vec<Value>,
     incoming: crate::cursor::SessionCursor,
 }
@@ -363,7 +348,7 @@ fn a_budget_too_small_for_any_progress_is_rejected() {
 /// delivered, asserting the byte bound on every response.
 fn drain_history(
     events: &[Value],
-    result: &crate::protocol::TurnRecord,
+    result: &Arc<FrozenResult>,
     messages: &[Value],
     max_bytes: usize,
 ) -> (Vec<i64>, String, Vec<u64>) {
@@ -389,10 +374,10 @@ fn drain_history(
         let mut cut = test_cut(vec![
             SourceSpec {
                 events: pending_events.into_iter().take(FETCH_EVENT_PAGE).collect(),
-                results: if position.x >= result.execution_seq {
+                results: if position.x >= result.execution_seq() {
                     Vec::new()
                 } else {
-                    vec![result.clone()]
+                    vec![Arc::clone(result)]
                 },
                 messages: pending_messages
                     .iter()
@@ -1004,7 +989,7 @@ fn every_delivered_window_covers_the_full_history_exactly() {
         );
         assert_eq!(
             body,
-            result.final_message.clone().unwrap_or_default(),
+            result.final_message().unwrap_or_default(),
             "result body loss at {max_bytes}"
         );
         assert_eq!(
@@ -1049,4 +1034,53 @@ fn a_continuation_offset_off_a_character_boundary_is_rejected() {
         ..crate::cursor::SessionCursor::default()
     };
     assert!(validate_continuation(&stale, std::slice::from_ref(&turn)).is_ok());
+}
+
+#[test]
+fn a_cut_shares_retained_results_with_the_session() {
+    let mut state = State::default();
+    let key = state
+        .insert_session(&NewSession {
+            id: "claude:x",
+            alias: "@x",
+            title: "x",
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert Session: {error}"))
+        .key();
+    assert!(state.set_session_running(key));
+    assert!(state.set_session_state(key, SessionState::Idle));
+    let execution = state
+        .insert_turn("turn_1", key)
+        .unwrap_or_else(|error| panic!("failed to submit: {error}"));
+    assert!(
+        state
+            .complete_turn_if_matching(execution, None, Some("answer"), false)
+            .unwrap_or_else(|error| panic!("failed to complete: {error}"))
+    );
+    let stored = state
+        .latest_result(key)
+        .unwrap_or_else(|| panic!("no retained result"));
+
+    // A baseline reads the latest result; a position reads forward from it.
+    for cursor in [None, Some(crate::cursor::Cursor::new())] {
+        let options = FetchOptions {
+            scope: key,
+            cursor,
+            ..fetch_options(FETCH_DEFAULT_MAX_BYTES, None)
+        };
+        let (cut, _) = take_session_cut(&state, &options, &mut None)
+            .unwrap_or_else(|error| panic!("failed to take a cut: {error}"));
+        let shared = cut
+            .sources
+            .first()
+            .and_then(|source| source.results.first())
+            .unwrap_or_else(|| panic!("the cut has no result"));
+        assert!(Arc::ptr_eq(&stored, shared));
+    }
 }

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -7,7 +8,8 @@ use super::{BucketSource, Cut, FETCH_HARD_MAX_BYTES, FetchOptions};
 use crate::cursor;
 use crate::error::fail;
 use crate::ops::public_result;
-use crate::protocol::{SessionState, TurnRecord};
+use crate::protocol::SessionState;
+use crate::state::FrozenResult;
 
 /// One Session bucket as committed so far.
 struct Committed {
@@ -195,8 +197,8 @@ impl<'a> Builder<'a> {
     /// Commit one result, chunked to fit. Returns whether the whole body
     /// shipped; anything else ends the results for this response.
     fn commit_result(&mut self, index: usize, position: usize) -> Result<bool> {
-        let turn = self.cut.sources[index].results[position].clone();
-        let offset = if self.buckets[index].position.px == Some(turn.execution_seq) {
+        let turn = Arc::clone(&self.cut.sources[index].results[position]);
+        let offset = if self.buckets[index].position.px == Some(turn.execution_seq()) {
             self.buckets[index].position.po
         } else {
             0
@@ -218,11 +220,11 @@ impl<'a> Builder<'a> {
             self.buckets[index].results.push(value);
             let watermark = &mut self.buckets[index].position;
             if complete {
-                watermark.x = turn.execution_seq;
+                watermark.x = turn.execution_seq();
                 watermark.px = None;
                 watermark.po = 0;
             } else {
-                watermark.px = Some(turn.execution_seq);
+                watermark.px = Some(turn.execution_seq());
                 watermark.po = offset + u64::try_from(take).unwrap_or(0);
             }
             self.units.push(Unit::Result {
@@ -623,10 +625,10 @@ fn char_floor(text: &str, index: usize) -> usize {
 
 /// Encode a result, chunking `final_text` at a UTF-8 boundary to fit `budget`.
 /// `None` when the record cannot carry even an empty body.
-fn fit_result(turn: &TurnRecord, offset: u64, budget: usize) -> Option<(Value, usize, bool)> {
+fn fit_result(turn: &FrozenResult, offset: u64, budget: usize) -> Option<(Value, usize, bool)> {
     let mut value = public_result(turn);
-    let text = turn.final_message.clone().unwrap_or_default();
-    let start = char_floor(&text, usize::try_from(offset).unwrap_or(usize::MAX));
+    let text = turn.final_message().unwrap_or_default();
+    let start = char_floor(text, usize::try_from(offset).unwrap_or(usize::MAX));
     let remainder = &text[start..];
     value["final_text_offset"] = json!(offset);
     let mut take = remainder.len();
@@ -649,9 +651,9 @@ fn fit_result(turn: &TurnRecord, offset: u64, budget: usize) -> Option<(Value, u
 }
 
 /// A result record carrying one character of body.
-fn minimum_result_value(turn: &TurnRecord) -> Value {
+fn minimum_result_value(turn: &FrozenResult) -> Value {
     let mut value = public_result(turn);
-    let text = turn.final_message.clone().unwrap_or_default();
+    let text = turn.final_message().unwrap_or_default();
     let head = text.chars().next().map(String::from).unwrap_or_default();
     value["final_text"] = json!(head);
     value["final_text_offset"] = json!(0);
@@ -690,14 +692,14 @@ pub(super) fn retention_gap(component: &str) -> Value {
 /// with it.
 pub(super) fn validate_continuation(
     position: &cursor::SessionCursor,
-    results: &[TurnRecord],
+    results: &[Arc<FrozenResult>],
 ) -> Result<()> {
     if let Some(execution_seq) = position.px
         && let Some(turn) = results
             .first()
-            .filter(|turn| turn.execution_seq == execution_seq)
+            .filter(|turn| turn.execution_seq() == execution_seq)
     {
-        let text = turn.final_message.as_deref().unwrap_or_default();
+        let text = turn.final_message().unwrap_or_default();
         let offset = usize::try_from(position.po).unwrap_or(usize::MAX);
         if offset > text.len() || !text.is_char_boundary(offset) {
             fail!(

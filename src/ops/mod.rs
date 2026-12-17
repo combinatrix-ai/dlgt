@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use crate::config;
 use crate::error::{Code, WithCode, fail};
 use crate::lifecycle::Lifecycle;
-use crate::protocol::{HarnessSpec, SessionRecord, SessionState, TurnRecord};
+use crate::protocol::{HarnessSpec, SessionRecord, SessionState};
 use crate::provider::{Agent, claude_session_marker};
 use crate::providers::AgentRuntime;
 use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
-use crate::state::{ExecLease, LiveRuntime, SessionKey, State, now_ms};
+use crate::state::{ExecLease, FrozenResult, LiveRuntime, SessionKey, State, now_ms};
 
 impl Daemon {
     fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Value {
@@ -126,7 +126,7 @@ impl Daemon {
                     state.latest_execution_seq(key),
                     // A running execution must not hide the answer to the
                     // previous one.
-                    state.latest_terminal_turn(key).cloned(),
+                    state.latest_result(key),
                     (session.state == SessionState::Failed)
                         .then(|| state.launch_failure(key).cloned())
                         .flatten(),
@@ -142,7 +142,7 @@ impl Daemon {
                 .take(PUBLISHED_REQUEST_LIMIT)
                 .map(crate::requests::RequestRecord::public)
                 .collect::<Vec<_>>(),
-            "result": result.as_ref().map(public_result),
+            "result": result.as_deref().map(public_result),
             "execution_seq": latest_seq,
         });
         if published && provider_id_from_session(&session).is_some() {
@@ -435,27 +435,26 @@ fn public_session_with_metrics(
     value
 }
 
-pub(crate) fn public_result(turn: &TurnRecord) -> Value {
-    let status = turn.state.as_str();
+pub(crate) fn public_result(result: &FrozenResult) -> Value {
     json!({
-        "execution_seq": turn.execution_seq,
-        "status": status,
-        "final_text": turn.final_message.clone().unwrap_or_default(),
-        "final_text_source": final_text_source(turn),
-        "denied_requests": turn.denied_requests,
-        "error": turn.error,
-        "started_at_ms": turn.started_at_ms.unwrap_or(turn.created_at_ms),
-        "completed_at_ms": turn.completed_at_ms,
-        "usage": turn.usage,
+        "execution_seq": result.execution_seq(),
+        "status": result.status().as_str(),
+        "final_text": result.final_message().unwrap_or_default(),
+        "final_text_source": final_text_source(result),
+        "denied_requests": result.denied_requests(),
+        "error": result.error(),
+        "started_at_ms": result.started_at_ms().unwrap_or(result.created_at_ms()),
+        "completed_at_ms": result.completed_at_ms(),
+        "usage": result.usage(),
     })
 }
 
 /// Where a retained `final_text` came from. `missing` is an explicit
 /// diagnostic: the execution still completed, but no answer was recovered.
-fn final_text_source(turn: &TurnRecord) -> &'static str {
-    if turn.final_message.as_deref().is_none_or(str::is_empty) {
+fn final_text_source(result: &FrozenResult) -> &'static str {
+    if result.final_message().is_none_or(str::is_empty) {
         "missing"
-    } else if turn.final_text_recovered {
+    } else if result.final_text_recovered() {
         "messages"
     } else {
         "provider"
@@ -488,6 +487,7 @@ mod tests {
     };
     use crate::protocol::SessionState;
     use crate::server::tests::ready_store;
+    use crate::state::ExecView;
 
     #[test]
     fn public_session_exposes_one_canonical_id() {
@@ -594,7 +594,8 @@ mod tests {
         let value = public_result(
             store
                 .get_turn("turn_private")
-                .unwrap_or_else(|| panic!("turn missing")),
+                .and_then(ExecView::result)
+                .unwrap_or_else(|| panic!("result missing")),
         );
         assert_eq!(value["execution_seq"], 1);
         assert_eq!(value["final_text"], "done");
@@ -614,11 +615,12 @@ mod tests {
                 .begin_session_restart(generation, "codex:thread-1")
                 .unwrap_or(false)
         );
-        let turn = store
+        let result = store
             .get_turn("turn_restart")
-            .unwrap_or_else(|| panic!("interrupted turn missing"));
+            .and_then(ExecView::result)
+            .unwrap_or_else(|| panic!("interrupted result missing"));
         assert_eq!(
-            public_result(turn)["error"],
+            public_result(result)["error"],
             json!({
                 "code": "interrupted",
                 "message": "session restarted before execution completed"

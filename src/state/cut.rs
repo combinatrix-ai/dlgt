@@ -1,10 +1,13 @@
+use std::ops::Bound;
+use std::sync::Arc;
+
 use anyhow::Result;
 
-use super::{EVENT_RETENTION, ExecLease, SessionKey, State};
+use super::{EVENT_RETENTION, ExecLease, ExecutionEntry, FrozenResult, SessionKey, State};
 use crate::cursor::Cursor;
 use crate::error::fail;
 use crate::messages::{MessageBody, MessageLog, MessagePage};
-use crate::protocol::{EventRecord, TurnRecord};
+use crate::protocol::EventRecord;
 
 impl State {
     pub fn record_event(
@@ -18,7 +21,9 @@ impl State {
 
     /// Record a diagnostic about the execution `lease` names.
     pub fn record_execution_event(&mut self, lease: ExecLease, kind: &str) -> i64 {
-        let turn_id = self.turn(lease).map(|turn| turn.id.clone());
+        let turn_id = self
+            .execution_entry(lease)
+            .map(|entry| entry.turn_id.clone());
         self.record_event(Some(lease.key()), turn_id.as_deref(), kind)
     }
 
@@ -41,16 +46,18 @@ impl State {
         self.next_event_seq += 1;
         let seq = self.next_event_seq;
         let session = key.map(|key| self.ids.current(key));
-        let session_id = session
-            .and_then(|key| self.slots.get(&key))
+        let slot = session.and_then(|key| self.slots.get(&key));
+        let session_id = slot
             .filter(|slot| slot.published)
             .map(|slot| slot.meta.id.clone());
         let hidden_launch = session.is_some() && session_id.is_none();
-        let turn = turn_id.and_then(|id| self.turns.get(id));
-        let execution_seq = turn.map(|turn| turn.execution_seq);
-        let result_status = turn
-            .map(|turn| turn.state)
-            .filter(|state| state.is_terminal());
+        let execution = slot
+            .zip(turn_id)
+            .and_then(|(slot, id)| slot.execution_named(id));
+        let execution_seq = execution.map(|(seq, _)| seq);
+        let result_status = execution
+            .and_then(|(_, entry)| entry.result())
+            .map(|result| result.status());
         self.events.push_back(EventRecord {
             seq,
             session,
@@ -137,35 +144,36 @@ impl State {
     /// Drop one retained result, as result retention eventually does.
     #[cfg(test)]
     pub fn evict_turn_for_test(&mut self, id: &str) {
-        self.turns.remove(id);
+        for slot in self.slots.values_mut() {
+            slot.executions.retain(|_, entry| entry.turn_id != id);
+        }
     }
 
-    /// Highest execution sequence with a retained terminal result.
+    /// Highest execution sequence with a retained result.
     pub fn latest_result_seq(&self, key: SessionKey) -> i64 {
-        self.turns
-            .values()
-            .filter(|turn| self.owns(key, turn) && turn.state.is_terminal())
-            .map(|turn| turn.execution_seq)
-            .max()
-            .unwrap_or(0)
+        self.slot(key)
+            .and_then(|slot| slot.results().next_back())
+            .map_or(0, |result| result.execution_seq())
     }
 
-    /// Terminal results after `after`, oldest first.
+    /// Results after `after`, oldest first. Readers share each result with
+    /// the Session rather than copying its body.
     pub fn results_after(
         &self,
         key: SessionKey,
         after: i64,
         limit: usize,
-    ) -> (Vec<TurnRecord>, bool) {
-        let mut results = self
-            .turns
-            .values()
-            .filter(|turn| {
-                self.owns(key, turn) && turn.state.is_terminal() && turn.execution_seq > after
-            })
+    ) -> (Vec<Arc<FrozenResult>>, bool) {
+        let Some(slot) = self.slot(key) else {
+            return (Vec::new(), false);
+        };
+        let mut results = slot
+            .executions
+            .range((Bound::Excluded(after), Bound::Unbounded))
+            .filter_map(|(_, entry)| entry.result())
+            .take(limit.saturating_add(1))
             .cloned()
             .collect::<Vec<_>>();
-        results.sort_by_key(|turn| turn.execution_seq);
         let has_more = results.len() > limit;
         results.truncate(limit);
         (results, has_more)
@@ -173,10 +181,7 @@ impl State {
 
     /// Highest execution sequence whose retained result was evicted.
     pub fn evicted_result_seq(&self, key: SessionKey) -> i64 {
-        self.evicted_result_seq
-            .get(&self.ids.current(key))
-            .copied()
-            .unwrap_or(0)
+        self.slot(key).map_or(0, |slot| slot.evicted_result_seq)
     }
 
     pub fn message_head(&self, key: SessionKey) -> u64 {
@@ -201,18 +206,15 @@ impl State {
     /// refused approval is counted on that execution's result.
     pub fn append_message(&mut self, key: SessionKey, body: MessageBody) -> Option<u64> {
         let key = self.ids.current(key);
-        let slot = self.slots.get(&key)?;
-        let turn_id = slot.active_turn_id().map(str::to_owned);
+        let slot = self.slots.get_mut(&key)?;
         let refuses = body.refuses();
-        let execution_seq = turn_id.and_then(|id| {
-            let turn = self.turns.get_mut(&id)?;
-            if refuses && !turn.state.is_terminal() {
-                turn.recorded_denials += 1;
-                turn.denied_requests = turn
-                    .denied_requests
-                    .max(turn.recorded_denials.max(turn.provider_denials));
+        let active = slot.lifecycle.active().map(|execution| execution.seq);
+        let execution_seq = active.and_then(|seq| {
+            let entry = slot.executions.get_mut(&seq)?;
+            if refuses && let Some(running) = entry.running_mut() {
+                running.record_denial();
             }
-            Some(turn.execution_seq)
+            Some(seq)
         });
         let position = self
             .messages
@@ -235,19 +237,14 @@ impl State {
             return self.append_message(key, body);
         };
         let key = self.ids.current(key);
-        self.slots.get(&key)?;
-        let ids = &self.ids;
+        let slot = self.slots.get_mut(&key)?;
         if body.refuses()
-            && let Some(turn) = self.turns.values_mut().find(|turn| {
-                ids.current(turn.session) == key
-                    && turn.execution_seq == execution_seq
-                    && !turn.state.is_terminal()
-            })
+            && let Some(running) = slot
+                .executions
+                .get_mut(&execution_seq)
+                .and_then(ExecutionEntry::running_mut)
         {
-            turn.recorded_denials += 1;
-            turn.denied_requests = turn
-                .denied_requests
-                .max(turn.recorded_denials.max(turn.provider_denials));
+            running.record_denial();
         }
         let position = self
             .messages

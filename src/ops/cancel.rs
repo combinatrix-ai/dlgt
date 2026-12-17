@@ -82,21 +82,20 @@ impl Daemon {
                 if !state.cancel_execution_complete(execution) {
                     return Ok(None);
                 }
+                // The result is rendered once the lock is released.
                 let result = state
                     .execution_of(execution)
                     .and_then(ExecView::result)
+                    .cloned()
                     .context("captured execution disappeared while cancellation was in progress")?;
-                Ok::<_, anyhow::Error>(Some((
-                    result.state == TurnState::Canceled,
-                    public_result(result),
-                )))
+                Ok::<_, anyhow::Error>(Some(result))
             })?;
-            if let Some((canceled, result)) = settled {
+            if let Some(result) = settled {
                 let current = self.session(execution.key())?;
                 return Ok(json!({
                     "session": self.public_session(execution.key(), &current),
-                    "canceled": canceled,
-                    "result": result,
+                    "canceled": result.status() == TurnState::Canceled,
+                    "result": public_result(&result),
                 }));
             }
             if Instant::now() >= deadline {

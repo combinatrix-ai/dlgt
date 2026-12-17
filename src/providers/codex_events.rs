@@ -621,7 +621,7 @@ mod tests {
     };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::ProviderProjection;
-    use crate::state::{GenLease, Hub, NewSession, SessionKey, State};
+    use crate::state::{ExecView, GenLease, Hub, NewSession, SessionKey, State};
 
     fn ready_store(_agent: &str) -> State {
         let mut store = State::default();
@@ -1061,7 +1061,7 @@ mod tests {
         assert_eq!(messages[0]["summary"], "sudo -n true");
         assert_eq!(messages[1]["decision"], "denied");
         assert_eq!(
-            store.get_turn("turn_1").map(|turn| turn.denied_requests),
+            store.get_turn("turn_1").map(ExecView::denied_requests),
             Some(1)
         );
         assert_eq!(
@@ -1086,7 +1086,7 @@ mod tests {
         assert_eq!(
             store
                 .get_turn("turn_1")
-                .and_then(|turn| turn.provider_turn_id.as_deref()),
+                .and_then(ExecView::provider_turn_id),
             Some("provider-turn")
         );
         apply(
@@ -1103,7 +1103,7 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("failed to apply review: {error}"));
         assert_eq!(
-            store.get_turn("turn_1").map(|turn| turn.denied_requests),
+            store.get_turn("turn_1").map(ExecView::denied_requests),
             Some(0)
         );
         assert!(messages(&store).is_empty(), "{:?}", messages(&store));
@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(
             store
                 .get_turn("turn_1")
-                .and_then(|turn| turn.provider_turn_id.as_deref()),
+                .and_then(ExecView::provider_turn_id),
             None
         );
     }
@@ -1157,7 +1157,7 @@ mod tests {
             store
                 .get_turn("turn_1")
                 .unwrap_or_else(|| panic!("turn missing"))
-                .state,
+                .state(),
             TurnState::Running
         );
         apply_codex_notification(
@@ -1177,13 +1177,13 @@ mod tests {
             }),
         )
         .unwrap_or_else(|error| panic!("failed to finish Codex turn: {error}"));
-        let turn = store
+        let result = store
             .get_turn("turn_1")
-            .unwrap_or_else(|| panic!("turn missing"));
-        assert_eq!(turn.state, TurnState::Failed);
-        let error = turn
-            .error
-            .as_ref()
+            .and_then(ExecView::result)
+            .unwrap_or_else(|| panic!("turn result missing"));
+        assert_eq!(result.status(), TurnState::Failed);
+        let error = result
+            .error()
             .unwrap_or_else(|| panic!("turn error missing"));
         assert_eq!(error["code"], "badRequest");
         assert_eq!(error["message"], "bad request");
@@ -1229,7 +1229,7 @@ mod tests {
         let turn = store
             .get_turn("turn_1")
             .unwrap_or_else(|| panic!("turn missing"));
-        assert_eq!(turn.state, TurnState::Canceled);
+        assert_eq!(turn.state(), TurnState::Canceled);
         let session = store
             .get_session("codex:thread-1")
             .unwrap_or_else(|| panic!("session missing"));

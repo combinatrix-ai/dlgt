@@ -370,33 +370,6 @@ pub struct SessionMeta {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TurnRecord {
-    pub id: String,
-    pub session: SessionKey,
-    pub execution_seq: i64,
-    pub state: TurnState,
-    pub provider_turn_id: Option<String>,
-    pub final_message: Option<String>,
-    /// The provider's turn result carried no text and it was recovered from
-    /// the assistant messages streamed during this execution instead.
-    pub final_text_recovered: bool,
-    /// Approvals denied during this execution, by any reviewer.
-    pub denied_requests: u32,
-    /// Denials dlgt recorded as messages, and the provider's own total.
-    /// Claude's total includes the caller's denials, so the public count is
-    /// the larger of the two rather than their sum.
-    #[serde(skip)]
-    pub recorded_denials: u32,
-    #[serde(skip)]
-    pub provider_denials: u32,
-    pub error: Option<Value>,
-    pub created_at_ms: i64,
-    pub started_at_ms: Option<i64>,
-    pub completed_at_ms: Option<i64>,
-    pub usage: Option<Value>,
-}
-
 /// A lifecycle event. Every field a reader can observe is materialized when
 /// the event is recorded: replay must never depend on an evictable turn or on
 /// a public Session ID that a later rekey rewrote.
