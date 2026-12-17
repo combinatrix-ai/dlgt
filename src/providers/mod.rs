@@ -7,7 +7,9 @@ pub(crate) mod codex_events;
 pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -154,19 +156,77 @@ pub(crate) enum Written {
     Withheld,
 }
 
-/// Write `line` to a provider's stdin, unless `gate` closed before the
-/// writer reached it.
-pub(crate) fn write_line(
-    stdin: &mut impl Write,
-    line: &[u8],
-    gate: Option<&DeliveryGate>,
-) -> std::io::Result<Written> {
-    if gate.is_some_and(|gate| !gate.is_open()) {
-        return Ok(Written::Withheld);
+/// How often a writer waiting for room in a full pipe looks at the gate of
+/// a line it has not written a byte of.
+const GATE_RECHECK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The write end of a provider's stdin pipe, made non-blocking: a line waits
+/// for room in a full pipe with none of its bytes in it, so its writer can
+/// still withhold it when its gate closes meanwhile. A blocking write would
+/// wait inside the kernel and deliver the line once the provider reads on.
+pub(crate) struct ProviderStdin(File);
+
+impl ProviderStdin {
+    pub(crate) fn new(pipe: impl Into<OwnedFd>) -> std::io::Result<Self> {
+        let pipe = pipe.into();
+        let fd = pipe.as_raw_fd();
+        // SAFETY: fcntl only reads and sets the status flags of a descriptor
+        // this function owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // SAFETY: as above.
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(File::from(pipe)))
     }
-    stdin.write_all(line)?;
-    stdin.flush()?;
-    Ok(Written::Sent)
+
+    /// Write `line` to the provider, unless `gate` closes before the first
+    /// byte of it enters the pipe. Once a byte is in, the rest follows
+    /// whatever the gate says, so the provider never reads a torn line.
+    pub(crate) fn write_line(
+        &mut self,
+        line: &[u8],
+        gate: Option<&DeliveryGate>,
+    ) -> std::io::Result<Written> {
+        let mut written = 0;
+        while written < line.len() {
+            let unstarted = written == 0 && gate.is_some();
+            if unstarted && gate.is_some_and(|gate| !gate.is_open()) {
+                return Ok(Written::Withheld);
+            }
+            match self.0.write(&line[written..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.wait_for_room(unstarted.then_some(GATE_RECHECK_INTERVAL))?;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Written::Sent)
+    }
+
+    /// Wait until the pipe has room or its reader is gone, or at most
+    /// `timeout`.
+    fn wait_for_room(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        let mut pipe = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let timeout = timeout.map_or(-1, |timeout| {
+            i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX)
+        });
+        // SAFETY: `pipe` is one pollfd that outlives the call.
+        if unsafe { libc::poll(&raw mut pipe, 1, timeout) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An answer its provider's writer took. Its bytes belong to the transport
@@ -343,4 +403,113 @@ fn session_exited(state: &mut State, lease: GenLease, reason: &str, detail: Opti
         );
     }
     state.exited(lease, reason);
+}
+
+/// Real pipes for tests of what a provider's writer puts on its stdin.
+#[cfg(test)]
+pub(crate) mod test_pipe {
+    use std::fs::File;
+    use std::io::{ErrorKind, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    use super::ProviderStdin;
+
+    /// A pipe: its read end, and its write end as a provider's stdin.
+    pub(crate) fn pipe() -> (File, ProviderStdin) {
+        let mut fds = [0; 2];
+        // SAFETY: pipe writes two new descriptors into the array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: pipe just opened both descriptors and nothing else owns them.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        match ProviderStdin::new(write) {
+            Ok(stdin) => (File::from(read), stdin),
+            Err(error) => panic!("could not make the pipe non-blocking: {error}"),
+        }
+    }
+
+    /// Write to `stdin` until its pipe has no room for one more byte, and
+    /// return how many bytes the pipe holds.
+    pub(crate) fn fill(stdin: &mut ProviderStdin) -> usize {
+        let mut filled = 0;
+        for chunk in [&[b'x'; 4096][..], b"x"] {
+            loop {
+                match stdin.0.write(chunk) {
+                    Ok(count) => filled += count,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("could not fill the pipe: {error}"),
+                }
+            }
+        }
+        filled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::Written;
+    use super::test_pipe::{fill, pipe};
+    use crate::requests::DeliveryGate;
+
+    #[test]
+    fn a_line_whose_gate_closes_while_the_pipe_is_full_is_withheld_with_no_byte_written() {
+        let (mut reader, mut stdin) = pipe();
+        let filled = fill(&mut stdin);
+        let gate = DeliveryGate::open();
+        let writer_gate = gate.clone();
+        let (done, outcome) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let written = stdin.write_line(b"stale answer\n", Some(&writer_gate));
+            let _ = done.send(written.map_err(|error| error.kind()));
+        });
+        // The writer finds no room for the first byte of the line and waits
+        // for some.
+        std::thread::sleep(Duration::from_millis(50));
+        gate.close();
+
+        // Withheld while the provider still reads nothing.
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(Written::Withheld))
+        );
+        assert!(writer.join().is_ok());
+        let mut read = Vec::new();
+        assert!(reader.read_to_end(&mut read).is_ok());
+        assert_eq!(read.len(), filled);
+        assert!(
+            read.iter().all(|&byte| byte == b'x'),
+            "a byte of the line went out"
+        );
+    }
+
+    #[test]
+    fn a_line_partly_in_the_pipe_is_finished_even_when_its_gate_closes() {
+        let (mut reader, mut stdin) = pipe();
+        let filled = fill(&mut stdin);
+        let mut line = vec![b'a'; 256 * 1024];
+        line.push(b'\n');
+        let expected = line.clone();
+        let gate = DeliveryGate::open();
+        let writer_gate = gate.clone();
+        let writer = std::thread::spawn(move || {
+            stdin
+                .write_line(&line, Some(&writer_gate))
+                .map_err(|error| error.kind())
+        });
+        // The provider reads the fill and the line's first byte, then the
+        // Request stops waiting for the line.
+        let mut started = vec![0; filled + 1];
+        assert!(reader.read_exact(&mut started).is_ok());
+        gate.close();
+
+        let mut rest = Vec::new();
+        assert!(reader.read_to_end(&mut rest).is_ok());
+        assert_eq!(writer.join().ok(), Some(Ok(Written::Sent)));
+        assert_eq!(started[filled], b'a');
+        assert_eq!(rest.len() + 1, expected.len(), "the line was torn");
+        assert_eq!(rest[..], expected[1..]);
+    }
 }

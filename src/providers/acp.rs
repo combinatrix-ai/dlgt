@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::providers::{Written, write_line};
+use crate::providers::{ProviderStdin, Written};
 use crate::reaper::{Reaper, Registration};
 use crate::requests::DeliveryGate;
 
@@ -455,10 +455,12 @@ impl Drop for AcpConnection {
 }
 
 fn spawn_writer(
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     closed: Arc<AtomicBool>,
     pid: u32,
 ) -> Result<Sender<WriteCommand>> {
+    let mut stdin =
+        ProviderStdin::new(stdin).context("failed to make the ACP Harness stdin non-blocking")?;
     let (sender, receiver): (Sender<WriteCommand>, Receiver<WriteCommand>) = mpsc::channel();
     std::thread::Builder::new()
         .name("dlgt-acp-writer".to_owned())
@@ -470,15 +472,14 @@ fn spawn_writer(
                         gate,
                         written,
                     } => {
-                        let result =
-                            write_line(&mut stdin, &line, gate.as_ref()).map_err(|error| {
-                                closed.store(true, Ordering::Release);
-                                if let Ok(group) = i32::try_from(pid) {
-                                    // SAFETY: the provider is spawned as leader of its own process group.
-                                    unsafe { libc::kill(-group, libc::SIGKILL) };
-                                }
-                                error.to_string()
-                            });
+                        let result = stdin.write_line(&line, gate.as_ref()).map_err(|error| {
+                            closed.store(true, Ordering::Release);
+                            if let Ok(group) = i32::try_from(pid) {
+                                // SAFETY: the provider is spawned as leader of its own process group.
+                                unsafe { libc::kill(-group, libc::SIGKILL) };
+                            }
+                            error.to_string()
+                        });
                         if let Some(written) = written {
                             let _ = written.send(result);
                         }

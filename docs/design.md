@@ -465,8 +465,11 @@ A Request withdrawn while its answer is on the way is kept only for that
 answer's outcome: it is no longer listed and blocks nothing. An answer goes
 only to the process of the generation whose execution opened the Request. The
 last check that the Request still waits for the answer and the hand-off to
-that process's writer are one step, so a withdrawal, cancel, or restart
-either stops the answer before any byte leaves or finds it handed over.
+that process's writer are one step. The writer withholds the answer if a
+withdrawal, cancel, or restart stops the Request from waiting before the
+answer's first byte enters the provider's stdin, even while a full pipe holds
+it back; once a byte is in, it writes the rest, so the provider never reads a
+torn line.
 Cancel, stop, and restart reply `cancelled` only to the ACP permissions of the
 execution or generation they end that have no answer handed over, so no
 permission is replied to twice.

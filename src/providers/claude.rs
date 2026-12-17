@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::messages::{Decider, Decision, MessageBody, one_line};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::provider::CommandSpec;
-use crate::providers::{Written, write_line};
+use crate::providers::{ProviderStdin, Written};
 use crate::reaper::{Reaper, Registration};
 use crate::requests::{DeliveryGate, ProviderRequest, RequestDraft, RequestKind};
 use crate::state::{ExecLease, GenLease, SessionKey, State};
@@ -82,7 +82,9 @@ impl ClaudeProcess {
             .with_context(|| format!("failed to start {}", spec.program.display()))?;
         let pid = child.id();
         let registration = reaper.watch(pid)?;
-        let mut stdin = child.stdin.take().context("Claude process had no stdin")?;
+        let mut stdin =
+            ProviderStdin::new(child.stdin.take().context("Claude process had no stdin")?)
+                .context("failed to make the Claude process stdin non-blocking")?;
         let stdout = child
             .stdout
             .take()
@@ -101,7 +103,8 @@ impl ClaudeProcess {
             .name("dlgt-claude-stdin".to_owned())
             .spawn(move || {
                 for command in write_rx {
-                    let result = write_line(&mut stdin, &command.line, command.gate.as_ref())
+                    let result = stdin
+                        .write_line(&command.line, command.gate.as_ref())
                         .map_err(|_| "failed to write to the Claude process".to_owned());
                     let failed = result.is_err();
                     let _ = command.written.send(result);

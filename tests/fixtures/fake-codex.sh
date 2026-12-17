@@ -10,7 +10,10 @@
 #   queue*         ask a form, then an approval, and read nothing more until
 #                  DLGT_FAKE_QUEUE_RESUME exists; once
 #                  DLGT_FAKE_QUEUE_WITHDRAW exists, withdraw the approval and
-#                  ask again under its request ID
+#                  ask again under its request ID. Meanwhile, each time
+#                  <DLGT_FAKE_UNREAD>.ask exists, write the number of bytes
+#                  waiting unread on stdin to DLGT_FAKE_UNREAD and remove the
+#                  .ask file
 # DLGT_FAKE_HOLD_INITIALIZE=<path> answers initialize only once <path> exists.
 # Before it acknowledges turn/start number N (counted per process):
 #   DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN=N   reports that another turn completed
@@ -113,6 +116,12 @@ for turn in sys.argv[3:]:
     end = {"threadId": thread, "turn": {"id": turn, "status": "completed", "items": [item]}}
     print(json.dumps({"method": "turn/completed", "params": end}, separators=(",", ":")))
 ' "$thread" "$@"
+}
+report_unread() {
+  [ -n "${DLGT_FAKE_UNREAD:-}" ] && [ -e "$DLGT_FAKE_UNREAD.ask" ] || return 0
+  python3 -c 'import fcntl, struct, termios; print(struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))[0])' \
+    >"$DLGT_FAKE_UNREAD"
+  rm -f "$DLGT_FAKE_UNREAD.ask"
 }
 finish_empty() {
   notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"items\":[]}}"
@@ -310,7 +319,7 @@ while IFS= read -r line; do
             notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
             ask_approval "cmd-again" "rm -rf outside"
           ) &
-          while [ ! -e "$DLGT_FAKE_QUEUE_RESUME" ]; do sleep 0.02; done
+          while [ ! -e "$DLGT_FAKE_QUEUE_RESUME" ]; do report_unread; sleep 0.02; done
           ;;
         *) finish "fake:$text" ;;
       esac

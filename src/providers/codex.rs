@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 use crate::provider::codex_program;
-use crate::providers::{Written, write_line};
+use crate::providers::{ProviderStdin, Written};
 use crate::reaper::{Reaper, Registration};
 use crate::requests::DeliveryGate;
 
@@ -668,6 +668,8 @@ fn spawn_writer(
     closed: Arc<AtomicBool>,
     pid: u32,
 ) -> Result<Sender<WriteCommand>> {
+    let stdin = ProviderStdin::new(stdin)
+        .context("failed to make the Codex app-server stdin non-blocking")?;
     let (writer, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("dlgt-codex-writer".to_owned())
@@ -677,7 +679,7 @@ fn spawn_writer(
 }
 
 fn writer_loop(
-    mut stdin: impl Write,
+    mut stdin: ProviderStdin,
     receiver: Receiver<WriteCommand>,
     closed: &AtomicBool,
     pid: u32,
@@ -690,7 +692,8 @@ fn writer_loop(
                 gate,
                 written,
             } => {
-                let result = write_line(&mut stdin, &line, gate.as_ref())
+                let result = stdin
+                    .write_line(&line, gate.as_ref())
                     .map_err(|error| format!("Codex app-server connection closed: {error}"));
                 let failed = result.is_err();
                 if let Some(written) = written {
@@ -999,6 +1002,7 @@ fn transport_closed(message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::io::Read;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1012,37 +1016,13 @@ mod tests {
         thread_name_set_params, transport_closed, writer_loop,
     };
     use crate::providers::Written;
+    use crate::providers::test_pipe::{fill, pipe};
     use crate::requests::DeliveryGate;
-
-    /// An app-server stdin that takes nothing until it is released, then
-    /// keeps what it is given.
-    struct Stalled {
-        release: std::sync::mpsc::Receiver<()>,
-        taken: Arc<Mutex<Vec<u8>>>,
-    }
-
-    impl std::io::Write for Stalled {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let _ = self.release.recv();
-            if let Ok(mut taken) = self.taken.lock() {
-                taken.extend_from_slice(bytes);
-            }
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     #[test]
     fn an_answer_withdrawn_while_it_waits_behind_a_stalled_write_is_never_written() {
-        let (release, released) = std::sync::mpsc::channel();
-        let taken = Arc::new(Mutex::new(Vec::new()));
-        let stdin = Stalled {
-            release: released,
-            taken: Arc::clone(&taken),
-        };
+        let (mut reader, mut stdin) = pipe();
+        let filled = fill(&mut stdin);
         let (writer, commands) = std::sync::mpsc::channel();
         // No process has this ID, so nothing is signaled even if a write
         // fails.
@@ -1066,26 +1046,22 @@ mod tests {
         // The Request is withdrawn while its answer waits behind the large
         // write, before the app-server reads any of it.
         gate.close();
-        drop(release);
+        let mut drained = vec![0; filled];
+        assert!(reader.read_exact(&mut drained).is_ok());
 
         assert_eq!(large.recv(), Ok(Ok(Written::Sent)));
         assert_eq!(answer.recv(), Ok(Ok(Written::Withheld)));
         drop(writer);
         assert!(thread.join().is_ok());
-        assert_eq!(
-            taken.lock().map(|taken| taken.clone()).ok(),
-            Some(b"large\n".to_vec())
-        );
+        let mut rest = Vec::new();
+        assert!(reader.read_to_end(&mut rest).is_ok());
+        assert_eq!(rest, b"large\n");
     }
 
     #[test]
     fn a_steer_withdrawn_while_it_waits_behind_a_stalled_write_is_neither_written_nor_awaited() {
-        let (release, released) = std::sync::mpsc::channel();
-        let taken = Arc::new(Mutex::new(Vec::new()));
-        let stdin = Stalled {
-            release: released,
-            taken: Arc::clone(&taken),
-        };
+        let (mut reader, mut stdin) = pipe();
+        let filled = fill(&mut stdin);
         let (writer, commands) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             writer_loop(stdin, commands, &AtomicBool::new(false), u32::MAX);
@@ -1123,7 +1099,8 @@ mod tests {
         assert!(writer.send(line).is_ok());
 
         gate.close();
-        drop(release);
+        let mut drained = vec![0; filled];
+        assert!(reader.read_exact(&mut drained).is_ok());
 
         assert!(
             matches!(await_reply(&pending, steer, &written), Ok(None)),
@@ -1132,10 +1109,9 @@ mod tests {
         assert_eq!(pending.lock().map(|pending| pending.len()).ok(), Some(0));
         drop(writer);
         assert!(thread.join().is_ok());
-        assert_eq!(
-            taken.lock().map(|taken| taken.clone()).ok(),
-            Some(b"large\n".to_vec())
-        );
+        let mut rest = Vec::new();
+        assert!(reader.read_to_end(&mut rest).is_ok());
+        assert_eq!(rest, b"large\n");
     }
 
     #[test]

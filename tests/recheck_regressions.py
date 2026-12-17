@@ -16,6 +16,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "target/debug/dlgt"
+# What a provider's stdin pipe holds before a write finds no room: macOS grows
+# a pipe up to this size, and Linux makes each pipe this large.
+PIPE_CAPACITY = 65_536
 
 
 def group_stopped(pgid: int, timeout: float = 5) -> bool:
@@ -537,6 +540,192 @@ class RecheckRegressions(unittest.TestCase):
         _, read = self.answer_withdrawn_while_queued({"decision": "deny", "message": "R" * 2_097_152})
         steers = [line[:120] for line in read if '"method":"turn/steer"' in line]
         self.assertEqual(steers, [], "the withdrawn denial's reason reached Codex")
+
+    def unread_input(self, probe: Path) -> int:
+        """Ask the fake provider how many bytes wait unread on its stdin."""
+        ask = Path(f"{probe}.ask")
+        ask.touch()
+        deadline = time.monotonic() + 2
+        while ask.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("the provider never reported its unread input")
+            time.sleep(0.005)
+        return int(probe.read_text())
+
+    def fill_the_pipe(self, session: str, probe: Path, request: str, answer, rendered) -> None:
+        """Answer `request` with `answer(text)`, which the provider reads as
+        the line `rendered(text)`, its `text` sized so the line ends at the
+        last byte the provider's stdin pipe holds: the next line finds no
+        room for its first byte."""
+        h = self.harness
+        framing = len(json.dumps(rendered(""), separators=(",", ":"))) + 1
+        text = "A" * (PIPE_CAPACITY - self.unread_input(probe) - framing)
+        filled = h.rpc("session.answer", dict(answer(text), session=session, request=request), timeout=5)
+        self.assertEqual(filled.get("result", {}).get("request", {}).get("id"), request, filled)
+        self.assertEqual(self.unread_input(probe), PIPE_CAPACITY, "the answer did not exactly fill the pipe")
+
+    def answer_withdrawn_from_a_full_pipe(self, session: str, request: str, answer: dict, withdraw: Path, withdrawn) -> None:
+        """Answer `request` with `answer` while the provider's stdin pipe is
+        full, then have the provider withdraw it through `withdraw` and wait
+        for `withdrawn()`: the answer is refused while the provider still
+        reads nothing."""
+        h = self.harness
+        queued = h.pending("session.answer", dict(answer, session=session, request=request), timeout=5)
+        self.wait_answer_sending(session, request)
+        # The writer has long found no room for the answer's first byte.
+        time.sleep(0.3)
+        withdraw.touch()
+        withdrawn()
+        try:
+            answered = h.receive(queued)
+        except TimeoutError:
+            self.fail(f"the answer to {request} still waits for room in the pipe after its withdrawal")
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+
+    def codex_answer_withdrawn_from_a_full_pipe(self, answer: dict) -> list[str]:
+        """Give r2 `answer` once the answer to the form r1 left Codex's stdin
+        pipe full; Codex then withdraws r2 and asks again under its request
+        ID as r3 before it reads on. Returns the lines Codex read by the time
+        the answer to r3 ended the turn."""
+        h = self.harness
+        log, probe = h.root / "codex.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        session = h.create("codex", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        # The turn's first thread/read waits unread; the next comes only once
+        # it has gone five seconds unanswered.
+        deadline = time.monotonic() + 2
+        while self.unread_input(probe) == 0:
+            self.assertLess(time.monotonic(), deadline, "the turn's thread/read was never written")
+            time.sleep(0.01)
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "json", "json": {"name": text}},
+            lambda text: {"id": "form-queue", "result": {"action": "accept", "content": {"name": text}}},
+        )
+        self.answer_withdrawn_from_a_full_pipe(session, "r2", answer, withdraw, lambda: self.wait_listed(session, "r3"))
+        resume.touch()
+
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r3"]),
+            state,
+        )
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        return log.read_text().splitlines()
+
+    def test_an_answer_withdrawn_while_the_codex_pipe_is_full_never_answers_a_request_asked_again_under_its_id(
+        self,
+    ) -> None:
+        read = self.codex_answer_withdrawn_from_a_full_pipe({"decision": "allow"})
+        decisions = [line for line in read if '"result":{"decision"' in line]
+        self.assertEqual(len(decisions), 1, "the answer to r2 reached Codex as well as the answer to r3")
+
+    def test_a_denial_reason_withdrawn_while_the_codex_pipe_is_full_never_steers_the_turn(self) -> None:
+        read = self.codex_answer_withdrawn_from_a_full_pipe({"decision": "deny", "message": "R" * 2_097_152})
+        steers = [line[:120] for line in read if '"method":"turn/steer"' in line]
+        self.assertEqual(steers, [], "the withdrawn denial's reason reached Codex")
+
+    def test_an_answer_withdrawn_while_the_claude_pipe_is_full_never_answers_a_request_asked_again_under_its_id(
+        self,
+    ) -> None:
+        h = self.harness
+        log, probe = h.root / "responses.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_RESPONSE_LOG": str(log),
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        session = h.create("claude", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "deny", "message": text},
+            lambda text: {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "ask-fill",
+                    "response": {"behavior": "deny", "message": text},
+                },
+            },
+        )
+        self.answer_withdrawn_from_a_full_pipe(
+            session, "r2", {"decision": "allow"}, withdraw, lambda: self.wait_listed(session, "r3")
+        )
+        resume.touch()
+
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["ask-fill", "ask-shared"],
+            "the answer to r2 reached Claude as well as the answer to r3",
+        )
+
+    def test_a_permission_answer_withdrawn_while_the_acp_pipe_is_full_never_reaches_the_agent_after_its_turn(
+        self,
+    ) -> None:
+        h = self.harness
+        log, probe = h.root / "acp.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_ACP_LOG": str(log),
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "queue", extra, harness_spec=agent)["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "json", "json": {"name": text}},
+            lambda text: {"jsonrpc": "2.0", "id": "form-queue", "result": {"action": "accept", "content": {"name": text}}},
+        )
+        # The agent ends the turn, which takes r2 with it, while it reads
+        # nothing.
+        self.answer_withdrawn_from_a_full_pipe(
+            session, "r2", {"decision": "allow"}, withdraw, lambda: h.wait_state(session, "idle")
+        )
+        resume.touch()
+
+        sent = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "after"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 5
+        while (settled := h.state(session))["execution_seq"] < 2 or settled["session"]["state"] != "idle":
+            self.assertLess(time.monotonic(), deadline, settled)
+            time.sleep(0.01)
+        self.assertEqual(settled["result"]["final_text"], "said:after", settled)
+        replies = [
+            (entry["replied"], (entry.get("result") or {}).get("outcome"))
+            for entry in map(json.loads, log.read_text().splitlines())
+            if "replied" in entry
+        ]
+        self.assertNotIn(
+            ("perm-queue", {"outcome": "selected", "optionId": "allow"}),
+            replies,
+            "the answer to r2 reached the agent after its turn ended",
+        )
 
     def test_a_cancel_never_answers_a_permission_the_replaced_process_asked(self) -> None:
         self.harness.close()
