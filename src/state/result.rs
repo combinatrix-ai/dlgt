@@ -43,7 +43,9 @@ impl Ending {
 }
 
 impl FrozenResult {
-    pub(super) fn new(execution_seq: i64, running: &RunningExecution, ending: Ending) -> Self {
+    /// The result `running` becomes. What it recorded moves into the result
+    /// rather than being copied: the execution is never read again.
+    pub(super) fn new(execution_seq: i64, running: &mut RunningExecution, ending: Ending) -> Self {
         Self {
             execution_seq,
             status: ending.status,
@@ -54,7 +56,7 @@ impl FrozenResult {
             created_at_ms: running.created_at_ms,
             started_at_ms: running.started_at_ms,
             completed_at_ms: now_ms(),
-            usage: running.usage.clone(),
+            usage: running.usage.take(),
         }
     }
 

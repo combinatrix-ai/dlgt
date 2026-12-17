@@ -361,8 +361,8 @@ pub fn apply_notification(
                 execution,
                 Some(provider_turn_id),
                 turn_state,
-                final_message.as_deref(),
-                error.as_ref(),
+                final_message,
+                error,
             )?;
             // The lifecycle records the result event; a report that matched
             // no execution is recorded here, as a diagnostic.

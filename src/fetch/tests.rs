@@ -1060,7 +1060,7 @@ fn a_cut_shares_retained_results_with_the_session() {
         .unwrap_or_else(|error| panic!("failed to submit: {error}"));
     assert!(
         state
-            .complete_turn_if_matching(execution, None, Some("answer"), false)
+            .complete_turn_if_matching(execution, None, Some("answer".to_owned()), false)
             .unwrap_or_else(|error| panic!("failed to complete: {error}"))
     );
     let stored = state

@@ -108,8 +108,9 @@ impl ExecutionEntry {
     /// execution freezes once: a published result, a canceled one included,
     /// keeps what it says whatever the provider reports afterwards.
     pub(super) fn freeze(&mut self, seq: i64, ending: Ending) {
-        if let Execution::Running(running) = &self.execution {
-            self.execution = Execution::Done(Arc::new(FrozenResult::new(seq, running, ending)));
+        if let Execution::Running(running) = &mut self.execution {
+            let result = FrozenResult::new(seq, running, ending);
+            self.execution = Execution::Done(Arc::new(result));
         }
     }
 }
@@ -388,12 +389,12 @@ impl State {
         &mut self,
         lease: ExecLease,
         provider_turn_id: Option<&str>,
-        final_message: Option<&str>,
+        final_message: Option<String>,
         recovered: bool,
     ) -> Result<bool> {
         self.finish_turn(
             lease,
-            &FinishTurn {
+            FinishTurn {
                 provider_turn_id,
                 state: TurnState::Completed,
                 final_message,
@@ -408,8 +409,8 @@ impl State {
         lease: ExecLease,
         provider_turn_id: Option<&str>,
         state: TurnState,
-        final_message: Option<&str>,
-        error: Option<&Value>,
+        final_message: Option<String>,
+        error: Option<Value>,
     ) -> Result<bool> {
         self.finish_provider_turn_if_matching(
             lease,
@@ -426,13 +427,13 @@ impl State {
         lease: ExecLease,
         provider_turn_id: Option<&str>,
         state: TurnState,
-        final_message: Option<&str>,
+        final_message: Option<String>,
         recovered: bool,
-        error: Option<&Value>,
+        error: Option<Value>,
     ) -> Result<bool> {
         self.finish_turn(
             lease,
-            &FinishTurn {
+            FinishTurn {
                 provider_turn_id,
                 state,
                 final_message,
@@ -447,14 +448,14 @@ impl State {
     /// result and the lifecycle's `Finished` are accepted together or not at
     /// all. A canceled execution keeps its canceled result; the provider's
     /// report only tells the lifecycle that the provider side has settled.
-    fn finish_turn(&mut self, lease: ExecLease, finish: &FinishTurn<'_>) -> Result<bool> {
+    fn finish_turn(&mut self, lease: ExecLease, finish: FinishTurn<'_>) -> Result<bool> {
         let FinishTurn {
             provider_turn_id,
             state,
             final_message,
             recovered,
             error,
-        } = *finish;
+        } = finish;
         if !state.is_terminal() {
             fail!(
                 InvalidArgument,
@@ -490,9 +491,9 @@ impl State {
                     lease.seq,
                     Ending {
                         status: state,
-                        final_message: final_message.map(str::to_owned),
+                        final_message,
                         final_text_recovered: recovered,
-                        error: error.cloned(),
+                        error,
                     },
                 );
                 self.changed(lease.key());

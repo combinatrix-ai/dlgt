@@ -595,9 +595,9 @@ fn settle_prompt_at_exit(state: &mut State, lease: GenLease, reason: &str) {
                 execution,
                 None,
                 TurnState::Failed,
-                Some(&ended.final_text),
+                Some(ended.final_text),
                 true,
-                Some(&error),
+                Some(error),
             );
         }
     });
@@ -637,7 +637,7 @@ impl AcpPrompt {
                             }
                             ended.final_text
                         });
-                        let final_message = (!final_text.is_empty()).then_some(final_text.as_str());
+                        let final_message = (!final_text.is_empty()).then_some(final_text);
                         self.finish(state, &response, final_message);
                     },
                 )
@@ -646,7 +646,8 @@ impl AcpPrompt {
     }
 
     /// Record the prompt's outcome as the execution's result.
-    fn finish(&self, state: &mut State, response: &Result<Value>, final_message: Option<&str>) {
+    fn finish(&self, state: &mut State, response: &Result<Value>, final_message: Option<String>) {
+        let recovered = final_message.is_some();
         match response {
             Ok(response) => {
                 if let Some(usage) = response.get("usage") {
@@ -676,8 +677,8 @@ impl AcpPrompt {
                     None,
                     result,
                     final_message,
-                    final_message.is_some(),
-                    error.as_ref(),
+                    recovered,
+                    error,
                 );
             }
             Err(error) => {
@@ -690,8 +691,8 @@ impl AcpPrompt {
                     None,
                     TurnState::Failed,
                     final_message,
-                    final_message.is_some(),
-                    Some(&error),
+                    recovered,
+                    Some(error),
                 );
             }
         }
@@ -705,7 +706,9 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{check_acp_approvals, handle_acp_request, handle_acp_update};
+    use super::{
+        check_acp_approvals, handle_acp_request, handle_acp_update, settle_prompt_at_exit,
+    };
     use crate::ops::{public_session, resume_command};
     use crate::protocol::{ApprovalsMode, HarnessSpec, TurnState};
     use crate::providers::{AcpTurnState, ProviderProjection};
@@ -852,6 +855,31 @@ mod tests {
             })),
         );
         assert_eq!(turn_state(&hub), TurnState::Running);
+    }
+
+    #[test]
+    fn a_prompt_ended_by_an_exit_keeps_its_text_without_copying_it() {
+        let (hub, generation) = prompted_agy();
+        handle_acp_update(
+            &hub,
+            generation,
+            &agy_update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "ALPHA-731"},
+            })),
+        );
+        let text_at = hub.with(|state| match state.projection(generation) {
+            Some(ProviderProjection::Acp(turn)) => Some(turn.final_text.as_ptr()),
+            _ => None,
+        });
+
+        hub.with(|state| settle_prompt_at_exit(state, generation, "agent exited"));
+
+        let result = hub
+            .with(|state| state.get_turn("turn_1").and_then(ExecView::result).cloned())
+            .unwrap_or_else(|| panic!("turn_1 has no result"));
+        assert_eq!(result.final_message(), Some("ALPHA-731"));
+        assert_eq!(result.final_message().map(str::as_ptr), text_at);
     }
 
     #[test]

@@ -586,7 +586,7 @@ mod tests {
                 .complete_turn_if_matching(
                     store.exec("turn_private"),
                     Some("provider_private"),
-                    Some("done"),
+                    Some("done".to_owned()),
                     false,
                 )
                 .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))

@@ -81,7 +81,12 @@ fn complete(store: &mut State, key: SessionKey, turn_id: &str) {
     assert!(store.mark_turn_started(store.exec(turn_id), Some(turn_id)));
     assert!(
         store
-            .complete_turn_if_matching(store.exec(turn_id), Some(turn_id), Some("done"), false)
+            .complete_turn_if_matching(
+                store.exec(turn_id),
+                Some(turn_id),
+                Some("done".to_owned()),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete {turn_id}: {error}"))
     );
 }
@@ -147,7 +152,7 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
             .complete_turn_if_matching(
                 store.exec("turn_1"),
                 Some("provider-1"),
-                Some("done"),
+                Some("done".to_owned()),
                 false
             )
             .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
@@ -334,7 +339,7 @@ fn a_running_execution_never_hides_the_previous_result() {
             .complete_turn_if_matching(
                 store.exec("turn_1"),
                 Some("p1"),
-                Some("first-answer"),
+                Some("first-answer".to_owned()),
                 false
             )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
@@ -485,7 +490,7 @@ fn retained_events_survive_result_eviction_and_rekey_unchanged() {
             .complete_turn_if_matching(
                 store.exec("turn_1"),
                 Some("provider-turn"),
-                Some("done"),
+                Some("done".to_owned()),
                 false
             )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
@@ -784,7 +789,12 @@ fn a_terminal_result_ignores_every_late_report() {
         ),
     );
     let completed = store
-        .complete_turn_if_matching(store.exec("turn_1"), None, Some("late answer"), false)
+        .complete_turn_if_matching(
+            store.exec("turn_1"),
+            None,
+            Some("late answer".to_owned()),
+            false,
+        )
         .unwrap_or_else(|error| panic!("late completion was refused: {error}"));
     assert!(!completed, "a late completion replaced the canceled result");
     store.exited(generation, "late exit");
@@ -815,7 +825,7 @@ fn complete_with(store: &mut State, key: SessionKey, id: &str, body: &str) {
         .insert_turn(id, key)
         .unwrap_or_else(|error| panic!("failed to submit {id}: {error}"));
     let completed = store
-        .complete_turn_if_matching(execution, None, Some(body), false)
+        .complete_turn_if_matching(execution, None, Some(body.to_owned()), false)
         .unwrap_or_else(|error| panic!("failed to complete {id}: {error}"));
     assert!(completed, "{id} did not complete");
 }
@@ -974,6 +984,52 @@ fn readers_share_the_stored_result_instead_of_copying_its_body() {
 }
 
 #[test]
+fn a_result_takes_the_body_error_and_usage_it_ends_with_instead_of_copying_them() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    let completed = store
+        .insert_turn("turn_1", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+    let usage = json!({"model": "model-with-a-name", "input_tokens": 10});
+    let usage_at = usage["model"].as_str().map(str::as_ptr);
+    store.set_turn_usage(completed, usage);
+    let body = "x".repeat(1024 * 1024);
+    let body_at = body.as_ptr();
+    assert!(
+        store
+            .complete_turn_if_matching(completed, None, Some(body), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
+    );
+    let failed = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    let error = json!({"code": "provider_error", "message": "the provider failed"});
+    let error_at = error["message"].as_str().map(str::as_ptr);
+    assert!(
+        store
+            .finish_turn_if_matching(failed, None, TurnState::Failed, None, Some(error))
+            .unwrap_or_else(|error| panic!("failed to fail turn_2: {error}"))
+    );
+
+    let result = result_of(&store, "turn_1");
+    assert_eq!(result.final_message().map(str::as_ptr), Some(body_at));
+    assert_eq!(
+        result
+            .usage()
+            .and_then(|usage| usage["model"].as_str())
+            .map(str::as_ptr),
+        usage_at
+    );
+    assert_eq!(
+        result_of(&store, "turn_2")
+            .error()
+            .and_then(|error| error["message"].as_str())
+            .map(str::as_ptr),
+        error_at
+    );
+}
+
+#[test]
 fn a_replaced_generation_reaches_nothing_its_successor_owns() {
     let mut store = State::default();
     let key = insert(&mut store, "claude:s1", "@s1");
@@ -1080,7 +1136,12 @@ fn reports_for_a_finished_execution_never_reach_the_next_one() {
     );
     assert!(
         store
-            .complete_turn_if_matching(second, Some("provider-2"), Some("second answer"), false)
+            .complete_turn_if_matching(
+                second,
+                Some("provider-2"),
+                Some("second answer".to_owned()),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete turn_2: {error}"))
     );
     let result = result_of(&store, "turn_2");
@@ -1120,7 +1181,7 @@ fn a_steer_settles_only_for_the_execution_it_was_written_to() {
     assert!(store.begin_steer_attempt(first, "steer-1", "also check b"));
     assert!(
         store
-            .complete_turn_if_matching(first, None, Some("done"), false)
+            .complete_turn_if_matching(first, None, Some("done".to_owned()), false)
             .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
     );
     let second = store
@@ -1149,7 +1210,7 @@ fn an_answer_attempt_belongs_to_the_execution_that_opened_its_request() {
     // The execution finishes while the answer is still being sent.
     assert!(
         store
-            .complete_turn_if_matching(first, None, Some("done"), false)
+            .complete_turn_if_matching(first, None, Some("done".to_owned()), false)
             .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
     );
     let second = store
@@ -1277,7 +1338,7 @@ fn stop_must_match_a_running_provider_turn() {
             .complete_turn_if_matching(
                 store.exec("turn_1"),
                 Some("provider-2"),
-                Some("wrong"),
+                Some("wrong".to_owned()),
                 false
             )
             .unwrap_or_else(|error| panic!("failed to reject stop: {error}"))
@@ -1287,7 +1348,7 @@ fn stop_must_match_a_running_provider_turn() {
             .complete_turn_if_matching(
                 store.exec("turn_1"),
                 Some("provider-1"),
-                Some("done"),
+                Some("done".to_owned()),
                 false
             )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
@@ -1317,7 +1378,7 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
     assert!(store.mark_turn_started(store.exec("turn_1"), None));
     assert!(
         store
-            .complete_turn_if_matching(store.exec("turn_1"), None, Some("done"), false)
+            .complete_turn_if_matching(store.exec("turn_1"), None, Some("done".to_owned()), false)
             .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
     );
     store

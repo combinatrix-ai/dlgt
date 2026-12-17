@@ -234,9 +234,9 @@ struct SteerAttempt {
 struct FinishTurn<'a> {
     provider_turn_id: Option<&'a str>,
     state: TurnState,
-    final_message: Option<&'a str>,
+    final_message: Option<String>,
     recovered: bool,
-    error: Option<&'a Value>,
+    error: Option<Value>,
 }
 
 pub struct NewSession<'a> {

@@ -629,10 +629,13 @@ impl ClaudeTurns {
             state.set_turn_usage(execution, usage);
         }
         state.raise_denied_requests(execution, self.denials);
-        let text = self.result_texts.join("\n\n");
+        let text = match <[String; 1]>::try_from(std::mem::take(&mut self.result_texts)) {
+            Ok([text]) => text,
+            Err(texts) => texts.join("\n\n"),
+        };
         let recovered = text.is_empty() && self.last_assistant.is_some();
         let text = if recovered {
-            self.last_assistant.clone().unwrap_or_default()
+            self.last_assistant.take().unwrap_or_default()
         } else {
             text
         };
@@ -647,12 +650,12 @@ impl ClaudeTurns {
                 execution,
                 None,
                 TurnState::Failed,
-                Some(&text),
-                Some(&error),
+                Some(text),
+                Some(error),
             )?)
             .then_some("provider.failure_unmatched")
         } else {
-            (!state.complete_turn_if_matching(execution, None, Some(&text), recovered)?)
+            (!state.complete_turn_if_matching(execution, None, Some(text), recovered)?)
                 .then_some("provider.stop_unmatched")
         };
         if let Some(kind) = unmatched {
@@ -1446,6 +1449,33 @@ mod tests {
         assert_eq!(result.status(), TurnState::Completed);
         assert_eq!(result.final_message(), Some("the streamed answer"));
         assert!(result.final_text_recovered());
+    }
+
+    #[test]
+    fn a_settled_result_takes_the_text_claude_reported_instead_of_copying_it() {
+        let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
+        apply(&mut store, &mut turns, &replay("u-prompt"));
+        apply(&mut store, &mut turns, &assistant("the streamed answer"));
+        let streamed_at = turns.last_assistant.as_deref().map(str::as_ptr);
+        apply(&mut store, &mut turns, &result(""));
+        assert_eq!(
+            turn_result(&store).final_message().map(str::as_ptr),
+            streamed_at
+        );
+
+        let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
+        apply(&mut store, &mut turns, &replay("u-prompt"));
+        queue_steer(&mut store, &mut turns, "u-steer", "more");
+        apply(&mut store, &mut turns, &result("the reported answer"));
+        let reported_at = turns.result_texts.first().map(|text| text.as_ptr());
+        assert!(
+            reported_at.is_some(),
+            "the unread steer did not hold the result"
+        );
+        apply(&mut store, &mut turns, &lifecycle("u-steer", "cancelled"));
+        let result = turn_result(&store);
+        assert_eq!(result.final_message(), Some("the reported answer"));
+        assert_eq!(result.final_message().map(str::as_ptr), reported_at);
     }
 
     #[test]
