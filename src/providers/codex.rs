@@ -748,19 +748,6 @@ fn terminal_reconciliation_ready(pending_status: &mut Option<String>, turn: &Val
     false
 }
 
-pub(crate) fn final_agent_message_text(turn: &Value) -> Option<&str> {
-    turn.get("items")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .rev()
-                .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
-        })
-        .and_then(|item| item.get("text"))
-        .and_then(Value::as_str)
-}
-
 fn started_turn_id(response: &Value) -> Option<&str> {
     response.pointer("/turn/id").and_then(Value::as_str)
 }

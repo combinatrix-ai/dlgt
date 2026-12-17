@@ -353,7 +353,7 @@ mod tests {
         }
 
         let refused = Daemon::accept_with_cursor(&mut store, key, |state| {
-            state.submit_turn(replaced, "turn_stale", false)
+            state.submit_turn(replaced, "turn_stale", None)
         })
         .err()
         .unwrap_or_else(|| panic!("the replaced generation accepted a prompt"));

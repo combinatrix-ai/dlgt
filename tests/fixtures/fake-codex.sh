@@ -1,8 +1,15 @@
 #!/bin/sh
 # A stand-in for `codex app-server` speaking JSON-RPC lines on stdio, driven
 # by prompt keywords:
-#   hold*   stay busy until interrupted or steered
-#   ask*    request approval for a command, then report the decision
+#   hold*          stay busy until interrupted or steered
+#   ask*           request approval for a command, then report the decision
+#   review-deny*   report that the provider's reviewer denied an action, then
+#                  finish
+#   unsolicited*   finish, then start a turn nobody submitted and hold it
+#                  until interrupted
+# Before it acknowledges turn/start number N (counted per process):
+#   DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN=N   reports that another turn completed
+#   DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN=N    reports the whole turn N
 
 if [ -n "${DLGT_FAKE_PID_LOG:-}" ]; then
   printf '%s\n' "$$" >>"$DLGT_FAKE_PID_LOG"
@@ -95,6 +102,15 @@ while IFS= read -r line; do
         printf '{"id":%s,"error":{"code":-32603,"message":"start refused"}}\n' "$id"
         continue
       fi
+      if [ "$turns" = "${DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN:-}" ]; then
+        notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-foreign\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"msg-foreign\",\"text\":\"WRONG-RESULT\"}]}}"
+      fi
+      if [ "$turns" = "${DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN:-}" ]; then
+        notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
+        finish "fake:$text"
+        reply "{\"turn\":{\"id\":\"$turn\"}}"
+        continue
+      fi
       reply "{\"turn\":{\"id\":\"$turn\"}}"
       notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
       case "$text" in
@@ -115,6 +131,17 @@ while IFS= read -r line; do
           exit 1
           ;;
         empty*) finish_empty ;;
+        review-deny*)
+          notify item/autoApprovalReview/completed "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"reviewId\":\"review-$turns\",\"review\":{\"status\":\"denied\",\"riskLevel\":\"high\",\"rationale\":\"fake review\"},\"action\":{\"type\":\"command\",\"command\":\"rm -rf outside\"}}"
+          finish "fake:$text"
+          ;;
+        unsolicited*)
+          finish "fake:$text"
+          turns=$((turns + 1))
+          turn=turn-$turns
+          notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
+          holding=1
+          ;;
         form*)
           asking=1
           notify item/started "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"item\":{\"type\":\"mcpElicitation\",\"id\":\"form-$turns\"}}"

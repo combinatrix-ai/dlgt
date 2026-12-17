@@ -725,6 +725,73 @@ class RecheckRegressions(unittest.TestCase):
         followup = h.rpc("session.send", {"session": session, "request_id": "after-order", "prompt": "next"})
         self.assertIn("result", followup, followup)
 
+    def test_another_turns_completion_before_the_start_response_never_ends_the_execution(self) -> None:
+        h = self.harness
+        extra = {"DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN": "2"}
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "foreign", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        history = self.history_of(session)
+        results = [
+            (result.get("execution_seq"), result.get("status"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(results, [(1, "completed"), (2, "completed")], history)
+        self.assertNotIn("WRONG-RESULT", json.dumps(history))
+
+    def test_a_turn_reported_before_its_start_response_settles_once_the_response_binds_it(self) -> None:
+        h = self.harness
+        extra = {"DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2"}
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        said = [
+            (message.get("execution_seq"), message.get("text"))
+            for bucket in self.history_of(session)["sessions"]
+            for message in bucket.get("messages", [])
+            if message.get("kind") == "assistant"
+        ]
+        self.assertEqual(said, [(1, "fake:first"), (2, "fake:second")])
+
+    def test_a_turn_codex_starts_on_its_own_can_be_canceled(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        session = h.create("codex", "unsolicited", {"DLGT_FAKE_CODEX_LOG": str(log)})["result"]["session"]["id"]
+        deadline = time.monotonic() + 5
+        latest = {}
+        while time.monotonic() < deadline:
+            latest = h.state(session)
+            if (latest["session"]["state"], latest["execution_seq"]) == ("busy", 2):
+                break
+            time.sleep(0.01)
+        self.assertEqual((latest["session"]["state"], latest["execution_seq"]), ("busy", 2), latest)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (2, "canceled"),
+            canceled,
+        )
+        interrupts = [line for line in log.read_text().splitlines() if '"method":"turn/interrupt"' in line]
+        self.assertEqual(len(interrupts), 1, interrupts)
+        self.assertIn('"turnId":"turn-2"', interrupts[0])
+        h.wait_state(session, "idle")
+
     def test_a_send_racing_restart_never_strands_the_replacement(self) -> None:
         for harness in ("claude", "codex"):
             self.harness.close()
@@ -1228,7 +1295,7 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(state["session"]["state"], "busy", state)
         self.assertNotIn("OLD_PROCESS_RESULT", json.dumps(state), state)
 
-    def resume_stopped(self, harness: str, extra: dict) -> tuple[str, dict]:
+    def resume_stopped(self, harness: str, extra: dict, prompt: str = "again") -> tuple[str, dict]:
         """Stop a Session after one execution, then resume it with `extra` set for the provider."""
         h = self.harness
         session = h.create(harness, "first")["result"]["session"]["id"]
@@ -1241,7 +1308,7 @@ class RecheckRegressions(unittest.TestCase):
                 "session": session,
                 "resume": True,
                 "request_id": f"resume-{harness}",
-                "prompt": "again",
+                "prompt": prompt,
                 "cwd": str(h.root),
                 "environment": h.provider_env(extra),
             },
@@ -1278,6 +1345,31 @@ class RecheckRegressions(unittest.TestCase):
         )
         continued = h.state(session)
         self.assertEqual((continued["session"]["state"], continued["execution_seq"]), ("failed", 2), continued)
+
+    def history_of(self, session: str) -> dict:
+        return self.harness.rpc("session.fetch", {"session": session, "from_start": True, "messages": 64})["result"]
+
+    def test_a_resumed_codex_reusing_a_turn_id_reports_to_its_own_execution(self) -> None:
+        h = self.harness
+        # The resumed process numbers its turns from turn-1 again.
+        session, resumed = self.resume_stopped("codex", {}, prompt="review-deny again")
+        self.assertIn("result", resumed, resumed)
+        final = h.wait_state(session, "idle")["result"]
+        self.assertEqual((final["execution_seq"], final["final_text"]), (2, "fake:review-deny again"), final)
+        history = self.history_of(session)
+        said = [
+            (message.get("kind"), message.get("execution_seq"))
+            for bucket in history["sessions"]
+            for message in bucket.get("messages", [])
+            if message.get("kind") in ("assistant", "approval")
+        ]
+        self.assertEqual(said, [("assistant", 1), ("approval", 2), ("assistant", 2)], history)
+        denied = [
+            (result.get("execution_seq"), result.get("denied_requests"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(denied, [(1, 0), (2, 1)], history)
 
     def test_an_error_never_reports_a_launch_id_as_the_session_id(self) -> None:
         h = self.harness

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-pub(crate) use codex_events::CodexItems;
+pub(crate) use codex_events::CodexTurns;
 
 use crate::lifecycle::Phase;
 use crate::messages::MessageBody;
@@ -41,7 +41,7 @@ pub(crate) enum AgentRuntime {
 /// What dlgt carries from one provider event to the next for a generation:
 /// the parts of its stream that a single event cannot say on its own.
 pub(crate) enum ProviderProjection {
-    Codex(CodexItems),
+    Codex(CodexTurns),
     Claude(ClaudeTurns),
     Acp(AcpTurnState),
 }
@@ -50,15 +50,15 @@ impl ProviderProjection {
     /// An empty projection for a provider that has not emitted anything.
     pub(crate) fn new(agent: &Agent) -> Self {
         match agent {
-            Agent::Codex => Self::Codex(CodexItems::default()),
+            Agent::Codex => Self::Codex(CodexTurns::default()),
             Agent::Claude => Self::Claude(ClaudeTurns::default()),
             Agent::Acp(_) => Self::Acp(AcpTurnState::default()),
         }
     }
 
-    pub(crate) fn as_codex_mut(&mut self) -> Option<&mut CodexItems> {
+    pub(crate) fn as_codex_mut(&mut self) -> Option<&mut CodexTurns> {
         match self {
-            Self::Codex(items) => Some(items),
+            Self::Codex(turns) => Some(turns),
             _ => None,
         }
     }

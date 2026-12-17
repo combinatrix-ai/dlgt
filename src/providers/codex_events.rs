@@ -11,20 +11,41 @@ use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{SessionRecord, SessionState, TurnState};
 use crate::providers::ProviderProjection;
 use crate::providers::claude::{brief, input_summary};
-use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::{ExecLease, ExecView, GenLease, Hub, SessionKey, State};
+use crate::state::{ExecLease, GenLease, Hub, SessionKey, State};
 
-/// What dlgt remembers about thread items, so a later approval request or
-/// completion can say which tool it is about.
+/// What dlgt carries from one notification of a Codex generation to the
+/// next.
+///
+/// Codex names turns per process: the new process of a resumed thread counts
+/// its turns from the start again, so a turn ID names an execution only
+/// within the generation whose process handed it out.
 #[derive(Debug, Default)]
-pub struct CodexItems {
-    summaries: HashMap<String, (String, String)>,
+pub struct CodexTurns {
+    /// Each provider turn this generation bound, and its execution.
+    bound: HashMap<String, ExecLease>,
+    /// Notifications that name a turn not bound yet, held while the active
+    /// execution waits for the `turn/start` response naming its own turn.
+    early: Vec<Value>,
+    /// What each started item is, by execution and item ID, so a later
+    /// approval request can say which tool it is about.
+    items: HashMap<i64, HashMap<String, (String, String)>>,
 }
 
-impl CodexItems {
-    /// The message one item notification stands for, if any.
-    fn message(&mut self, completed: bool, item: &Value) -> Option<MessageBody> {
+impl CodexTurns {
+    /// Bind `provider_turn_id` to `execution`. Executions whose results
+    /// retention dropped no longer need their bindings, and items of earlier
+    /// executions no longer get approval requests.
+    fn bind(&mut self, state: &State, provider_turn_id: &str, execution: ExecLease) {
+        self.bound
+            .retain(|_, bound| state.execution_of(*bound).is_some());
+        self.items.retain(|&seq, _| seq >= execution.seq());
+        self.bound.insert(provider_turn_id.to_owned(), execution);
+    }
+
+    /// The message one item notification of the execution `seq` stands for,
+    /// if any.
+    fn message(&mut self, seq: Option<i64>, completed: bool, item: &Value) -> Option<MessageBody> {
         let text = |name: &str| item.get(name).and_then(Value::as_str);
         let id = text("id")?;
         let kind = text("type")?;
@@ -70,11 +91,17 @@ impl CodexItems {
             _ => return None,
         };
         if !completed {
-            self.summaries
-                .insert(id.to_owned(), (tool.clone(), summary.clone()));
+            if let Some(seq) = seq {
+                self.items
+                    .entry(seq)
+                    .or_default()
+                    .insert(id.to_owned(), (tool.clone(), summary.clone()));
+            }
             return Some(MessageBody::tool_call(&tool, &summary));
         }
-        self.summaries.remove(id);
+        if let Some(items) = seq.and_then(|seq| self.items.get_mut(&seq)) {
+            items.remove(id);
+        }
         let status = text("status").unwrap_or("completed");
         let exit_code = item.get("exitCode").and_then(Value::as_i64);
         let ok = !matches!(status, "failed" | "declined")
@@ -92,10 +119,11 @@ impl CodexItems {
         Some(MessageBody::tool_result(&tool, ok, &outcome))
     }
 
-    /// What dlgt remembers about the thread item a server request is about.
-    fn item_of(&self, request: &Value) -> Option<(String, String)> {
+    /// What dlgt remembers about the item of `execution` a server request is
+    /// about.
+    fn item_of(&self, execution: ExecLease, request: &Value) -> Option<(String, String)> {
         let id = request.pointer("/params/itemId").and_then(Value::as_str)?;
-        self.summaries.get(id).cloned()
+        self.items.get(&execution.seq())?.get(id).cloned()
     }
 
     /// The Request one server request stands for. `item` is what dlgt
@@ -256,13 +284,84 @@ fn notice(state: &mut State, key: SessionKey, text: Option<&Value>) {
     }
 }
 
-/// Apply one Codex app-server notification to the Session.
-#[allow(clippy::too_many_lines)]
+/// Apply one Codex app-server notification to the Session. One that names a
+/// turn this generation has not bound waits while the active execution waits
+/// for its `turn/start` response: it may be that execution's own turn.
 pub fn apply_notification(
     state: &mut State,
     lease: GenLease,
-    items: &mut CodexItems,
+    turns: &mut CodexTurns,
+    message: Value,
+) -> Result<()> {
+    let session = state
+        .session(lease.key())
+        .context("session disappeared while handling Codex notification")?;
+    state.touch_provider(lease.key());
+    if names_unbound_turn(&session, turns, &message)? && awaits_turn_start(state, lease) {
+        turns.early.push(message);
+        return Ok(());
+    }
+    apply_to_bound(state, lease, turns, &session, message)
+}
+
+/// Bind the turn Codex named in its `turn/start` response to `execution`,
+/// which submitted it, then apply the notifications held while it waited:
+/// those that name that turn reach `execution`, and any other is handled as
+/// one that arrives now.
+pub fn bind_turn(
+    state: &mut State,
+    turns: &mut CodexTurns,
+    execution: ExecLease,
+    provider_turn_id: &str,
+) -> Result<()> {
+    if state.mark_turn_started(execution, Some(provider_turn_id)) {
+        turns.bind(state, provider_turn_id, execution);
+    }
+    let lease = execution.gen_lease();
+    let mut applied = Ok(());
+    for message in std::mem::take(&mut turns.early) {
+        applied = applied.and(apply_notification(state, lease, turns, message));
+    }
+    applied
+}
+
+/// Whether a notification of this Session's thread names a turn this
+/// generation has not bound.
+fn names_unbound_turn(
+    session: &SessionRecord,
+    turns: &CodexTurns,
     message: &Value,
+) -> Result<bool> {
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let turn = match message.get("method").and_then(Value::as_str) {
+        Some("turn/started" | "turn/completed") => params.pointer("/turn/id"),
+        Some("item/started" | "item/completed" | "item/autoApprovalReview/completed" | "error") => {
+            params.get("turnId")
+        }
+        _ => None,
+    };
+    match turn.and_then(Value::as_str) {
+        Some(turn) if !turns.bound.contains_key(turn) => codex_thread_matches(session, params),
+        _ => Ok(false),
+    }
+}
+
+/// Whether the active execution of the generation `lease` names is waiting
+/// for the `turn/start` response that names its turn.
+fn awaits_turn_start(state: &State, lease: GenLease) -> bool {
+    state
+        .active_execution(lease)
+        .and_then(|execution| state.execution_of(execution))
+        .is_some_and(|execution| execution.provider_turn_id().is_none())
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_to_bound(
+    state: &mut State,
+    lease: GenLease,
+    turns: &mut CodexTurns,
+    session: &SessionRecord,
+    mut message: Value,
 ) -> Result<()> {
     let key = lease.key();
     let method = message
@@ -270,10 +369,6 @@ pub fn apply_notification(
         .and_then(Value::as_str)
         .context("Codex notification has no method")?;
     let params = message.get("params").unwrap_or(&Value::Null);
-    let session = state
-        .session(key)
-        .context("session disappeared while handling Codex notification")?;
-    state.touch_provider(key);
     match method {
         "thread/started" => {
             let _thread_id = params
@@ -283,39 +378,36 @@ pub fn apply_notification(
             state.record_event(Some(key), None, "provider.thread_started");
         }
         "turn/started" => {
-            if !codex_thread_matches(&session, params)? {
+            if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
             let provider_turn_id = params
                 .pointer("/turn/id")
                 .and_then(Value::as_str)
                 .context("Codex turn/started had no turn id")?;
-            if let Some(execution) = state.active_execution(lease) {
-                // An execution dlgt submitted takes its provider turn ID from
-                // the turn/start response only. A notification naming another
-                // turn must not bind to it.
-                let bound = state
-                    .execution_of(execution)
-                    .and_then(ExecView::provider_turn_id);
-                if bound == Some(provider_turn_id) {
-                    state.mark_turn_started(execution, None);
-                } else {
-                    state.record_execution_event(execution, "provider.turn_started_unmatched");
-                }
-                return Ok(());
+            if let Some(&execution) = turns.bound.get(provider_turn_id) {
+                state.mark_turn_started(execution, None);
+            } else if let Some(execution) = state.active_execution(lease) {
+                // Another turn started while this execution runs its own.
+                state.record_execution_event(execution, "provider.turn_started_unmatched");
+            } else {
+                // Codex started a turn dlgt did not submit: it becomes a new
+                // execution, bound to that turn, so its result stays
+                // observable and a cancel can interrupt it.
+                let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+                let execution = state.submit_turn(lease, &turn_id, Some(provider_turn_id))?;
+                turns.bind(state, provider_turn_id, execution);
             }
-            // Codex started a turn dlgt did not submit: it becomes a new
-            // execution so its result stays observable.
-            let turn_id = format!("turn_{}", Uuid::new_v4().simple());
-            let execution = state.submit_turn(lease, &turn_id, true)?;
-            state.mark_turn_started(execution, Some(provider_turn_id));
         }
         "error" => {
-            if !codex_thread_matches(&session, params)? {
+            if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
-            let provider_turn_id = params.get("turnId").and_then(Value::as_str);
-            let turn_id = local_execution_for_provider(state, lease, provider_turn_id)
+            let execution = match params.get("turnId").and_then(Value::as_str) {
+                Some(provider_turn_id) => turns.bound.get(provider_turn_id).copied(),
+                None => state.active_execution(lease),
+            };
+            let turn_id = execution
                 .and_then(|execution| state.execution_of(execution))
                 .map(|execution| execution.turn_id().to_owned());
             let will_retry = params
@@ -331,7 +423,7 @@ pub fn apply_notification(
             }
         }
         "turn/completed" => {
-            if !codex_thread_matches(&session, params)? {
+            if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
             let provider_turn_id = params
@@ -348,18 +440,19 @@ pub fn apply_notification(
                 "interrupted" => TurnState::Interrupted,
                 _ => bail!("invalid Codex terminal turn status {status:?}"),
             };
-            let Some(execution) =
-                local_execution_for_provider(state, lease, Some(provider_turn_id))
-            else {
+            let Some(&execution) = turns.bound.get(provider_turn_id) else {
                 state.record_event(Some(key), None, "provider.completion_unmatched");
                 return Ok(());
             };
-            let final_message = codex_final_message(params);
+            let provider_turn_id = provider_turn_id.to_owned();
             let error = (turn_state != TurnState::Completed)
                 .then(|| sanitize_codex_error(params.pointer("/turn/error")));
+            let final_message = message
+                .pointer_mut("/params/turn")
+                .and_then(take_final_message);
             let completed = state.finish_turn_if_matching(
                 execution,
-                Some(provider_turn_id),
+                Some(&provider_turn_id),
                 turn_state,
                 final_message,
                 error,
@@ -367,7 +460,7 @@ pub fn apply_notification(
             // The lifecycle records the result event; a report that matched
             // no execution is recorded here, as a diagnostic.
             let settled = completed
-                || state.settle_canceled_turn(execution, Some(provider_turn_id))
+                || state.settle_canceled_turn(execution, Some(&provider_turn_id))
                 || state
                     .execution_of(execution)
                     .is_some_and(|execution| execution.state() == TurnState::Canceled);
@@ -376,23 +469,26 @@ pub fn apply_notification(
             }
         }
         "item/started" | "item/completed" => {
-            if codex_thread_matches(&session, params)?
-                && let Some(item) = params.get("item")
-                && let Some(body) = items.message(method == "item/completed", item)
-            {
-                match owning_execution(state, lease, params) {
-                    Owner::Session => {
-                        state.append_message(key, body);
-                    }
-                    Owner::Execution(seq) => {
-                        state.append_execution_message(key, Some(seq), body);
-                    }
-                    Owner::Unbound => {}
-                }
+            if !codex_thread_matches(session, params)? {
+                return Ok(());
+            }
+            let Some(item) = params.get("item") else {
+                return Ok(());
+            };
+            // The item's execution is settled before anything is recorded
+            // about the item, so an item of one execution never stands in
+            // for another's.
+            let seq = match owner(turns, params) {
+                Owner::Session => state.active_execution(lease).map(ExecLease::seq),
+                Owner::Execution(execution) => Some(execution.seq()),
+                Owner::Unbound => return Ok(()),
+            };
+            if let Some(body) = turns.message(seq, method == "item/completed", item) {
+                state.append_execution_message(key, seq, body);
             }
         }
         "item/autoApprovalReview/completed" => {
-            if !codex_thread_matches(&session, params)? {
+            if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
             let decision = match params.pointer("/review/status").and_then(Value::as_str) {
@@ -402,9 +498,9 @@ pub fn apply_notification(
                 Some("aborted") => Decision::Aborted,
                 _ => return Ok(()),
             };
-            let execution = match owning_execution(state, lease, params) {
+            let execution = match owner(turns, params) {
                 Owner::Session => None,
-                Owner::Execution(seq) => Some(seq),
+                Owner::Execution(execution) => Some(execution.seq()),
                 Owner::Unbound => return Ok(()),
             };
             let action = params.get("action").unwrap_or(&Value::Null);
@@ -481,18 +577,22 @@ fn open_measured_server_request(
     let params = message.get("params").unwrap_or(&Value::Null);
     let found = hub.with(|state| {
         state
-            .with_projection(lease, ProviderProjection::as_codex_mut, |state, items| {
+            .with_projection(lease, ProviderProjection::as_codex_mut, |state, turns| {
                 state.touch_provider(key);
                 let session = state.session(key)?;
                 let execution = server_request_execution(state, lease, &session, params)?;
-                Some((session.cwd.clone(), items.item_of(params), execution))
+                Some((
+                    session.cwd.clone(),
+                    turns.item_of(execution, params),
+                    execution,
+                ))
             })
             .flatten()
     });
     let Some((cwd, item, execution)) = found else {
         return false;
     };
-    let Some(draft) = CodexItems::request(&cwd, item.as_ref(), params) else {
+    let Some(draft) = CodexTurns::request(&cwd, item.as_ref(), params) else {
         return false;
     };
     let fits = fits(&draft);
@@ -554,48 +654,38 @@ fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool>
         .is_some_and(|provider_id| provider_id == thread_id))
 }
 
-/// The execution a notification belongs to, by its `turnId`: the execution
-/// bound to that provider turn, the active one while its turn ID is still
-/// unknown, or none when it names a turn dlgt has not bound. `Some(None)`
-/// means the notification carries no turn and belongs to the Session.
-fn owning_execution(state: &State, lease: GenLease, params: &Value) -> Owner {
-    let Some(provider_turn_id) = params.get("turnId").and_then(Value::as_str) else {
-        return Owner::Session;
-    };
-    if let Some(execution) = state.execution_for_provider_turn(lease.key(), provider_turn_id) {
-        return Owner::Execution(execution);
-    }
-    state
-        .active_execution(lease)
-        .and_then(|execution| state.execution_of(execution))
-        .filter(|active| active.provider_turn_id().is_none())
-        .map_or(Owner::Unbound, |active| Owner::Execution(active.seq()))
-}
-
+/// Who a notification belongs to, by the turn it names.
 enum Owner {
+    /// It names no turn: the Session, and whichever execution runs now.
     Session,
-    Execution(i64),
+    /// It names a turn this generation bound to an execution.
+    Execution(ExecLease),
+    /// It names a turn no execution of this generation runs.
     Unbound,
 }
 
-/// The active execution of the generation `lease` names, unless it is bound
-/// to a provider turn other than `provider_turn_id`.
-fn local_execution_for_provider(
-    state: &State,
-    lease: GenLease,
-    provider_turn_id: Option<&str>,
-) -> Option<ExecLease> {
-    let execution = state.active_execution(lease)?;
-    let bound = state.execution_of(execution)?.provider_turn_id();
-    (provider_turn_id.is_none() || bound.is_none() || bound == provider_turn_id)
-        .then_some(execution)
+fn owner(turns: &CodexTurns, params: &Value) -> Owner {
+    match params.get("turnId").and_then(Value::as_str) {
+        None => Owner::Session,
+        Some(turn) => turns
+            .bound
+            .get(turn)
+            .map_or(Owner::Unbound, |&execution| Owner::Execution(execution)),
+    }
 }
 
-fn codex_final_message(params: &Value) -> Option<String> {
-    params
-        .get("turn")
-        .and_then(final_agent_message_text)
-        .map(str::to_owned)
+/// Take the text of the turn's last agent message out of the notification.
+fn take_final_message(turn: &mut Value) -> Option<String> {
+    let item = turn
+        .get_mut("items")?
+        .as_array_mut()?
+        .iter_mut()
+        .rev()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))?;
+    match item.get_mut("text")?.take() {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
 }
 
 fn sanitize_codex_error(error: Option<&Value>) -> Value {
@@ -617,11 +707,12 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CodexItems, apply_notification, open_measured_server_request, open_server_request,
+        CodexTurns, apply_notification, bind_turn, open_measured_server_request,
+        open_server_request,
     };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::ProviderProjection;
-    use crate::state::{ExecView, GenLease, Hub, NewSession, SessionKey, State};
+    use crate::state::{ExecView, FrozenResult, GenLease, Hub, NewSession, SessionKey, State};
 
     fn ready_store(_agent: &str) -> State {
         let mut store = State::default();
@@ -649,24 +740,25 @@ mod tests {
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let lease = store.lease(store.key(selector));
-        apply_notification(store, lease, &mut CodexItems::default(), message)
+        apply_notification(store, lease, &mut CodexTurns::default(), message.clone())
     }
 
     fn apply(
         store: &mut State,
-        items: &mut CodexItems,
+        turns: &mut CodexTurns,
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let lease = store.lease(store.key("codex:thread-1"));
-        apply_notification(store, lease, items, message)
+        apply_notification(store, lease, turns, message.clone())
     }
 
-    /// The store behind a Hub, its Session holding the projection a Codex
-    /// runtime attaches, so a server request takes the runtime's path.
-    fn serve(mut store: State) -> Hub {
+    /// The store behind a Hub, its Session holding `turns` as the projection
+    /// a Codex runtime attaches, so a server request takes the runtime's
+    /// path.
+    fn serve((mut store, turns): (State, CodexTurns)) -> Hub {
         let key = store.key("codex:thread-1");
         let generation = store.lease(key);
-        store.attach_projection(generation, ProviderProjection::Codex(CodexItems::default()));
+        store.attach_projection(generation, ProviderProjection::Codex(turns));
         Hub::new(store)
     }
 
@@ -691,14 +783,73 @@ mod tests {
         })
     }
 
-    fn busy_store() -> (State, CodexItems) {
+    fn busy_store() -> (State, CodexTurns) {
         let mut store = ready_store("codex");
-        store
+        let execution = store
             .insert_turn("turn_1", store.key("codex:thread-1"))
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         // The turn/start response binds the provider turn, as CodexStart does.
-        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
-        (store, CodexItems::default())
+        let mut turns = CodexTurns::default();
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
+        (store, turns)
+    }
+
+    fn started(turn: &str) -> serde_json::Value {
+        json!({"method": "turn/started",
+               "params": {"threadId": "thread-1", "turn": {"id": turn, "items": []}}})
+    }
+
+    fn answered(turn: &str, text: &str) -> serde_json::Value {
+        json!({"method": "item/completed", "params": {"threadId": "thread-1", "turnId": turn,
+               "item": {"type": "agentMessage", "id": "msg-1", "text": text}}})
+    }
+
+    fn completed(turn: &str, text: &str) -> serde_json::Value {
+        json!({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {
+               "id": turn, "status": "completed",
+               "items": [{"type": "agentMessage", "id": "msg-1", "text": text}]}}})
+    }
+
+    fn denied(turn: &str) -> serde_json::Value {
+        json!({"method": "item/autoApprovalReview/completed", "params": {
+               "threadId": "thread-1", "turnId": turn, "reviewId": "rv",
+               "review": {"status": "denied", "riskLevel": "high", "rationale": "x"},
+               "action": {"type": "command", "command": "rm -rf /"}}})
+    }
+
+    fn file_change(turn: &str, item: &str, path: &str) -> serde_json::Value {
+        json!({"method": "item/started", "params": {"threadId": "thread-1", "turnId": turn,
+               "item": {"type": "fileChange", "id": item, "changes": [{"path": path}]}}})
+    }
+
+    /// Apply each of `notifications`, in order.
+    fn apply_all(store: &mut State, turns: &mut CodexTurns, notifications: &[serde_json::Value]) {
+        for message in notifications {
+            apply(store, turns, message)
+                .unwrap_or_else(|error| panic!("failed to apply {message}: {error}"));
+        }
+    }
+
+    /// The kind and execution of each message, oldest first.
+    fn owners(store: &State) -> Vec<(String, Option<i64>)> {
+        messages(store)
+            .iter()
+            .map(|message| {
+                (
+                    message["kind"].as_str().unwrap_or_default().to_owned(),
+                    message["execution_seq"].as_i64(),
+                )
+            })
+            .collect()
+    }
+
+    fn result_of(store: &State, turn_id: &str) -> std::sync::Arc<FrozenResult> {
+        store
+            .get_turn(turn_id)
+            .and_then(ExecView::result)
+            .cloned()
+            .unwrap_or_else(|| panic!("{turn_id} has no result"))
     }
 
     fn messages(store: &State) -> Vec<serde_json::Value> {
@@ -761,7 +912,7 @@ mod tests {
     #[test]
     fn an_approval_request_blocks_the_session_until_the_provider_resolves_it() {
         let (store, mut items) = busy_store();
-        let hub = serve(store);
+        let hub = serve((store, CodexTurns::default()));
         assert!(server_request(
             &hub,
             &json!({
@@ -807,9 +958,12 @@ mod tests {
     #[test]
     fn idle_canceling_and_stale_codex_requests_are_refused() {
         let request = approval_request();
-        assert!(!server_request(&serve(ready_store("codex")), &request));
+        assert!(!server_request(
+            &serve((ready_store("codex"), CodexTurns::default())),
+            &request
+        ));
 
-        let busy = serve(busy_store().0);
+        let busy = serve(busy_store());
         let mut stale = request.clone();
         stale["params"]["params"]["turnId"] = json!("other-turn");
         assert!(!server_request(&busy, &stale));
@@ -819,7 +973,7 @@ mod tests {
 
     #[test]
     fn an_approval_names_the_files_its_item_started_with() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         let (key, generation) = runtime(&hub);
         let started = json!({"method": "item/started", "params": {
             "threadId": "thread-1", "turnId": "provider-turn",
@@ -829,7 +983,7 @@ mod tests {
             store.with_projection(
                 generation,
                 ProviderProjection::as_codex_mut,
-                |store, items| apply_notification(store, generation, items, &started),
+                |store, turns| apply_notification(store, generation, turns, started),
             )
         })
         .transpose()
@@ -848,7 +1002,7 @@ mod tests {
 
     #[test]
     fn a_server_request_is_measured_outside_the_hub() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         let (key, generation) = runtime(&hub);
         let mut measured_outside = None;
         let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
@@ -866,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_request_whose_execution_ended_while_it_was_measured_is_refused() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         let (key, generation) = runtime(&hub);
         let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
             let replaced = hub.with(|store| {
@@ -894,7 +1048,7 @@ mod tests {
 
     #[test]
     fn a_request_whose_runtime_was_replaced_while_it_was_measured_is_refused() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         let (key, generation) = runtime(&hub);
         let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
             let replaced = hub.with(|store| {
@@ -934,7 +1088,7 @@ mod tests {
 
     #[test]
     fn a_user_input_request_is_a_question_with_choices() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         assert!(server_request(
             &hub,
             &json!({
@@ -967,7 +1121,7 @@ mod tests {
 
     #[test]
     fn mcp_elicitation_publishes_the_providers_schema_unchanged() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         assert!(server_request(
             &hub,
             &json!({
@@ -1005,7 +1159,7 @@ mod tests {
 
     #[test]
     fn an_unpublishable_form_is_declined_with_a_notice_instead_of_changed_schema() {
-        let hub = serve(busy_store().0);
+        let hub = serve(busy_store());
         let field_name = "required_field_".to_owned() + &"x".repeat(300_000);
         let mut properties = serde_json::Map::new();
         properties.insert(field_name.clone(), json!({"type": "string"}));
@@ -1110,6 +1264,212 @@ mod tests {
     }
 
     #[test]
+    fn a_new_process_reusing_a_turn_id_reports_to_its_own_execution() {
+        let (mut store, mut first) = busy_store();
+        let key = store.key("codex:thread-1");
+        apply_all(
+            &mut store,
+            &mut first,
+            &[
+                answered("provider-turn", "first answer"),
+                completed("provider-turn", "first answer"),
+            ],
+        );
+        // A restart or a resume starts a new process, which numbers its turns
+        // from the start again.
+        let replaced = store.lease(key);
+        assert!(
+            store
+                .begin_session_restart(replaced, "codex:thread-1")
+                .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+        );
+        store.exited(replaced, "replaced");
+        assert!(store.start_restarted_session(replaced).is_some());
+        assert!(store.set_session_running(key));
+        assert!(store.set_session_state(key, SessionState::Idle));
+        let second = store
+            .insert_turn("turn_2", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+        let mut turns = CodexTurns::default();
+        bind_turn(&mut store, &mut turns, second, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_2: {error}"));
+
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                answered("provider-turn", "second answer"),
+                denied("provider-turn"),
+                completed("provider-turn", "second answer"),
+            ],
+        );
+
+        assert_eq!(
+            owners(&store),
+            [
+                ("assistant".to_owned(), Some(1)),
+                ("assistant".to_owned(), Some(2)),
+                ("approval".to_owned(), Some(2)),
+            ]
+        );
+        assert_eq!(result_of(&store, "turn_1").denied_requests(), 0);
+        let result = result_of(&store, "turn_2");
+        assert_eq!(result.denied_requests(), 1);
+        assert_eq!(result.final_message(), Some("second answer"));
+    }
+
+    #[test]
+    fn a_completion_of_another_turn_before_the_start_response_never_ends_the_execution() {
+        let (mut store, mut turns) = busy_store();
+        let key = store.key("codex:thread-1");
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[completed("provider-turn", "first answer")],
+        );
+        let second = store
+            .insert_turn("turn_2", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[completed("WRONG-TURN", "WRONG-RESULT")],
+        );
+        assert_eq!(
+            store.get_turn("turn_2").map(ExecView::state),
+            Some(TurnState::Submitted),
+            "another turn's completion ended the execution waiting for its own"
+        );
+        bind_turn(&mut store, &mut turns, second, "provider-turn-2")
+            .unwrap_or_else(|error| panic!("failed to bind turn_2: {error}"));
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[completed("provider-turn-2", "second answer")],
+        );
+
+        let result = result_of(&store, "turn_2");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("second answer"))
+        );
+        assert_eq!(store.latest_execution_seq(key), Some(2));
+        assert_eq!(state(&store), Some(SessionState::Idle));
+        assert!(
+            store
+                .read_events(Some(key), 0)
+                .iter()
+                .any(|event| event.kind == "provider.completion_unmatched")
+        );
+    }
+
+    #[test]
+    fn a_turn_reported_before_its_start_response_settles_once_the_response_binds_it() {
+        let mut store = ready_store("codex");
+        let key = store.key("codex:thread-1");
+        let execution = store
+            .insert_turn("turn_1", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+        let mut turns = CodexTurns::default();
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                started("provider-turn"),
+                answered("provider-turn", "early answer"),
+                completed("provider-turn", "early answer"),
+            ],
+        );
+        assert_eq!(
+            store.get_turn("turn_1").map(ExecView::state),
+            Some(TurnState::Submitted)
+        );
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("early answer"))
+        );
+        assert_eq!(owners(&store), [("assistant".to_owned(), Some(1))]);
+        assert_eq!(state(&store), Some(SessionState::Idle));
+    }
+
+    #[test]
+    fn a_late_item_of_an_earlier_execution_never_changes_what_an_approval_is_about() {
+        let (mut store, mut turns) = busy_store();
+        let key = store.key("codex:thread-1");
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                file_change("provider-turn", "item-1", "stale-old.txt"),
+                completed("provider-turn", "first answer"),
+            ],
+        );
+        let second = store
+            .insert_turn("turn_2", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+        bind_turn(&mut store, &mut turns, second, "provider-turn-2")
+            .unwrap_or_else(|error| panic!("failed to bind turn_2: {error}"));
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                file_change("provider-turn-2", "item-1", "correct-new.txt"),
+                // The first execution's item arrives late, under the same ID.
+                file_change("provider-turn", "item-1", "stale-old.txt"),
+            ],
+        );
+
+        let hub = serve((store, turns));
+        assert!(server_request(
+            &hub,
+            &json!({"method": "dlgt/server/request", "params": {
+                "method": "item/fileChange/requestApproval", "id": 9,
+                "params": {"threadId": "thread-1", "turnId": "provider-turn-2", "itemId": "item-1"}}}),
+        ));
+        let public = hub.with(|store| store.pending_requests(key))[0].public();
+        assert_eq!(public["summary"], "correct-new.txt");
+        assert_eq!(public["execution_seq"], 2);
+    }
+
+    #[test]
+    fn a_turn_codex_starts_on_its_own_is_bound_to_the_execution_it_becomes() {
+        let mut store = ready_store("codex");
+        let key = store.key("codex:thread-1");
+        let mut turns = CodexTurns::default();
+
+        apply_all(&mut store, &mut turns, &[started("unsolicited-turn")]);
+
+        let seq = store
+            .latest_execution_seq(key)
+            .unwrap_or_else(|| panic!("the turn did not become an execution"));
+        let execution = store
+            .execution(key, seq)
+            .unwrap_or_else(|| panic!("execution {seq} missing"));
+        assert_eq!(
+            (execution.state(), execution.provider_turn_id()),
+            (TurnState::Running, Some("unsolicited-turn"))
+        );
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[completed("unsolicited-turn", "its own answer")],
+        );
+        let result = store
+            .execution(key, seq)
+            .and_then(ExecView::result)
+            .cloned()
+            .unwrap_or_else(|| panic!("execution {seq} has no result"));
+        assert_eq!(result.final_message(), Some("its own answer"));
+        assert_eq!(state(&store), Some(SessionState::Idle));
+    }
+
+    #[test]
     fn a_start_notification_never_binds_a_turn_awaiting_its_start_response() {
         let mut store = ready_store("codex");
         store
@@ -1134,14 +1494,10 @@ mod tests {
 
     #[test]
     fn codex_retry_error_does_not_finish_before_authoritative_completion() {
-        let mut store = ready_store("codex");
-        store
-            .insert_turn("turn_1", store.key("codex:thread-1"))
-            .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
-        apply_codex_notification(
+        let (mut store, mut turns) = busy_store();
+        apply(
             &mut store,
-            "codex:thread-1",
+            &mut turns,
             &json!({
                 "method": "error",
                 "params": {
@@ -1160,9 +1516,9 @@ mod tests {
                 .state(),
             TurnState::Running
         );
-        apply_codex_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
+            &mut turns,
             &json!({
                 "method": "turn/completed",
                 "params": {
@@ -1200,17 +1556,12 @@ mod tests {
 
     #[test]
     fn codex_terminal_event_quiesces_without_resurrecting_a_canceled_turn() {
-        let mut store = ready_store("codex");
-        store
-            .insert_turn("turn_1", store.key("codex:thread-1"))
-            .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
-        store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
+        let (mut store, mut turns) = busy_store();
         assert!(store.cancel_turn(store.exec("turn_1")));
 
-        apply_codex_notification(
+        apply(
             &mut store,
-            "codex:thread-1",
+            &mut turns,
             &json!({
                 "method": "turn/completed",
                 "params": {

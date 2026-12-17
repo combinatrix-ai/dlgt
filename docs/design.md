@@ -193,8 +193,8 @@ resumes the thread itself.
 | --- | --- |
 | `thread/start` or `thread/resume` response | Bind the thread ID, publish `codex:<thread-id>` as the Session ID, record the resolved model, set the thread name with `thread/name/set`, and become `idle`. |
 | `thread/started` | Diagnostic only. The thread was already bound from the response. |
-| `turn/start` response | Bind the provider turn ID to the reserved execution and confirm the submission. |
-| `turn/started` | Match the thread and confirm `busy`. A turn that starts while no execution is active is recorded as a new execution so its result is retained. |
+| `turn/start` response | Bind the provider turn ID to the reserved execution, confirm the submission, and apply what Codex already reported about that turn. |
+| `turn/started` | Match the thread and confirm `busy`. A turn that starts while no execution is active is recorded as a new execution bound to that turn, so its result is retained and a cancel can interrupt it. |
 | `turn/completed`, `completed` | Store the final agent message, or an empty string with `final_text_source: "missing"`, terminalize the matching execution as completed, and become `idle`. |
 | `turn/completed`, `failed` | Store the sanitized error, terminalize as failed, and become `idle`. |
 | `turn/completed`, `interrupted` | Terminalize as interrupted, or settle a dlgt-initiated cancel as `canceled`, and become `idle`. |
@@ -211,6 +211,15 @@ Thread ID, provider turn ID, and active execution are checked before
 mutation. A wrong thread, wrong turn, or duplicate terminal notification is
 retained as an unmatched diagnostic event and otherwise ignored. Each provider
 turn is terminalized at most once.
+
+A provider turn ID names an execution only within the generation whose
+process handed it out. A restarted or resumed process numbers its turns from
+the start again, so each generation keeps its own turn bindings, and messages,
+denials, and the items an approval names belong to the execution bound to
+their turn. Codex can report a turn before its `turn/start` response arrives.
+While the active execution waits for that response, a notification naming an
+unbound turn is held. The response applies the held notifications for its own
+turn. A held notification naming any other turn is an unmatched diagnostic.
 
 A `turn/completed` notification with status `completed` terminalizes the
 matching execution even when it carries no agent message. Dlgt records an

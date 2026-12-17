@@ -40,8 +40,8 @@ impl Daemon {
                         state.with_projection(
                             lease,
                             ProviderProjection::as_codex_mut,
-                            |state, items| {
-                                codex_events::apply_notification(state, lease, items, &message)
+                            |state, turns| {
+                                codex_events::apply_notification(state, lease, turns, message)
                             },
                         )
                     });
@@ -118,8 +118,18 @@ impl CodexStart {
         let started = self
             .control
             .start_turn(&self.thread_id, &self.prompt, move |provider_turn_id| {
-                binding_hub
-                    .with(|state| state.mark_turn_started(execution, Some(provider_turn_id)));
+                let bound = binding_hub.with(|state| {
+                    state.with_projection(
+                        execution.gen_lease(),
+                        ProviderProjection::as_codex_mut,
+                        |state, turns| {
+                            codex_events::bind_turn(state, turns, execution, provider_turn_id)
+                        },
+                    )
+                });
+                if let Some(Err(error)) = bound {
+                    eprintln!("dlgt failed to apply Codex notification: {error:#}");
+                }
             })
             .and_then(|turn| self.control.watch_turn(&self.thread_id, &turn))
             .code(Code::SessionUnavailable);
