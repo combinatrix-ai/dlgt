@@ -621,8 +621,10 @@ impl State {
         self.set_meta(key, |meta| &mut meta.approvals, Approvals::new(requested));
     }
 
-    // A report that arrives after an execution froze its result, such as
-    // usage after a cancel, finds no running execution to land on.
+    // Usage and denials are published with an execution's result, so
+    // recording them while it runs is not an observable change. A report
+    // that arrives after the result froze, such as usage after a cancel,
+    // finds no running execution to land on.
 
     pub fn set_turn_usage(&mut self, lease: ExecLease, usage: Value) {
         if let Some(running) = self.running_mut(lease) {
