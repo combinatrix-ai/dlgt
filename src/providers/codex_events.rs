@@ -1,7 +1,7 @@
 //! Codex lifecycle: how app-server notifications and server requests become
 //! Session state, messages, and Requests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -13,6 +13,12 @@ use crate::providers::ProviderProjection;
 use crate::providers::claude::{brief, input_summary};
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
 use crate::state::{ExecLease, GenLease, Hub, SessionKey, State};
+
+/// At most this many notifications are held while an execution waits for
+/// its `turn/start` response.
+const HELD_REPORT_LIMIT: usize = 1024;
+/// Held notifications together take at most this many bytes of JSON.
+const HELD_REPORT_BYTES: usize = 4 * 1024 * 1024;
 
 /// What dlgt carries from one notification of a Codex generation to the
 /// next.
@@ -26,10 +32,95 @@ pub struct CodexTurns {
     bound: HashMap<String, ExecLease>,
     /// Notifications that name a turn not bound yet, held while the active
     /// execution waits for the `turn/start` response naming its own turn.
-    early: Vec<Value>,
+    held: HeldReports,
     /// What each started item is, by execution and item ID, so a later
     /// approval request can say which tool it is about.
     items: HashMap<i64, HashMap<String, (String, String)>>,
+}
+
+/// Notifications held while an execution waits for its `turn/start`
+/// response, within [`HELD_REPORT_LIMIT`] and [`HELD_REPORT_BYTES`]. Past
+/// either bound the oldest report that does not end a turn is dropped
+/// first, so the report that ends the execution's own turn is the last to
+/// go; a report that ends a turn is held with only the final agent message
+/// of its items, all that applying it reads.
+#[derive(Debug, Default)]
+struct HeldReports {
+    reports: VecDeque<HeldReport>,
+    /// The size of `reports` as JSON.
+    bytes: usize,
+    /// A report was dropped since the reports were last taken.
+    dropped: bool,
+}
+
+#[derive(Debug)]
+struct HeldReport {
+    message: Value,
+    size: usize,
+    ends_turn: bool,
+}
+
+impl HeldReports {
+    /// Hold `message`, dropping what the bounds require, and report whether
+    /// that dropped the first report since the reports were last taken.
+    fn hold(&mut self, mut message: Value) -> bool {
+        let ends_turn = message.get("method").and_then(Value::as_str) == Some("turn/completed");
+        if ends_turn && let Some(turn) = message.pointer_mut("/params/turn") {
+            let items = take_final_message(turn)
+                .map(|text| json!({"type": "agentMessage", "text": text}))
+                .into_iter()
+                .collect();
+            if let Some(turn) = turn.as_object_mut() {
+                turn.insert("items".to_owned(), Value::Array(items));
+            }
+        }
+        let size = json_size(&message);
+        self.bytes += size;
+        self.reports.push_back(HeldReport {
+            message,
+            size,
+            ends_turn,
+        });
+        let dropped_before = self.dropped;
+        while self.reports.len() > HELD_REPORT_LIMIT || self.bytes > HELD_REPORT_BYTES {
+            let oldest = self
+                .reports
+                .iter()
+                .position(|held| !held.ends_turn)
+                .unwrap_or(0);
+            if let Some(dropped) = self.reports.remove(oldest) {
+                self.bytes -= dropped.size;
+                self.dropped = true;
+            }
+        }
+        self.dropped && !dropped_before
+    }
+
+    /// The held reports, oldest first, leaving none held.
+    fn take(&mut self) -> impl Iterator<Item = Value> + use<> {
+        std::mem::take(self)
+            .reports
+            .into_iter()
+            .map(|held| held.message)
+    }
+}
+
+/// The size of `value` as compact JSON, near enough to budget by: escapes
+/// inside strings are not counted.
+fn json_size(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 24,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => items.iter().map(|item| json_size(item) + 1).sum::<usize>() + 2,
+        Value::Object(fields) => {
+            fields
+                .iter()
+                .map(|(name, field)| name.len() + 4 + json_size(field))
+                .sum::<usize>()
+                + 2
+        }
+    }
 }
 
 impl CodexTurns {
@@ -300,7 +391,11 @@ pub fn apply_notification(
         .context("session disappeared while handling Codex notification")?;
     state.touch_provider(lease.key());
     if names_unbound_turn(&session, turns, &message)? && awaits_turn_start(state, lease) {
-        turns.early.push(message);
+        if turns.held.hold(message)
+            && let Some(execution) = state.active_execution(lease)
+        {
+            state.record_execution_event(execution, "provider.held_reports_dropped");
+        }
         return Ok(());
     }
     apply_to_bound(state, lease, turns, &session, message)
@@ -323,7 +418,7 @@ pub fn bind_turn(
     }
     let lease = execution.gen_lease();
     let mut applied = Ok(());
-    for message in std::mem::take(&mut turns.early) {
+    for message in turns.held.take() {
         if bound && turn_named(&message) == Some(provider_turn_id) {
             applied = applied.and(apply_notification(state, lease, turns, message));
         } else {
@@ -747,8 +842,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CodexTurns, apply_notification, bind_turn, open_measured_server_request,
-        open_server_request,
+        CodexTurns, HELD_REPORT_BYTES, HELD_REPORT_LIMIT, apply_notification, bind_turn,
+        open_measured_server_request, open_server_request,
     };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::ProviderProjection;
@@ -1554,6 +1649,180 @@ mod tests {
                 ("current".to_owned(), Some(2))
             ]
         );
+    }
+
+    /// The text of every message, oldest first.
+    fn said(store: &State) -> Vec<String> {
+        store
+            .messages_after(store.key("codex:thread-1"), 0, usize::MAX)
+            .messages
+            .iter()
+            .map(|message| {
+                serde_json::to_value(message).unwrap_or_default()["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn dropped_reports(store: &State) -> usize {
+        event_kinds(store)
+            .iter()
+            .filter(|kind| *kind == "provider.held_reports_dropped")
+            .count()
+    }
+
+    /// A Session whose new execution waits for its `turn/start` response.
+    fn awaiting_start() -> (State, CodexTurns, crate::state::ExecLease) {
+        let mut store = ready_store("codex");
+        let execution = store
+            .insert_turn("turn_1", store.key("codex:thread-1"))
+            .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+        (store, CodexTurns::default(), execution)
+    }
+
+    #[test]
+    fn held_reports_past_the_count_bound_drop_the_oldest_but_never_the_turns_end() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let extra = 5;
+        let mut reports = vec![started("provider-turn")];
+        reports.extend(
+            (0..HELD_REPORT_LIMIT + extra)
+                .map(|index| answered("provider-turn", &format!("item {index}"))),
+        );
+        reports.push(completed("provider-turn", "final answer"));
+        apply_all(&mut store, &mut turns, &reports);
+        assert_eq!(turns.held.reports.len(), HELD_REPORT_LIMIT);
+        assert_eq!(dropped_reports(&store), 1);
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("final answer"))
+        );
+        // The start and the oldest items went first.
+        let said = said(&store);
+        assert_eq!(said.len(), HELD_REPORT_LIMIT - 1);
+        assert_eq!(said.first(), Some(&format!("item {}", extra + 1)));
+        assert_eq!(
+            said.last(),
+            Some(&format!("item {}", HELD_REPORT_LIMIT + extra - 1))
+        );
+    }
+
+    #[test]
+    fn held_reports_past_the_byte_bound_drop_the_oldest_but_never_the_turns_end() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        // The items of the report that ends the turn alone pass the bound.
+        let mut ended = completed("provider-turn", "final answer");
+        if let Some(items) = ended
+            .pointer_mut("/params/turn/items")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            items.insert(
+                0,
+                json!({"type": "commandExecution", "id": "cmd-1",
+                       "aggregatedOutput": "y".repeat(HELD_REPORT_BYTES)}),
+            );
+        }
+        let large = "x".repeat(HELD_REPORT_BYTES / 4);
+        let mut reports = vec![started("provider-turn"), ended];
+        reports.extend((0..6).map(|_| answered("WRONG-TURN", &large)));
+        apply_all(&mut store, &mut turns, &reports);
+        assert!(
+            turns.held.bytes <= HELD_REPORT_BYTES,
+            "{}",
+            turns.held.bytes
+        );
+        assert_eq!(
+            turns.held.reports.len(),
+            4,
+            "the end and three newest items"
+        );
+        assert_eq!(dropped_reports(&store), 1);
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("final answer"))
+        );
+        assert!(
+            said(&store).is_empty(),
+            "another turn's items stay unmatched"
+        );
+    }
+
+    #[test]
+    fn a_held_report_that_ends_a_malformed_turn_is_held_as_it_came() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let malformed = json!({"method": "turn/completed",
+                               "params": {"threadId": "thread-1", "turn": "provider-turn"}});
+        turns.held.hold(malformed.clone());
+        assert_eq!(turns.held.reports[0].message, malformed);
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+        assert!(turns.held.reports.is_empty());
+    }
+
+    #[test]
+    fn held_reports_leave_with_the_response_that_binds_their_turn() {
+        let (mut store, mut turns, first) = awaiting_start();
+        let key = store.key("codex:thread-1");
+        let overflow = |turn: &str| {
+            (0..=HELD_REPORT_LIMIT)
+                .map(|index| answered(turn, &format!("item {index}")))
+                .collect::<Vec<_>>()
+        };
+        apply_all(&mut store, &mut turns, &overflow("provider-turn"));
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[completed("provider-turn", "first answer")],
+        );
+        bind_turn(&mut store, &mut turns, first, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+        assert!(turns.held.reports.is_empty());
+        assert_eq!(turns.held.bytes, 0);
+
+        // The next execution's dropped reports are reported again.
+        let second = store
+            .insert_turn("turn_2", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+        apply_all(&mut store, &mut turns, &overflow("provider-turn-2"));
+        assert_eq!(dropped_reports(&store), 2);
+        bind_turn(&mut store, &mut turns, second, "provider-turn-2")
+            .unwrap_or_else(|error| panic!("failed to bind turn_2: {error}"));
+        assert!(turns.held.reports.is_empty());
+    }
+
+    #[test]
+    fn held_reports_leave_with_the_process_that_sent_them() {
+        let (store, turns, _) = awaiting_start();
+        let hub = serve((store, turns));
+        let (_, generation) = runtime(&hub);
+        hub.with(|store| {
+            store.with_projection(
+                generation,
+                crate::providers::ProviderProjection::as_codex_mut,
+                |store, turns| {
+                    apply(store, turns, &started("provider-turn"))
+                        .unwrap_or_else(|error| panic!("failed to hold start: {error}"));
+                    assert_eq!(turns.held.reports.len(), 1);
+                },
+            )
+        });
+
+        hub.with(|store| store.exited(generation, "exited"));
+
+        // The runtime took its projection, held reports and all, with it.
+        assert!(hub.with(|store| store.projection(generation).is_none()));
     }
 
     #[test]

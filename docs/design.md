@@ -220,6 +220,12 @@ their turn. Codex can report a turn before its `turn/start` response arrives.
 While the active execution waits for that response, a notification naming an
 unbound turn is held. The response applies the held notifications for its own
 turn. A held notification naming any other turn is an unmatched diagnostic.
+At most 1,024 notifications, together at most 4 MiB of JSON, are held. A held
+`turn/completed` keeps only the final agent message among its items, which is
+all dlgt reads from it. Past either bound the oldest held notification that
+ends no turn is dropped first, so the one that ends the execution's own turn
+goes last; the first drop records an unmatched diagnostic. Held notifications
+leave with the response or with the process.
 
 A `turn/completed` notification with status `completed` terminalizes the
 matching execution even when it carries no agent message. Dlgt records an
