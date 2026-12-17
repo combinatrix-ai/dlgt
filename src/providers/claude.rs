@@ -450,6 +450,16 @@ pub struct Unread {
 /// and that turn still belongs to the execution that accepted the steer.
 #[derive(Debug, Default)]
 pub struct ClaudeTurns {
+    /// Provider session ID observed in `system/init` before the launch was
+    /// published, so initial publication binds what Claude actually reported.
+    reported_session_id: Option<String>,
+    /// What the provider turns of one execution accumulate. Each execution
+    /// starts from a fresh one.
+    run: ClaudeRun,
+}
+
+#[derive(Debug, Default)]
+struct ClaudeRun {
     /// The execution these provider turns belong to, from its prompt's
     /// submission until it settles.
     execution: Option<ExecLease>,
@@ -465,9 +475,6 @@ pub struct ClaudeTurns {
     usage: Option<Value>,
     denials: u32,
     tools: HashMap<String, String>,
-    /// Provider session ID observed in `system/init` before the launch was
-    /// published, so initial publication binds what Claude actually reported.
-    reported_session_id: Option<String>,
     /// The cancel that took its snapshot of the unread messages and has not
     /// been recorded yet.
     cancel_claim: Option<CancelClaim>,
@@ -505,16 +512,16 @@ pub enum Action {
 impl ClaudeTurns {
     /// Track the execution whose prompt is written as message `uuid`.
     pub fn begin(&mut self, execution: ExecLease, uuid: &str) {
-        let reported_session_id = self.reported_session_id.take();
-        *self = Self::default();
-        self.execution = Some(execution);
-        self.reported_session_id = reported_session_id;
-        self.turn_open = true;
-        self.unread.push(Unread {
-            uuid: uuid.to_owned(),
-            steer: None,
-            started: false,
-        });
+        self.run = ClaudeRun {
+            execution: Some(execution),
+            unread: vec![Unread {
+                uuid: uuid.to_owned(),
+                steer: None,
+                started: false,
+            }],
+            turn_open: true,
+            ..ClaudeRun::default()
+        };
     }
 
     pub fn set_reported_session_id(&mut self, id: &str) {
@@ -526,7 +533,7 @@ impl ClaudeTurns {
     }
 
     pub fn add_steer(&mut self, uuid: &str, text: &str) {
-        self.unread.push(Unread {
+        self.run.unread.push(Unread {
             uuid: uuid.to_owned(),
             steer: Some(text.to_owned()),
             started: false,
@@ -534,7 +541,7 @@ impl ClaudeTurns {
     }
 
     pub fn unread(&self) -> Vec<Unread> {
-        self.unread.clone()
+        self.run.unread.clone()
     }
 
     /// Snapshot the unread messages a cancel of `execution` must withdraw,
@@ -542,40 +549,41 @@ impl ClaudeTurns {
     /// steer accepted in between would miss the snapshot and run after the
     /// interrupt. Only the execution these turns belong to can be claimed.
     pub fn claim_cancel(&mut self, execution: ExecLease) -> Option<(CancelClaim, Vec<Unread>)> {
-        if self.execution != Some(execution) {
+        if self.run.execution != Some(execution) {
             return None;
         }
         let claim = CancelClaim {
             execution,
             attempt: CANCEL_ATTEMPTS.fetch_add(1, Ordering::Relaxed),
         };
-        self.cancel_claim = Some(claim);
+        self.run.cancel_claim = Some(claim);
         Some((claim, self.unread()))
     }
 
     /// Release `claim`, unless a later cancel attempt has claimed since.
     pub fn release_cancel(&mut self, claim: CancelClaim) {
-        if self.cancel_claim == Some(claim) {
-            self.cancel_claim = None;
+        if self.run.cancel_claim == Some(claim) {
+            self.run.cancel_claim = None;
         }
     }
 
     /// Whether these turns belong to `execution` and no cancel of it holds
     /// off steers.
     pub fn accepts_steer(&self, execution: ExecLease) -> bool {
-        self.execution == Some(execution) && !self.cancel_claimed(execution)
+        self.run.execution == Some(execution) && !self.cancel_claimed(execution)
     }
 
     /// Whether a cancel of `execution` holds off steers to it.
     pub fn cancel_claimed(&self, execution: ExecLease) -> bool {
-        self.cancel_claim
+        self.run
+            .cancel_claim
             .is_some_and(|claim| claim.execution == execution)
     }
 
     /// Drop a message written for `execution` that the provider confirmed
     /// it will never read. Messages of any other execution stay.
     pub fn discard(&mut self, state: &mut State, execution: ExecLease, uuid: &str) {
-        if self.execution != Some(execution) {
+        if self.run.execution != Some(execution) {
             return;
         }
         let Some(unread) = self.take(uuid) else {
@@ -587,7 +595,7 @@ impl ClaudeTurns {
             }
             // A prompt canceled while still queued never runs, so no result
             // will follow it.
-            None if !unread.started => self.turn_open = false,
+            None if !unread.started => self.run.turn_open = false,
             None => {}
         }
     }
@@ -597,22 +605,27 @@ impl ClaudeTurns {
             return;
         };
         if unread.steer.is_none() && !unread.started {
-            self.turn_open = false;
+            self.run.turn_open = false;
         }
     }
 
     fn take(&mut self, uuid: &str) -> Option<Unread> {
-        let index = self.unread.iter().position(|unread| unread.uuid == uuid)?;
-        Some(self.unread.remove(index))
+        let index = self
+            .run
+            .unread
+            .iter()
+            .position(|unread| unread.uuid == uuid)?;
+        Some(self.run.unread.remove(index))
     }
 
     /// Terminalize the execution these turns belong to once nothing is left
     /// to wait for, while it still owns its Session.
     pub fn settle(&mut self, state: &mut State) -> Result<()> {
-        if self.turn_open || !self.unread.is_empty() {
+        if self.run.turn_open || !self.run.unread.is_empty() {
             return Ok(());
         }
         let Some(execution) = self
+            .run
             .execution
             .filter(|&execution| state.execution_owns_session(execution))
         else {
@@ -625,17 +638,17 @@ impl ClaudeTurns {
         if state.cancel_controls_pending(execution) {
             return Ok(());
         }
-        if let Some(usage) = self.usage.take() {
+        if let Some(usage) = self.run.usage.take() {
             state.set_turn_usage(execution, usage);
         }
-        state.raise_denied_requests(execution, self.denials);
-        let text = match <[String; 1]>::try_from(std::mem::take(&mut self.result_texts)) {
+        state.raise_denied_requests(execution, self.run.denials);
+        let text = match <[String; 1]>::try_from(std::mem::take(&mut self.run.result_texts)) {
             Ok([text]) => text,
             Err(texts) => texts.join("\n\n"),
         };
-        let recovered = text.is_empty() && self.last_assistant.is_some();
+        let recovered = text.is_empty() && self.run.last_assistant.is_some();
         let text = if recovered {
-            self.last_assistant.take().unwrap_or_default()
+            self.run.last_assistant.take().unwrap_or_default()
         } else {
             text
         };
@@ -644,7 +657,7 @@ impl ClaudeTurns {
         let unmatched = if turn_state == TurnState::Canceled {
             state.settle_canceled_turn(execution, None);
             None
-        } else if let Some(failure) = self.failure.take() {
+        } else if let Some(failure) = self.run.failure.take() {
             let error = json!({"code": "provider_error", "message": failure});
             (!state.finish_turn_if_matching(
                 execution,
@@ -661,7 +674,7 @@ impl ClaudeTurns {
         if let Some(kind) = unmatched {
             state.record_event(Some(execution.key()), Some(&turn_id), kind);
         }
-        *self = Self::default();
+        self.run = ClaudeRun::default();
         Ok(())
     }
 }
@@ -712,7 +725,7 @@ pub fn apply_event(
                 }
             }
             apply_permission_mode(state, key, text("permissionMode"));
-            if turns.engaged {
+            if turns.run.engaged {
                 confirm_started(state, turns);
             }
         }
@@ -750,9 +763,9 @@ pub fn apply_event(
             let Some(read) = text("uuid").and_then(|uuid| turns.take(uuid)) else {
                 return Ok(actions);
             };
-            turns.turn_open = true;
-            turns.engaged = true;
-            let Some(execution) = turns.execution else {
+            turns.run.turn_open = true;
+            turns.run.engaged = true;
+            let Some(execution) = turns.run.execution else {
                 return Ok(actions);
             };
             let canceled = state
@@ -775,10 +788,10 @@ pub fn apply_event(
             };
             match text("state") {
                 Some("started") => {
-                    if let Some(unread) = turns.unread.iter_mut().find(|u| u.uuid == uuid) {
+                    if let Some(unread) = turns.run.unread.iter_mut().find(|u| u.uuid == uuid) {
                         unread.started = true;
-                        turns.turn_open = true;
-                        turns.engaged = true;
+                        turns.run.turn_open = true;
+                        turns.run.engaged = true;
                         // Claude dequeued the prompt and began the turn: that
                         // is its acceptance, ahead of the model reading it.
                         if unread.steer.is_none() {
@@ -787,7 +800,7 @@ pub fn apply_event(
                     }
                 }
                 Some("cancelled") => {
-                    if let Some(execution) = turns.execution {
+                    if let Some(execution) = turns.run.execution {
                         turns.discard(state, execution, uuid);
                     }
                     turns.settle(state)?;
@@ -795,7 +808,7 @@ pub fn apply_event(
                 _ => {}
             }
         }
-        (Some("result"), _) if !turns.engaged => {
+        (Some("result"), _) if !turns.run.engaged => {
             state.record_event(
                 Some(key),
                 session.active_turn_id.as_deref(),
@@ -803,14 +816,14 @@ pub fn apply_event(
             );
         }
         (Some("result"), subtype) => {
-            turns.turn_open = false;
+            turns.run.turn_open = false;
             if let Some(result) = text("result").filter(|result| !result.is_empty()) {
-                turns.result_texts.push(result.to_owned());
+                turns.run.result_texts.push(result.to_owned());
             }
             let failed = event.get("is_error").and_then(Value::as_bool) == Some(true)
                 || subtype.is_some_and(|subtype| subtype != "success");
-            if failed && turns.failure.is_none() {
-                turns.failure = Some(format!(
+            if failed && turns.run.failure.is_none() {
+                turns.run.failure = Some(format!(
                     "Claude turn ended with {}{}",
                     subtype.unwrap_or("an error"),
                     text("result")
@@ -821,7 +834,7 @@ pub fn apply_event(
             }
             // Token counts only: the per-iteration breakdown is unbounded.
             if let Some(usage) = event.get("usage").and_then(Value::as_object) {
-                turns.usage = Some(Value::Object(
+                turns.run.usage = Some(Value::Object(
                     usage
                         .iter()
                         .filter(|(_, value)| value.is_number())
@@ -829,7 +842,7 @@ pub fn apply_event(
                         .collect(),
                 ));
             }
-            turns.denials += event
+            turns.run.denials += event
                 .get("permission_denials")
                 .and_then(Value::as_array)
                 .map_or(0, |denials| {
@@ -850,7 +863,7 @@ pub fn apply_event(
                 actions.push(refuse("dlgt does not handle this control request"));
                 return Ok(actions);
             }
-            let running = turns.execution.filter(|&execution| {
+            let running = turns.run.execution.filter(|&execution| {
                 matches!(session.state, SessionState::Busy | SessionState::Blocked)
                     && state
                         .execution_of(execution)
@@ -881,7 +894,7 @@ pub fn apply_event(
 
 /// Claude started the prompt of the execution these turns belong to.
 fn confirm_started(state: &mut State, turns: &ClaudeTurns) {
-    if let Some(execution) = turns.execution {
+    if let Some(execution) = turns.run.execution {
         state.mark_turn_started(execution, None);
     }
 }
@@ -929,15 +942,15 @@ fn apply_assistant(state: &mut State, key: SessionKey, turns: &mut ClaudeTurns, 
                 if text.trim().is_empty() {
                     continue;
                 }
-                if top_level && turns.engaged {
-                    turns.last_assistant = Some(text.to_owned());
+                if top_level && turns.run.engaged {
+                    turns.run.last_assistant = Some(text.to_owned());
                 }
                 state.append_message(key, MessageBody::assistant(text));
             }
             Some("tool_use") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                 if let Some(id) = block.get("id").and_then(Value::as_str) {
-                    turns.tools.insert(id.to_owned(), name.to_owned());
+                    turns.run.tools.insert(id.to_owned(), name.to_owned());
                 }
                 let input = block.get("input").unwrap_or(&Value::Null);
                 state.append_message(key, MessageBody::tool_call(name, &input_summary(input)));
@@ -955,7 +968,7 @@ fn apply_tool_results(state: &mut State, key: SessionKey, turns: &mut ClaudeTurn
         let tool = block
             .get("tool_use_id")
             .and_then(Value::as_str)
-            .and_then(|id| turns.tools.remove(id))
+            .and_then(|id| turns.run.tools.remove(id))
             .unwrap_or_else(|| "tool".to_owned());
         let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
         let output = match block.get("content") {
@@ -1456,7 +1469,7 @@ mod tests {
         let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
         apply(&mut store, &mut turns, &replay("u-prompt"));
         apply(&mut store, &mut turns, &assistant("the streamed answer"));
-        let streamed_at = turns.last_assistant.as_deref().map(str::as_ptr);
+        let streamed_at = turns.run.last_assistant.as_deref().map(str::as_ptr);
         apply(&mut store, &mut turns, &result(""));
         assert_eq!(
             turn_result(&store).final_message().map(str::as_ptr),
@@ -1467,7 +1480,7 @@ mod tests {
         apply(&mut store, &mut turns, &replay("u-prompt"));
         queue_steer(&mut store, &mut turns, "u-steer", "more");
         apply(&mut store, &mut turns, &result("the reported answer"));
-        let reported_at = turns.result_texts.first().map(|text| text.as_ptr());
+        let reported_at = turns.run.result_texts.first().map(|text| text.as_ptr());
         assert!(
             reported_at.is_some(),
             "the unread steer did not hold the result"
@@ -1476,6 +1489,23 @@ mod tests {
         let result = turn_result(&store);
         assert_eq!(result.final_message(), Some("the reported answer"));
         assert_eq!(result.final_message().map(str::as_ptr), reported_at);
+    }
+
+    #[test]
+    fn the_session_id_claude_reported_outlives_each_execution() {
+        let (mut store, mut turns) = busy_session(ApprovalsMode::Ask);
+        // What an unpublished launch's `system/init` records.
+        turns.set_reported_session_id("reported-id");
+        apply(&mut store, &mut turns, &replay("u-prompt"));
+        apply(&mut store, &mut turns, &result("first"));
+        assert_eq!(state(&store), SessionState::Idle);
+        assert_eq!(turns.reported_session_id(), Some("reported-id"));
+
+        let second = store
+            .insert_turn("turn_2", store.key(SESSION))
+            .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
+        turns.begin(second, "u-second");
+        assert_eq!(turns.reported_session_id(), Some("reported-id"));
     }
 
     #[test]

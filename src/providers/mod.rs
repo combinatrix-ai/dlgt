@@ -85,55 +85,51 @@ impl ProviderProjection {
     }
 }
 
-/// What an ACP agent said in the prompt of one execution, from the prompt's
-/// submission until it ends.
+/// What an ACP agent says while its generation runs.
 #[derive(Debug, Default)]
 pub(crate) struct AcpTurnState {
-    execution: Option<ExecLease>,
+    /// The prompt of the execution running now. Each execution's prompt
+    /// starts fresh, so nothing one said outlives it.
+    prompt: Option<PromptTurn>,
+}
+
+/// What an ACP agent said in the prompt of one execution, from the prompt's
+/// submission until it ends.
+#[derive(Debug)]
+struct PromptTurn {
+    execution: ExecLease,
     final_text: String,
     pending_chunks: String,
     /// Titles by `toolCallId`: a `tool_call_update` may omit the title.
     tool_titles: HashMap<String, String>,
 }
 
-/// The text a prompt left when it ended.
-struct EndedPrompt {
-    final_text: String,
-    pending_chunks: String,
-}
-
 impl AcpTurnState {
     pub(crate) fn begin(&mut self, execution: ExecLease) {
-        *self = Self {
-            execution: Some(execution),
-            ..Self::default()
-        };
+        self.prompt = Some(PromptTurn {
+            execution,
+            final_text: String::new(),
+            pending_chunks: String::new(),
+            tool_titles: HashMap::new(),
+        });
     }
 
+    /// End the prompt of `execution`. A prompt that already ended, or that a
+    /// newer execution's prompt replaced, leaves this state alone.
+    fn end(&mut self, execution: ExecLease) -> Option<PromptTurn> {
+        self.prompt.take_if(|prompt| prompt.execution == execution)
+    }
+}
+
+impl PromptTurn {
     fn chunk(&mut self, text: &str) {
         self.final_text.push_str(text);
         self.pending_chunks.push_str(text);
     }
 
-    fn flush_chunks(&mut self) -> Option<(ExecLease, String)> {
-        let execution = self.execution?;
-        if self.pending_chunks.is_empty() {
-            return None;
-        }
-        Some((execution, std::mem::take(&mut self.pending_chunks)))
-    }
-
-    /// End the prompt of `execution`. A prompt that already ended, or that a
-    /// newer execution's prompt replaced, leaves this state alone.
-    fn end(&mut self, execution: ExecLease) -> Option<EndedPrompt> {
-        if self.execution != Some(execution) {
-            return None;
-        }
-        let ended = std::mem::take(self);
-        Some(EndedPrompt {
-            final_text: ended.final_text,
-            pending_chunks: ended.pending_chunks,
-        })
+    /// The agent's text since the last message, if any.
+    fn take_chunks(&mut self) -> Option<String> {
+        (!self.pending_chunks.is_empty()).then(|| std::mem::take(&mut self.pending_chunks))
     }
 }
 

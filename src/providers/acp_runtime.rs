@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::{
-    AcpTurnState, AgentRuntime, LaunchError, ProviderProjection, sanitize_message, session_exited,
+    AgentRuntime, LaunchError, PromptTurn, ProviderProjection, sanitize_message, session_exited,
     usage_to_snake,
 };
 use crate::error::{Code, WithCode, coded, fail};
@@ -336,35 +336,29 @@ fn handle_acp_update(hub: &Hub, lease: GenLease, message: &Value) {
         .unwrap_or("");
     hub.with(|state| {
         state.with_projection(lease, ProviderProjection::as_acp_mut, |state, turn| {
-            let Some(execution) = turn.execution else {
+            let Some(prompt) = turn.prompt.as_mut() else {
                 return;
             };
-            state.touch_provider(execution.key());
+            state.touch_provider(prompt.execution.key());
             if acp::update_confirms_prompt(kind) {
-                state.mark_turn_started(execution, None);
+                state.mark_turn_started(prompt.execution, None);
             }
-            apply_acp_update(state, execution, turn, update, kind);
+            apply_acp_update(state, prompt, update, kind);
         })
     });
 }
 
 /// Record what one `session/update` says about the execution whose prompt
 /// is running.
-fn apply_acp_update(
-    state: &mut State,
-    execution: ExecLease,
-    turn: &mut AcpTurnState,
-    update: &Value,
-    kind: &str,
-) {
-    let tool_title = |turn: &AcpTurnState| {
+fn apply_acp_update(state: &mut State, prompt: &mut PromptTurn, update: &Value, kind: &str) {
+    let tool_title = |prompt: &PromptTurn| {
         update
             .get("title")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| {
                 let id = update.get("toolCallId").and_then(Value::as_str)?;
-                turn.tool_titles.get(id).cloned()
+                prompt.tool_titles.get(id).cloned()
             })
             .or_else(|| {
                 update
@@ -380,13 +374,13 @@ fn apply_acp_update(
                 .pointer("/content/text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            turn.chunk(text);
+            prompt.chunk(text);
             None
         }
         "tool_call" => {
-            let tool = tool_title(turn);
+            let tool = tool_title(prompt);
             if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
-                turn.tool_titles.insert(id.to_owned(), tool.clone());
+                prompt.tool_titles.insert(id.to_owned(), tool.clone());
             }
             let summary = update
                 .get("rawInput")
@@ -405,7 +399,7 @@ fn apply_acp_update(
                     .filter_map(|block| block.pointer("/content/text").and_then(Value::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
-                MessageBody::tool_result(&tool_title(turn), status == "completed", &summary)
+                MessageBody::tool_result(&tool_title(prompt), status == "completed", &summary)
             })
         }
         "notice" => Some(MessageBody::notice(
@@ -419,16 +413,16 @@ fn apply_acp_update(
     };
     if let Some(body) = body {
         // Chunks join until another message interrupts them.
-        flush_chunks(state, turn);
-        append_to(state, execution, body);
+        flush_chunks(state, prompt);
+        append_to(state, prompt.execution, body);
     }
 }
 
 /// Record the agent's text since the last message, as one message of the
 /// execution that produced it.
-fn flush_chunks(state: &mut State, turn: &mut AcpTurnState) {
-    if let Some((execution, text)) = turn.flush_chunks() {
-        append_to(state, execution, MessageBody::assistant(&text));
+fn flush_chunks(state: &mut State, prompt: &mut PromptTurn) {
+    if let Some(text) = prompt.take_chunks() {
+        append_to(state, prompt.execution, MessageBody::assistant(&text));
     }
 }
 
@@ -483,12 +477,13 @@ fn handle_acp_request(
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let handled = hub.with(|state| {
         state.with_projection(lease, ProviderProjection::as_acp_mut, |state, turn| {
-            let Some(execution) = turn.execution else {
+            let Some(prompt) = turn.prompt.as_mut() else {
                 return AgentRequest::Ignored;
             };
+            let execution = prompt.execution;
             state.mark_turn_started(execution, None);
             state.touch_provider(execution.key());
-            flush_chunks(state, turn);
+            flush_chunks(state, prompt);
             open_acp_request(state, execution, &id, method, &params)
         })
     });
@@ -571,12 +566,10 @@ fn open_acp_request(
 /// text is recorded once.
 fn settle_prompt_at_exit(state: &mut State, lease: GenLease, reason: &str) {
     state.with_projection(lease, ProviderProjection::as_acp_mut, |state, turn| {
-        let Some(execution) = turn.execution else {
+        let Some(ended) = turn.prompt.take() else {
             return;
         };
-        let Some(ended) = turn.end(execution) else {
-            return;
-        };
+        let execution = ended.execution;
         if !ended.pending_chunks.is_empty() {
             append_to(
                 state,
@@ -869,7 +862,10 @@ mod tests {
             })),
         );
         let text_at = hub.with(|state| match state.projection(generation) {
-            Some(ProviderProjection::Acp(turn)) => Some(turn.final_text.as_ptr()),
+            Some(ProviderProjection::Acp(turn)) => turn
+                .prompt
+                .as_ref()
+                .map(|prompt| prompt.final_text.as_ptr()),
             _ => None,
         });
 
