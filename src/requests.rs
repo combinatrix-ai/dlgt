@@ -1,8 +1,7 @@
 //! Requests: input that only the caller can give. A Session is `blocked`
 //! while the execution it runs has at least one pending Request.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 
@@ -226,23 +225,49 @@ impl AnswerAttempt {
 
 /// Whether the answer of one attempt may still go to its provider: open
 /// from the hand-off until the Request stops waiting for that answer. The
-/// provider's writer reads it without the Hub's lock, right before it
-/// writes the answer, so an answer that waited in its queue past that point
-/// is withheld rather than written.
+/// provider's writer runs its first non-blocking write under this gate's
+/// lock so `close` and the first byte entering the pipe are mutually
+/// exclusive; the writer never takes the Hub lock, so the lock order is
+/// strictly `Hub -> DeliveryGate`.
 #[derive(Debug, Clone)]
-pub struct DeliveryGate(Arc<AtomicBool>);
+pub struct DeliveryGate(Arc<Mutex<bool>>);
 
 impl DeliveryGate {
     pub fn open() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self(Arc::new(Mutex::new(true)))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
     pub fn close(&self) {
-        self.0.store(false, Ordering::Release);
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *open = false;
     }
 
+    #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `action` only while the gate stays open, holding the gate lock
+    /// across `action` so `close` cannot complete before a non-blocking
+    /// first write finishes. `action` must not block or acquire the Hub lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
+    pub fn try_while_open<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*open {
+            return None;
+        }
+        Some(action())
     }
 }
 

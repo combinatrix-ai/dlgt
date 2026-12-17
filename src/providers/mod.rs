@@ -191,10 +191,15 @@ impl ProviderStdin {
         let mut written = 0;
         while written < line.len() {
             let unstarted = written == 0 && gate.is_some();
-            if unstarted && gate.is_some_and(|gate| !gate.is_open()) {
-                return Ok(Written::Withheld);
-            }
-            match self.0.write(&line[written..]) {
+            let step = if let Some(gate) = gate.filter(|_| written == 0) {
+                let Some(step) = gate.try_while_open(|| self.0.write(&line[written..])) else {
+                    return Ok(Written::Withheld);
+                };
+                step
+            } else {
+                self.0.write(&line[written..])
+            };
+            match step {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(count) => written += count,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -511,5 +516,44 @@ mod tests {
         assert_eq!(started[filled], b'a');
         assert_eq!(rest.len() + 1, expected.len(), "the line was torn");
         assert_eq!(rest[..], expected[1..]);
+    }
+
+    #[test]
+    fn closing_a_gate_while_the_pipe_is_full_never_races_past_the_first_write() {
+        for iteration in 0..500 {
+            let (mut reader, mut stdin) = pipe();
+            let filled = fill(&mut stdin);
+            let gate = DeliveryGate::open();
+            let writer_gate = gate.clone();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let writer_barrier = std::sync::Arc::clone(&barrier);
+            let writer = std::thread::spawn(move || {
+                writer_barrier.wait();
+                stdin
+                    .write_line(b"stale answer\n", Some(&writer_gate))
+                    .map_err(|error| error.kind())
+            });
+
+            barrier.wait();
+            // Close the gate while the pipe is still completely full, then
+            // immediately drain it so any unsynchronized write after close
+            // would succeed.
+            gate.close();
+            let mut drained = vec![0; filled];
+            assert!(reader.read_exact(&mut drained).is_ok());
+
+            let outcome = writer.join().ok();
+            assert_eq!(
+                outcome,
+                Some(Ok(Written::Withheld)),
+                "stale write leaked after gate closed on iteration {iteration}"
+            );
+            let mut extra = Vec::new();
+            assert!(reader.read_to_end(&mut extra).is_ok());
+            assert!(
+                extra.is_empty(),
+                "stale bytes leaked on iteration {iteration}: {extra:?}"
+            );
+        }
     }
 }
