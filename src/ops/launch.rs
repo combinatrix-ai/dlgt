@@ -286,14 +286,21 @@ impl Daemon {
                     Some(Code::SessionBusy | Code::SessionBlocked)
                 ) =>
             {
-                let session_id = self
+                let (session, published) = self
                     .hub
-                    .with(|state| state.session(key))
+                    .with(|state| (state.session(key), state.is_published(key)));
+                let session_id = session
                     .map(|session| session.id.clone())
                     .unwrap_or_default();
-                return Err(error.context(format!(
+                let error = error.context(format!(
                     "initial prompt for Session {session_id} was not accepted"
-                )));
+                ));
+                return Err(SessionLaunchFailure::initial_prompt_refused(
+                    &session_id,
+                    published,
+                    &error,
+                )
+                .into());
             }
             Err(error) => {
                 runtime.handle.force_stop();
@@ -719,7 +726,7 @@ pub(crate) struct SessionLaunchFailure {
     published: bool,
     code: &'static str,
     message: String,
-    hint: String,
+    hint: Option<String>,
     action: Option<String>,
     auth_methods: Option<Vec<String>>,
     detail: Option<String>,
@@ -770,10 +777,26 @@ impl SessionLaunchFailure {
             } else {
                 format!("{error:#}")
             },
-            hint,
+            hint: Some(hint),
             action,
             auth_methods,
             detail: detail.filter(|detail| !detail.is_empty()),
+        }
+    }
+
+    /// A create whose initial prompt lost the Session it launched to another
+    /// request's prompt. The launch itself succeeded, so there is no stderr
+    /// or provider command to offer: the error only names the Session.
+    fn initial_prompt_refused(session_id: &str, published: bool, error: &anyhow::Error) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            published,
+            code: crate::error::code_of(error).map_or("INTERNAL", Code::as_str),
+            message: format!("{error:#}"),
+            hint: None,
+            action: None,
+            auth_methods: None,
+            detail: None,
         }
     }
 
@@ -791,7 +814,7 @@ impl SessionLaunchFailure {
             launch_id,
         );
         if let Some(error) = response.error.as_mut() {
-            error.hint = Some(self.hint.clone());
+            error.hint.clone_from(&self.hint);
             error.action.clone_from(&self.action);
             error.auth_methods.clone_from(&self.auth_methods);
             error.detail.clone_from(&self.detail);
@@ -863,6 +886,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{ProviderReservation, SessionLaunchFailure, generate_alias, generate_internal_id};
+    use crate::error::Code;
     use crate::protocol::ApprovalsMode;
     use crate::provider::Agent;
     use crate::state::{Hub, NewSession, State};
@@ -912,6 +936,25 @@ mod tests {
         );
         assert_eq!(quiet.code, "ALIAS_IN_USE");
         assert_eq!(quiet.detail, None);
+    }
+
+    #[test]
+    fn a_refused_initial_prompt_names_the_session_without_launch_diagnostics() {
+        for code in [Code::SessionBusy, Code::SessionBlocked] {
+            let error = crate::error::coded(code, "the Session took another prompt")
+                .context("initial prompt for Session codex:thread-1 was not accepted");
+            let response =
+                SessionLaunchFailure::initial_prompt_refused("codex:thread-1", true, &error)
+                    .response("req_1".to_owned());
+            let encoded = serde_json::to_value(&response)
+                .unwrap_or_else(|error| panic!("failed to encode the response: {error}"));
+            let error = &encoded["error"];
+            assert_eq!(error["code"], code.as_str());
+            assert_eq!(error["session_id"], "codex:thread-1");
+            for absent in ["launch_id", "hint", "action", "detail"] {
+                assert!(error.get(absent).is_none(), "{absent} in {error}");
+            }
+        }
     }
 
     #[test]

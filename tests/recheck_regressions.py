@@ -1675,7 +1675,7 @@ class RecheckRegressions(unittest.TestCase):
             other = h.rpc("session.send", {"session": session, "request_id": "other", "prompt": "hold-other"})
             self.assertIn("result", other, (harness, other))
             created = h.receive(create)
-            self.assertEqual(created.get("error", {}).get("code"), "SESSION_BUSY", (harness, created))
+            self.assert_refused_create(created, "SESSION_BUSY", session)
             self.assertEqual(h.state(session)["session"]["state"], "busy", harness)
             steered = h.rpc(
                 "session.send",
@@ -1688,6 +1688,36 @@ class RecheckRegressions(unittest.TestCase):
                 (1, "completed", "fake:done"),
                 (harness, latest),
             )
+
+    def test_a_create_never_answers_for_the_request_another_prompt_opened_first(self) -> None:
+        create, session = self.create_paused_before_initial_submit("codex", "create-blocked")
+        h = self.harness
+        other = h.rpc("session.send", {"session": session, "request_id": "other", "prompt": "ask-other"})
+        self.assertIn("result", other, other)
+        h.wait_state(session, "blocked")
+        created = h.receive(create)
+        self.assert_refused_create(created, "SESSION_BLOCKED", session)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [request["id"] for request in state["requests"]]),
+            ("blocked", ["r1"]),
+            state,
+        )
+        answered = h.rpc("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.assertIn("result", answered, answered)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (1, "completed", "allowed"),
+            latest,
+        )
+
+    def assert_refused_create(self, created: dict, code: str, session: str) -> None:
+        """A create whose prompt lost its Session names it, and nothing else."""
+        error = created.get("error", {})
+        self.assertEqual((error.get("code"), error.get("session_id")), (code, session), created)
+        for absent in ("launch_id", "detail", "hint", "action"):
+            self.assertNotIn(absent, error, created)
 
     def test_a_create_whose_restart_is_still_starting_is_a_launch_failure(self) -> None:
         create, session = self.create_paused_before_initial_submit("codex", "create-starting")
