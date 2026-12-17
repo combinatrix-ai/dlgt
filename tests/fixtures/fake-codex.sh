@@ -11,6 +11,11 @@
 # Before it acknowledges turn/start number N (counted per process):
 #   DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN=N   reports that another turn completed
 #   DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN=N    reports the whole turn N
+#   DLGT_FAKE_HOLD_ACK_AFTER_REPORT=<path>   then acknowledges it only once
+#                                            <path> exists
+# DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
+# already ended; DLGT_FAKE_FINISH_BEFORE_INTERRUPT=1 ends a held turn on its
+# own just before it reads the interrupt.
 
 if [ -n "${DLGT_FAKE_PID_LOG:-}" ]; then
   printf '%s\n' "$$" >>"$DLGT_FAKE_PID_LOG"
@@ -25,6 +30,7 @@ fi
 thread=thread-$$
 turn=
 turns=0
+finished=
 holding=0
 asking=0
 
@@ -41,10 +47,12 @@ finish() {
   item="{\"type\":\"agentMessage\",\"id\":\"msg-$turns\",\"text\":\"$1\"}"
   notify item/completed "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"item\":$item}"
   notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"items\":[$item]}}"
+  finished="$finished $turn"
   holding=0
 }
 finish_empty() {
   notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"items\":[]}}"
+  finished="$finished $turn"
   holding=0
 }
 
@@ -114,6 +122,10 @@ while IFS= read -r line; do
       if [ "$turns" = "${DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN:-}" ]; then
         notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
         finish "fake:$text"
+        if [ -n "${DLGT_FAKE_HOLD_ACK_AFTER_REPORT:-}" ]; then
+          printf '%s\n' "$turn" >"${DLGT_FAKE_TURN_START_SEEN:-/dev/null}"
+          while [ ! -e "$DLGT_FAKE_HOLD_ACK_AFTER_REPORT" ]; do sleep 0.02; done
+        fi
         reply "{\"turn\":{\"id\":\"$turn\"}}"
         continue
       fi
@@ -168,6 +180,18 @@ while IFS= read -r line; do
       [ "$holding" = 1 ] && finish "fake:$(text_of)"
       ;;
     *'"method":"turn/interrupt"'*)
+      target=$(printf '%s' "$line" | sed -n 's/.*"turnId":"\([^"]*\)".*/\1/p')
+      if [ -n "${DLGT_FAKE_FINISH_BEFORE_INTERRUPT:-}" ] && [ "$holding" = 1 ]; then
+        finish "fake:finished-first"
+      fi
+      if [ -n "${DLGT_FAKE_REJECT_FINISHED_INTERRUPT:-}" ]; then
+        case "$finished " in
+          *" $target "*)
+            printf '{"id":%s,"error":{"code":-32600,"message":"turn %s is not running"}}\n' "$id" "$target"
+            continue
+            ;;
+        esac
+      fi
       [ -z "${DLGT_FAKE_INTERRUPT_REPLY_LAST:-}" ] && reply '{}'
       if [ "$asking" = 1 ]; then
         notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"srv-$turns\"}"

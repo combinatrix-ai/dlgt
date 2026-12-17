@@ -553,6 +553,14 @@ impl State {
             .is_some_and(|cancel| cancel.pending_controls > 0)
     }
 
+    /// The provider already reported the end of the canceled execution
+    /// `lease` names, while some of its cancel controls are still pending.
+    pub fn cancel_provider_finished(&self, lease: ExecLease) -> bool {
+        self.active(lease)
+            .and_then(|execution| execution.cancel)
+            .is_some_and(|cancel| cancel.provider_finished)
+    }
+
     /// The execution `lease` names is terminal and no longer owns its
     /// Session.
     pub fn cancel_execution_complete(&self, lease: ExecLease) -> bool {

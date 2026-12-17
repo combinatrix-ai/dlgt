@@ -149,30 +149,29 @@ impl Daemon {
             .name("dlgt-codex-cancel".to_owned())
             .spawn(move || {
                 loop {
-                    let polled = hub.with(|state| {
-                        cancel_target_is_current(state, execution)
-                            .then(|| {
-                                state.execution_of(execution).map(|execution| {
-                                    execution.provider_turn_id().map(str::to_owned)
-                                })
-                            })
-                            .flatten()
-                    });
-                    let Some(provider_turn_id) = polled else {
-                        return;
+                    let provider_turn_id = match hub.with(|state| codex_interrupt(state, execution))
+                    {
+                        CodexInterrupt::Settled => return,
+                        CodexInterrupt::Unnamed => None,
+                        CodexInterrupt::Turn(provider_turn_id) => Some(provider_turn_id),
                     };
                     if let Some(provider_turn_id) = provider_turn_id {
                         if let Err(error) = control.interrupt_turn(&thread_id, &provider_turn_id) {
-                            fail_cancelled_turn(&hub, execution, &error.to_string());
-                            control.force_stop();
+                            // Codex refuses to interrupt a turn that ended on
+                            // its own while the interrupt was on its way:
+                            // only a refusal for a turn it still runs fails
+                            // the Session.
+                            let message = sanitize_message(&error.to_string());
+                            let failed = hub.with(|state| {
+                                matches!(codex_interrupt(state, execution), CodexInterrupt::Turn(_))
+                                    && state.fail_execution(execution, "cancel_failed", &message)
+                            });
+                            if failed {
+                                control.force_stop();
+                            }
                             return;
                         }
-                        hub.with(|state| {
-                            if state.finish_cancel_control(execution) {
-                                let _ =
-                                    state.settle_canceled_turn(execution, Some(&provider_turn_id));
-                            }
-                        });
+                        hub.with(|state| state.finish_cancel_control(execution));
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -338,6 +337,35 @@ fn cancel_target_is_current(state: &State, execution: ExecLease) -> bool {
             .is_some_and(|lifecycle| lifecycle.public_state() == SessionState::Quiescing)
 }
 
+/// What the Codex cancel of an execution still has to send.
+#[derive(Debug, PartialEq, Eq)]
+enum CodexInterrupt {
+    /// Nothing: the cancel no longer owns its Session, or Codex reported
+    /// the end of the turn on its own and the interrupt settled unsent.
+    Settled,
+    /// The `turn/start` response has not named the turn yet.
+    Unnamed,
+    /// Interrupt this provider turn.
+    Turn(String),
+}
+
+fn codex_interrupt(state: &mut State, execution: ExecLease) -> CodexInterrupt {
+    if !cancel_target_is_current(state, execution) {
+        return CodexInterrupt::Settled;
+    }
+    if state.cancel_provider_finished(execution) {
+        // An interrupt could only reach a turn that is already over.
+        state.finish_cancel_control(execution);
+        return CodexInterrupt::Settled;
+    }
+    state
+        .execution_of(execution)
+        .and_then(ExecView::provider_turn_id)
+        .map_or(CodexInterrupt::Unnamed, |provider_turn_id| {
+            CodexInterrupt::Turn(provider_turn_id.to_owned())
+        })
+}
+
 fn fail_cancelled_turn(hub: &Hub, execution: ExecLease, message: &str) {
     hub.with(|state| state.fail_execution(execution, "cancel_failed", &sanitize_message(message)));
 }
@@ -382,4 +410,122 @@ pub(crate) fn spawn_claude_cancel_control(
                 settle_claude_cancel(state, execution);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{CodexInterrupt, claim_cancel, codex_interrupt};
+    use crate::protocol::{ApprovalsMode, SessionState, TurnState};
+    use crate::providers::codex_events::{CodexTurns, apply_notification, bind_turn};
+    use crate::state::{ExecLease, ExecView, NewSession, State};
+
+    /// A Codex Session whose first execution waits for the `turn/start`
+    /// response that names its turn.
+    fn awaiting_start() -> (State, CodexTurns, ExecLease) {
+        let mut store = State::default();
+        store
+            .insert_session(&NewSession {
+                id: "codex:thread-1",
+                alias: "@worker",
+                title: "worker",
+                agent: "codex",
+                cwd: "/tmp",
+                model: None,
+                effort: None,
+                harness_options: &[],
+                approvals: ApprovalsMode::Ask,
+            })
+            .unwrap_or_else(|error| panic!("failed to insert session: {error}"));
+        let key = store.key("codex:thread-1");
+        assert!(store.set_session_running(key));
+        assert!(store.set_session_state(key, SessionState::Idle));
+        let execution = store
+            .insert_turn("turn_1", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+        (store, CodexTurns::default(), execution)
+    }
+
+    fn report(store: &mut State, turns: &mut CodexTurns, message: &Value) {
+        let lease = store.lease(store.key("codex:thread-1"));
+        apply_notification(store, lease, turns, message.clone())
+            .unwrap_or_else(|error| panic!("failed to apply {message}: {error}"));
+    }
+
+    fn started(turn: &str) -> Value {
+        json!({"method": "turn/started",
+               "params": {"threadId": "thread-1", "turn": {"id": turn, "items": []}}})
+    }
+
+    fn completed(turn: &str) -> Value {
+        json!({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {
+               "id": turn, "status": "completed",
+               "items": [{"type": "agentMessage", "id": "msg-1", "text": "done"}]}}})
+    }
+
+    fn settled_idle(store: &State, execution: ExecLease) {
+        assert_eq!(
+            store
+                .get_session("codex:thread-1")
+                .map(|session| session.state),
+            Some(SessionState::Idle)
+        );
+        assert_eq!(
+            store.execution_of(execution).map(ExecView::state),
+            Some(TurnState::Canceled)
+        );
+        assert!(
+            store
+                .read_events(Some(execution.key()), 0)
+                .iter()
+                .any(|event| event.kind == "provider.quiesced")
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ended_before_its_start_response_is_never_interrupted() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        report(&mut store, &mut turns, &started("provider-turn"));
+        report(&mut store, &mut turns, &completed("provider-turn"));
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        assert_eq!(
+            codex_interrupt(&mut store, execution),
+            CodexInterrupt::Unnamed
+        );
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
+
+        assert_eq!(
+            codex_interrupt(&mut store, execution),
+            CodexInterrupt::Settled,
+            "the cancel interrupts a turn Codex already reported over"
+        );
+        settled_idle(&store, execution);
+    }
+
+    #[test]
+    fn a_turn_that_ends_while_its_interrupt_is_sent_settles_the_cancel() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind provider-turn: {error}"));
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        assert_eq!(
+            codex_interrupt(&mut store, execution),
+            CodexInterrupt::Turn("provider-turn".to_owned())
+        );
+
+        // Codex ends the turn on its own before it reads the interrupt, and
+        // then refuses the interrupt.
+        report(&mut store, &mut turns, &completed("provider-turn"));
+
+        assert_eq!(
+            codex_interrupt(&mut store, execution),
+            CodexInterrupt::Settled
+        );
+        settled_idle(&store, execution);
+    }
 }

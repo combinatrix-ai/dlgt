@@ -3,7 +3,7 @@ pub(crate) mod acp_runtime;
 pub(crate) mod claude;
 mod claude_runtime;
 pub(crate) mod codex;
-mod codex_events;
+pub(crate) mod codex_events;
 pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;

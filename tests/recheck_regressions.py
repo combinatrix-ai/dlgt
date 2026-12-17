@@ -768,6 +768,57 @@ class RecheckRegressions(unittest.TestCase):
         ]
         self.assertEqual(said, [(1, "fake:first"), (2, "fake:second")])
 
+    def test_a_cancel_never_interrupts_a_turn_codex_ended_before_its_start_response(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        reported = h.root / "turn-reported"
+        release = h.root / "ack-release"
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_HOLD_ACK_AFTER_REPORT": str(release),
+            "DLGT_FAKE_TURN_START_SEEN": str(reported),
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 5
+        while not reported.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(reported.exists(), "fake Codex did not report the turn before its start response")
+        # The turn's start and completion reach dlgt before the cancel does.
+        time.sleep(0.2)
+        cancel = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.3)
+        release.touch()
+        canceled = h.receive(cancel)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        h.wait_state(session, "idle")
+        self.assertNotIn('"method":"turn/interrupt"', log.read_text())
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-early", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
+    def test_a_turn_codex_ends_while_its_interrupt_is_on_the_way_settles_the_cancel(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        extra = {
+            "DLGT_FAKE_FINISH_BEFORE_INTERRUPT": "1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session = h.create("codex", "hold-race", extra)["result"]["session"]["id"]
+        h.wait_state(session, "busy")
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        h.wait_state(session, "idle")
+        self.assertEqual(log.read_text().count('"method":"turn/interrupt"'), 1)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-race", "prompt": "next"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:next")
+
     def test_a_turn_codex_starts_on_its_own_can_be_canceled(self) -> None:
         h = self.harness
         log = h.root / "codex.log"
