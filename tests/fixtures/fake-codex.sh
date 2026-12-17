@@ -13,6 +13,10 @@
 #   DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN=N    reports the whole turn N
 #   DLGT_FAKE_HOLD_ACK_AFTER_REPORT=<path>   then acknowledges it only once
 #                                            <path> exists
+#   DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN=N
+#                                            then reports another whole turn
+# DLGT_FAKE_FOREIGN_ERROR_AT_TURN=N reports errors of another turn while turn
+# N runs.
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
 # already ended; DLGT_FAKE_FINISH_BEFORE_INTERRUPT=1 ends a held turn on its
 # own just before it reads the interrupt.
@@ -122,6 +126,13 @@ while IFS= read -r line; do
       if [ "$turns" = "${DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN:-}" ]; then
         notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
         finish "fake:$text"
+        if [ "$turns" = "${DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN:-}" ]; then
+          foreign_item='{"type":"agentMessage","id":"msg-foreign","text":"WRONG"}'
+          notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-foreign\",\"items\":[]}}"
+          notify item/completed "{\"threadId\":\"$thread\",\"turnId\":\"turn-foreign\",\"item\":$foreign_item}"
+          notify error "{\"threadId\":\"$thread\",\"turnId\":\"turn-foreign\",\"willRetry\":false,\"error\":{\"message\":\"WRONG-ERROR\"}}"
+          notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-foreign\",\"status\":\"completed\",\"items\":[$foreign_item]}}"
+        fi
         if [ -n "${DLGT_FAKE_HOLD_ACK_AFTER_REPORT:-}" ]; then
           printf '%s\n' "$turn" >"${DLGT_FAKE_TURN_START_SEEN:-/dev/null}"
           while [ ! -e "$DLGT_FAKE_HOLD_ACK_AFTER_REPORT" ]; do sleep 0.02; done
@@ -131,6 +142,10 @@ while IFS= read -r line; do
       fi
       reply "{\"turn\":{\"id\":\"$turn\"}}"
       notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
+      if [ "$turns" = "${DLGT_FAKE_FOREIGN_ERROR_AT_TURN:-}" ]; then
+        notify error "{\"threadId\":\"$thread\",\"turnId\":\"turn-foreign\",\"willRetry\":true,\"attempt\":1,\"error\":{\"message\":\"FOREIGN-RETRY\"}}"
+        notify error "{\"threadId\":\"$thread\",\"turnId\":\"turn-foreign\",\"willRetry\":false,\"error\":{\"message\":\"FOREIGN-ERROR\"}}"
+      fi
       case "$text" in
         hold*) holding=1 ;;
         close-output*)

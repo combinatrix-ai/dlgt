@@ -768,6 +768,39 @@ class RecheckRegressions(unittest.TestCase):
         ]
         self.assertEqual(said, [(1, "fake:first"), (2, "fake:second")])
 
+    def test_another_turn_reported_before_the_start_response_never_becomes_an_execution(self) -> None:
+        h = self.harness
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN": "2",
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "foreign-turn", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        history = self.history_of(session)
+        results = [
+            (result.get("execution_seq"), result.get("status"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(results, [(1, "completed"), (2, "completed")], history)
+        self.assertNotIn("WRONG", json.dumps(history))
+
+    def test_an_error_of_another_turn_never_reaches_the_running_execution(self) -> None:
+        h = self.harness
+        session = h.create("codex", "first", {"DLGT_FAKE_FOREIGN_ERROR_AT_TURN": "1"})["result"]["session"]["id"]
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["final_text"]), (1, "fake:first"), latest)
+        self.assertNotIn("FOREIGN", json.dumps(self.history_of(session)))
+        self.assertNotIn("provider.retrying", self.events_of(session))
+
     def test_a_cancel_never_interrupts_a_turn_codex_ended_before_its_start_response(self) -> None:
         h = self.harness
         log = h.root / "codex.log"

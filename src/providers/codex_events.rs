@@ -278,9 +278,11 @@ fn review_action(action: &Value) -> (&'static str, String) {
     }
 }
 
-fn notice(state: &mut State, key: SessionKey, text: Option<&Value>) {
+/// Append `text` as a notice of the execution numbered `execution`, or of
+/// the active one when it names none.
+fn notice(state: &mut State, key: SessionKey, execution: Option<i64>, text: Option<&Value>) {
     if let Some(text) = text.and_then(Value::as_str).filter(|text| !text.is_empty()) {
-        state.append_message(key, MessageBody::notice(text));
+        state.append_execution_message(key, execution, MessageBody::notice(text));
     }
 }
 
@@ -305,24 +307,55 @@ pub fn apply_notification(
 }
 
 /// Bind the turn Codex named in its `turn/start` response to `execution`,
-/// which submitted it, then apply the notifications held while it waited:
-/// those that name that turn reach `execution`, and any other is handled as
-/// one that arrives now.
+/// which submitted it, then apply the notifications held while it waited
+/// for its own turn. A held notification naming any other turn never
+/// reaches an execution, this one or one it would start: it is an unmatched
+/// diagnostic.
 pub fn bind_turn(
     state: &mut State,
     turns: &mut CodexTurns,
     execution: ExecLease,
     provider_turn_id: &str,
 ) -> Result<()> {
-    if state.mark_turn_started(execution, Some(provider_turn_id)) {
+    let bound = state.mark_turn_started(execution, Some(provider_turn_id));
+    if bound {
         turns.bind(state, provider_turn_id, execution);
     }
     let lease = execution.gen_lease();
     let mut applied = Ok(());
     for message in std::mem::take(&mut turns.early) {
-        applied = applied.and(apply_notification(state, lease, turns, message));
+        if bound && turn_named(&message) == Some(provider_turn_id) {
+            applied = applied.and(apply_notification(state, lease, turns, message));
+        } else {
+            record_unmatched(state, lease.key(), &message);
+        }
     }
     applied
+}
+
+/// The provider turn a notification names, if it names one.
+fn turn_named(message: &Value) -> Option<&str> {
+    let params = message.get("params")?;
+    let turn = match message.get("method").and_then(Value::as_str)? {
+        "turn/started" | "turn/completed" => params.pointer("/turn/id"),
+        "item/started" | "item/completed" | "item/autoApprovalReview/completed" | "error" => {
+            params.get("turnId")
+        }
+        _ => None,
+    };
+    turn?.as_str()
+}
+
+/// Record a notification naming a turn no execution of this generation
+/// runs as the diagnostic it is. Items of such a turn are ignored.
+fn record_unmatched(state: &mut State, key: SessionKey, message: &Value) {
+    let kind = match message.get("method").and_then(Value::as_str) {
+        Some("turn/started") => "provider.turn_started_unmatched",
+        Some("turn/completed") => "provider.completion_unmatched",
+        Some("error") => "provider.error_unmatched",
+        _ => return,
+    };
+    state.record_event(Some(key), None, kind);
 }
 
 /// Whether a notification of this Session's thread names a turn this
@@ -332,16 +365,10 @@ fn names_unbound_turn(
     turns: &CodexTurns,
     message: &Value,
 ) -> Result<bool> {
-    let params = message.get("params").unwrap_or(&Value::Null);
-    let turn = match message.get("method").and_then(Value::as_str) {
-        Some("turn/started" | "turn/completed") => params.pointer("/turn/id"),
-        Some("item/started" | "item/completed" | "item/autoApprovalReview/completed" | "error") => {
-            params.get("turnId")
+    match turn_named(message) {
+        Some(turn) if !turns.bound.contains_key(turn) => {
+            codex_thread_matches(session, message.get("params").unwrap_or(&Value::Null))
         }
-        _ => None,
-    };
-    match turn.and_then(Value::as_str) {
-        Some(turn) if !turns.bound.contains_key(turn) => codex_thread_matches(session, params),
         _ => Ok(false),
     }
 }
@@ -403,9 +430,16 @@ fn apply_to_bound(
             if !codex_thread_matches(session, params)? {
                 return Ok(());
             }
-            let execution = match params.get("turnId").and_then(Value::as_str) {
-                Some(provider_turn_id) => turns.bound.get(provider_turn_id).copied(),
-                None => state.active_execution(lease),
+            // An error belongs to the execution its turn is bound to; one
+            // naming a turn no execution of this generation runs reaches
+            // none of them.
+            let execution = match owner(turns, params) {
+                Owner::Session => state.active_execution(lease),
+                Owner::Execution(execution) => Some(execution),
+                Owner::Unbound => {
+                    record_unmatched(state, key, &message);
+                    return Ok(());
+                }
             };
             let turn_id = execution
                 .and_then(|execution| state.execution_of(execution))
@@ -419,7 +453,12 @@ fn apply_to_bound(
                 state.record_provider_retry_event(Some(key), turn_id.as_deref(), attempt);
             } else {
                 state.record_event(Some(key), turn_id.as_deref(), "provider.error");
-                notice(state, key, params.pointer("/error/message"));
+                notice(
+                    state,
+                    key,
+                    execution.map(ExecLease::seq),
+                    params.pointer("/error/message"),
+                );
             }
         }
         "turn/completed" => {
@@ -536,6 +575,7 @@ fn apply_to_bound(
             notice(
                 state,
                 key,
+                None,
                 params.get("message").or_else(|| params.get("summary")),
             );
         }
@@ -809,6 +849,20 @@ mod tests {
         json!({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {
                "id": turn, "status": "completed",
                "items": [{"type": "agentMessage", "id": "msg-1", "text": text}]}}})
+    }
+
+    fn error(turn: &str, will_retry: bool, text: &str) -> serde_json::Value {
+        json!({"method": "error", "params": {"threadId": "thread-1", "turnId": turn,
+               "willRetry": will_retry, "error": {"message": text}}})
+    }
+
+    /// The kinds of the events recorded for the Session.
+    fn event_kinds(store: &State) -> Vec<String> {
+        store
+            .read_events(Some(store.key("codex:thread-1")), 0)
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
     }
 
     fn denied(turn: &str) -> serde_json::Value {
@@ -1396,6 +1450,110 @@ mod tests {
         );
         assert_eq!(owners(&store), [("assistant".to_owned(), Some(1))]);
         assert_eq!(state(&store), Some(SessionState::Idle));
+    }
+
+    #[test]
+    fn a_held_report_of_another_turn_never_reaches_or_becomes_an_execution() {
+        let mut store = ready_store("codex");
+        let key = store.key("codex:thread-1");
+        let execution = store
+            .insert_turn("turn_1", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+        let mut turns = CodexTurns::default();
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                started("provider-turn"),
+                answered("provider-turn", "early answer"),
+                completed("provider-turn", "early answer"),
+                started("WRONG-TURN"),
+                answered("WRONG-TURN", "WRONG"),
+                error("WRONG-TURN", false, "WRONG"),
+                error("WRONG-TURN", true, "WRONG"),
+                completed("WRONG-TURN", "WRONG"),
+            ],
+        );
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        assert_eq!(
+            store.latest_execution_seq(key),
+            Some(1),
+            "another turn's held report started an execution"
+        );
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("early answer"))
+        );
+        assert_eq!(owners(&store), [("assistant".to_owned(), Some(1))]);
+        assert!(
+            !serde_json::to_string(&messages(&store))
+                .unwrap_or_default()
+                .contains("WRONG")
+        );
+        assert_eq!(state(&store), Some(SessionState::Idle));
+        let kinds = event_kinds(&store);
+        for kind in [
+            "provider.turn_started_unmatched",
+            "provider.error_unmatched",
+            "provider.completion_unmatched",
+        ] {
+            assert!(kinds.iter().any(|seen| seen == kind), "{kind}: {kinds:?}");
+        }
+        assert!(!kinds.iter().any(|kind| kind == "provider.error.retrying"));
+    }
+
+    #[test]
+    fn an_error_reaches_only_the_execution_its_turn_is_bound_to() {
+        let (mut store, mut turns) = busy_store();
+        let key = store.key("codex:thread-1");
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                error("WRONG-TURN", false, "WRONG"),
+                error("WRONG-TURN", true, "WRONG"),
+                completed("provider-turn", "first answer"),
+            ],
+        );
+        assert!(messages(&store).is_empty(), "{:?}", messages(&store));
+        let kinds = event_kinds(&store);
+        assert!(kinds.iter().any(|kind| kind == "provider.error_unmatched"));
+        assert!(!kinds.iter().any(|kind| kind == "provider.error.retrying"));
+
+        let second = store
+            .insert_turn("turn_2", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+        bind_turn(&mut store, &mut turns, second, "provider-turn-2")
+            .unwrap_or_else(|error| panic!("failed to bind turn_2: {error}"));
+        apply_all(
+            &mut store,
+            &mut turns,
+            &[
+                // The first execution's turn reports an error late.
+                error("provider-turn", false, "late"),
+                error("provider-turn-2", false, "current"),
+            ],
+        );
+        let notices = messages(&store)
+            .iter()
+            .map(|message| {
+                (
+                    message["text"].as_str().unwrap_or_default().to_owned(),
+                    message["execution_seq"].as_i64(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            [
+                ("late".to_owned(), Some(1)),
+                ("current".to_owned(), Some(2))
+            ]
+        );
     }
 
     #[test]
