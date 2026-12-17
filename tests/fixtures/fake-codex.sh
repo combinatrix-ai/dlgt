@@ -7,6 +7,7 @@
 #                  finish
 #   unsolicited*   finish, then start a turn nobody submitted and hold it
 #                  until interrupted
+# DLGT_FAKE_HOLD_INITIALIZE=<path> answers initialize only once <path> exists.
 # Before it acknowledges turn/start number N (counted per process):
 #   DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN=N   reports that another turn completed
 #   DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN=N    reports the whole turn N
@@ -73,7 +74,12 @@ while IFS= read -r line; do
         *) finish denied ;;
       esac
       ;;
-    *'"method":"initialize"'*) reply '{}' ;;
+    *'"method":"initialize"'*)
+      if [ -n "${DLGT_FAKE_HOLD_INITIALIZE:-}" ]; then
+        while [ ! -e "$DLGT_FAKE_HOLD_INITIALIZE" ]; do sleep 0.02; done
+      fi
+      reply '{}'
+      ;;
     *'"method":"thread/start"'*)
       reply "{\"thread\":{\"id\":\"$thread\"},\"model\":\"fake-codex\"}"
       notify thread/started "{\"thread\":{\"id\":\"$thread\"}}"

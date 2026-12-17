@@ -51,14 +51,20 @@ impl Daemon {
     /// Accept the first prompt of a Session the caller launched, only for the
     /// generation `lease` names: a restart in between owns the Session now.
     pub(super) fn submit_initial_turn(&self, lease: GenLease, params: &Value) -> Result<Value> {
-        let (session, runtime) = self
-            .hub
-            .with(|state| (state.session(lease.key()), state.live_runtime(lease.key())));
+        let (current, session, runtime) = self.hub.with(|state| {
+            (
+                state.is_current(lease),
+                state.session(lease.key()),
+                state.live_runtime(lease.key()),
+            )
+        });
         let session = session.context("session not found").code(Code::NotFound)?;
-        let runtime = super::live_runtime(&session, runtime)?;
-        if runtime.lease != lease {
+        // Checked before the runtime: a replacement that is still starting
+        // has no runtime yet, and this launch is stale all the same.
+        if !current {
             return Err(crate::lifecycle::Refusal::Stale.into_error(&session.id));
         }
+        let runtime = super::live_runtime(&session, runtime)?;
         self.submit_turn_to(lease.key(), &session, &runtime, params)
     }
 

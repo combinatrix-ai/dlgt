@@ -1643,6 +1643,80 @@ class RecheckRegressions(unittest.TestCase):
             followup = h.rpc("session.send", {"session": session, "request_id": "replacement", "prompt": "mine"})
             self.assertIn("result", followup, (harness, followup))
 
+    def create_paused_before_initial_submit(self, harness: str, request_id: str) -> tuple[socket.socket, str]:
+        """Start a create that pauses before its initial submit; return it and its idle Session."""
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_INITIAL_SUBMIT_MS": "1500"})
+        h = self.harness
+        create = h.pending(
+            "session.create",
+            {
+                "title": "create pause",
+                "harness": harness,
+                "cwd": str(h.root),
+                "environment": h.provider_env(),
+                "request_id": request_id,
+                "prompt": "mine",
+            },
+        )
+        deadline = time.monotonic() + 5
+        session = None
+        while session is None and time.monotonic() < deadline:
+            listed = h.rpc("session.list", {}).get("result", [])
+            session = next((item["id"] for item in listed if item.get("state") == "idle"), None)
+            time.sleep(0.05)
+        self.assertIsNotNone(session, "the created Session never became idle")
+        return create, session
+
+    def test_a_create_never_stops_the_execution_another_request_started_first(self) -> None:
+        for harness in ("claude", "codex"):
+            create, session = self.create_paused_before_initial_submit(harness, f"create-busy-{harness}")
+            h = self.harness
+            other = h.rpc("session.send", {"session": session, "request_id": "other", "prompt": "hold-other"})
+            self.assertIn("result", other, (harness, other))
+            created = h.receive(create)
+            self.assertEqual(created.get("error", {}).get("code"), "SESSION_BUSY", (harness, created))
+            self.assertEqual(h.state(session)["session"]["state"], "busy", harness)
+            steered = h.rpc(
+                "session.send",
+                {"session": session, "request_id": "steer", "prompt": "done", "steer": True},
+            )
+            self.assertIn("result", steered, (harness, steered))
+            latest = h.wait_state(session, "idle")
+            self.assertEqual(
+                (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+                (1, "completed", "fake:done"),
+                (harness, latest),
+            )
+
+    def test_a_create_whose_restart_is_still_starting_is_a_launch_failure(self) -> None:
+        create, session = self.create_paused_before_initial_submit("codex", "create-starting")
+        h = self.harness
+        release = h.root / "initialize-release"
+        restart = h.pending(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_FAKE_HOLD_INITIALIZE": str(release)}),
+                "startup_timeout_ms": 10_000,
+            },
+        )
+        h.wait_state(session, "starting")
+        created = h.receive(create)
+        self.assertEqual(created.get("error", {}).get("code"), "LAUNCH_FAILED", created)
+        self.assertEqual(h.state(session)["session"]["state"], "starting")
+        release.touch()
+        restarted = h.receive(restart)
+        self.assertIn("result", restarted, restarted)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "after"})
+        self.assertIn("result", followup, followup)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["final_text"], latest.get("launch_failure")),
+            (1, "fake:after", None),
+            latest,
+        )
+
     def test_watch_prints_each_result_before_the_next_execution(self) -> None:
         h = self.harness
         session = h.create("codex", "one")["result"]["session"]["id"]

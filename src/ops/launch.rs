@@ -278,6 +278,23 @@ impl Daemon {
             }),
         ) {
             Ok(result) => result,
+            // Another request's prompt reached the published Session first.
+            // That execution is not this launch's to stop.
+            Err(error)
+                if matches!(
+                    crate::error::code_of(&error),
+                    Some(Code::SessionBusy | Code::SessionBlocked)
+                ) =>
+            {
+                let session_id = self
+                    .hub
+                    .with(|state| state.session(key))
+                    .map(|session| session.id.clone())
+                    .unwrap_or_default();
+                return Err(error.context(format!(
+                    "initial prompt for Session {session_id} was not accepted"
+                )));
+            }
             Err(error) => {
                 runtime.handle.force_stop();
                 self.fail_unpublished(lease, "initial prompt acceptance failed");
