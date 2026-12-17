@@ -3,6 +3,7 @@
 # A stand-in for `claude -p` speaking stream-json, driven by prompt keywords:
 #   hold*      stay busy until interrupted or steered
 #   ask*       request permission for a Bash call, then report the answer
+#   withdraw*  request permission for a Bash call, withdraw it, then hold
 #   question*  ask the user a question, then report the answer
 #   late*      acknowledge the prompt only after six seconds
 #   long*      answer with 12000 characters
@@ -176,6 +177,12 @@ while IFS= read -r line; do
           asking=approval
           ask_id=$((ask_id + 1))
           printf '{"type":"control_request","request_id":"ask-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch probe.txt"},"description":"Create a file"}}\n' "$ask_id"
+          ;;
+        withdraw*)
+          ask_id=$((ask_id + 1))
+          printf '{"type":"control_request","request_id":"ask-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch probe.txt"},"description":"Create a file"}}\n' "$ask_id"
+          printf '{"type":"control_cancel_request","request_id":"ask-%s"}\n' "$ask_id"
+          holding=1
           ;;
         question*)
           asking=question

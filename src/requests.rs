@@ -1,9 +1,10 @@
 //! Requests: input that only the caller can give. A Session is `blocked`
-//! while it has at least one pending Request.
+//! while the execution it runs has at least one pending Request.
 
 use anyhow::Result;
 
 use crate::error::fail;
+use crate::state::ExecLease;
 use serde_json::{Map, Value, json};
 
 /// Pending Requests published per Session in one response.
@@ -175,7 +176,8 @@ pub struct RequestDraft {
 pub struct RequestRecord {
     /// Short per-Session ordinal: `r1`, `r2`, ...
     pub id: String,
-    pub execution_seq: Option<i64>,
+    /// The execution the Request blocks.
+    execution: Option<ExecLease>,
     pub created_at_ms: i64,
     pub draft: RequestDraft,
     pub resolution: Option<Resolution>,
@@ -239,13 +241,28 @@ impl RequestRecord {
         )
     }
 
+    /// The execution the Request blocks.
+    pub const fn execution(&self) -> Option<ExecLease> {
+        self.execution
+    }
+
+    pub fn execution_seq(&self) -> Option<i64> {
+        self.execution.map(ExecLease::seq)
+    }
+
     pub fn public(&self) -> Value {
+        self.public_as(self.execution_seq())
+    }
+
+    /// The public form of the Request, as the execution `execution_seq`
+    /// would publish it.
+    fn public_as(&self, execution_seq: Option<i64>) -> Value {
         let draft = &self.draft;
         let mut value = Map::new();
         value.insert("id".to_owned(), json!(self.id));
         value.insert("kind".to_owned(), json!(draft.kind.as_str()));
         value.insert("answer_state".to_owned(), json!(self.answer_state.as_str()));
-        if let Some(execution_seq) = self.execution_seq {
+        if let Some(execution_seq) = execution_seq {
             value.insert("execution_seq".to_owned(), json!(execution_seq));
         }
         match draft.kind {
@@ -487,7 +504,7 @@ impl RequestDraft {
     pub fn fits_minimum_request_budget(&self) -> bool {
         let record = RequestRecord {
             id: "r999999999999".to_owned(),
-            execution_seq: Some(i64::MAX),
+            execution: None,
             created_at_ms: i64::MAX,
             draft: self.clone(),
             resolution: None,
@@ -498,7 +515,7 @@ impl RequestDraft {
             provider_withdrawn: false,
             answer_receipt: None,
         };
-        serde_json::to_vec(&record.public()).is_ok_and(|encoded| {
+        serde_json::to_vec(&record.public_as(Some(i64::MAX))).is_ok_and(|encoded| {
             encoded.len() <= MINIMUM_REQUEST_LIMIT && encoded.len() <= REQUEST_HARD_LIMIT
         })
     }
@@ -541,14 +558,14 @@ impl RequestTable {
     pub fn open_id(
         &mut self,
         draft: RequestDraft,
-        execution_seq: Option<i64>,
+        execution: Option<ExecLease>,
         now_ms: i64,
     ) -> String {
         self.issued += 1;
         let id = format!("r{}", self.issued);
         self.records.push(RequestRecord {
             id: id.clone(),
-            execution_seq,
+            execution,
             created_at_ms: now_ms,
             draft,
             resolution: None,
@@ -566,10 +583,10 @@ impl RequestTable {
     pub fn open(
         &mut self,
         draft: RequestDraft,
-        execution_seq: Option<i64>,
+        execution: Option<ExecLease>,
         now_ms: i64,
     ) -> RequestRecord {
-        let id = self.open_id(draft, execution_seq, now_ms);
+        let id = self.open_id(draft, execution, now_ms);
         self.get(&id).cloned().unwrap_or_else(|| unreachable!())
     }
 
@@ -585,8 +602,11 @@ impl RequestTable {
             .collect()
     }
 
-    pub fn has_pending(&self) -> bool {
-        self.records.iter().any(RequestRecord::pending)
+    /// Whether a Request that blocks `execution` is still pending.
+    pub fn blocks(&self, execution: ExecLease) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.pending() && record.execution == Some(execution))
     }
 
     pub fn deliver_with_receipt(
@@ -851,6 +871,7 @@ mod tests {
         Answer, AnswerAttemptState, AnswerClaim, AnswerState, Outcome, ProviderRequest,
         RequestDraft, RequestKind, RequestRecord, RequestTable, Resolution,
     };
+    use crate::server::tests::running_execution;
 
     fn approval(provider: ProviderRequest) -> RequestDraft {
         RequestDraft {
@@ -885,12 +906,13 @@ mod tests {
     #[test]
     fn requests_get_short_ordinals_and_publish_their_kind() {
         let mut table = RequestTable::default();
-        let first = table.open(approval(ProviderRequest::CodexCommand), Some(7), 1);
+        let execution = running_execution();
+        let first = table.open(approval(ProviderRequest::CodexCommand), Some(execution), 1);
         let second = table.open(
             question(ProviderRequest::CodexUserInput {
                 question_ids: vec!["q".to_owned()],
             }),
-            Some(7),
+            Some(execution),
             2,
         );
         assert_eq!((first.id.as_str(), second.id.as_str()), ("r1", "r2"));
@@ -898,7 +920,7 @@ mod tests {
         assert_eq!(public["kind"], "approval");
         assert_eq!(public["tool"], "Bash");
         assert_eq!(public["input"]["command"], "git push --force origin main");
-        assert_eq!(public["execution_seq"], 7);
+        assert_eq!(public["execution_seq"], 1);
         let public = second.public();
         assert_eq!(public["summary"], "Which color?");
         assert_eq!(public["tool"], "AskUserQuestion");
@@ -918,7 +940,7 @@ mod tests {
             form: true,
         });
         draft.text = Some(String::new());
-        let record = RequestTable::default().open(draft, Some(1), 1);
+        let record = RequestTable::default().open(draft, None, 1);
         assert_eq!(record.public()["summary"], "AskUserQuestion");
         assert_eq!(record.public()["text"], "");
     }
@@ -1059,7 +1081,7 @@ mod tests {
             form: true,
         });
         draft.choices.clear();
-        let record = RequestTable::default().open(draft, Some(4), 1);
+        let record = RequestTable::default().open(draft, None, 1);
 
         assert_eq!(record.public()["schema"], schema);
 
@@ -1104,7 +1126,7 @@ mod tests {
         let mut table = RequestTable::default();
         let mut awaited = Vec::new();
         for index in 0..300 {
-            let record = table.open(approval(ProviderRequest::CodexCommand), Some(1), 1);
+            let record = table.open(approval(ProviderRequest::CodexCommand), None, 1);
             let Some(AnswerClaim::Started(attempt)) =
                 table.begin_answer(&record.id, &Answer::Allow)
             else {
@@ -1152,7 +1174,7 @@ mod tests {
         draft.summary = "S".repeat(300_000);
         draft.reason = Some("R".repeat(300_000));
         draft.input = json!({"command": "C".repeat(300_000)});
-        let record = RequestTable::default().open(draft, Some(1), 1);
+        let record = RequestTable::default().open(draft, Some(running_execution()), 1);
         let public = record.public();
         let encoded = serde_json::to_vec(&public).unwrap_or_default();
 
@@ -1337,7 +1359,7 @@ mod tests {
         table.open(other, None, 1);
         assert!(table.cancel(Some("p1")).is_empty(), "already resolved");
         assert_eq!(table.cancel(None).len(), 1);
-        assert!(!table.has_pending());
+        assert!(table.pending().is_empty());
         assert_eq!(
             table
                 .get("r2")

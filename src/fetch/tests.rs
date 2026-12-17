@@ -598,7 +598,7 @@ fn a_blocked_fetch_with_300kb_tool_and_cwd_fits_the_hard_request_budget() {
                 text: None,
                 choices: Vec::new(),
             },
-            Some(1),
+            Some(crate::server::tests::running_execution()),
             1,
         )
         .public();
@@ -661,7 +661,7 @@ fn a_maximal_session_and_request_fit_one_hard_limit_fetch() {
                 text: None,
                 choices: Vec::new(),
             },
-            Some(1),
+            Some(crate::server::tests::running_execution()),
             1,
         )
         .public();

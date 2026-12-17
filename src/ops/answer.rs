@@ -292,7 +292,7 @@ impl Daemon {
                 self.hub.with(|state| {
                     state.append_execution_message(
                         key,
-                        record.execution_seq,
+                        record.execution_seq(),
                         MessageBody::notice(&text),
                     )
                 });
@@ -373,7 +373,7 @@ impl Daemon {
             if record.draft.kind == RequestKind::Approval {
                 state.append_execution_message(
                     key,
-                    record.execution_seq,
+                    record.execution_seq(),
                     MessageBody::approval(
                         if outcome == Outcome::Allowed {
                             Decision::Approved

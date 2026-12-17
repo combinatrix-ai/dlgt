@@ -15,6 +15,7 @@ use crate::providers::ProviderProjection;
 use crate::providers::claude::ClaudeTurns;
 use crate::requests::{
     Answer, AnswerClaim, Outcome, ProviderRequest, RESOLVED_RETENTION, RequestDraft, RequestKind,
+    RequestRecord,
 };
 
 fn ready_store() -> State {
@@ -1930,7 +1931,7 @@ fn a_session_is_blocked_exactly_while_a_request_is_pending() {
     assert_eq!(
         store
             .request(store.key("codex:thread-1"), &first)
-            .and_then(|record| record.execution_seq),
+            .and_then(RequestRecord::execution_seq),
         Some(1)
     );
     assert_eq!(state(&store), SessionState::Blocked);
@@ -1983,6 +1984,77 @@ fn a_session_is_blocked_exactly_while_a_request_is_pending() {
         .filter(|kind| matches!(kind.as_str(), "session.blocked" | "session.resumed"))
         .collect::<Vec<_>>();
     assert_eq!(kinds, ["session.blocked", "session.resumed"]);
+}
+
+#[test]
+fn an_old_generations_request_neither_holds_nor_strands_the_next_execution() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    let old = store.lease(key);
+    let first = store
+        .insert_turn("turn_1", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+    let old_request = store
+        .open_request(first, approval_draft("p1"))
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let Some(AnswerClaim::Started(attempt)) =
+        store.begin_request_answer(key, &old_request, &Answer::Allow)
+    else {
+        panic!("the answer to r1 did not start");
+    };
+    // The answer to r1 is still being written when a restart replaces the
+    // provider it was for.
+    assert!(
+        store
+            .begin_session_restart(old, "codex:thread-1")
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    store.exited(old, "replaced");
+    let new = store
+        .start_restarted_session(old)
+        .unwrap_or_else(|| panic!("the replacement did not launch"));
+    mark_ready(&mut store, "codex:thread-1");
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    store
+        .open_request(second, approval_draft("p2"))
+        .unwrap_or_else(|| panic!("r2 was not opened"));
+    assert_eq!(state(&store), SessionState::Blocked);
+
+    assert_eq!(store.cancel_requests(new, "p2").len(), 1);
+    assert_eq!(
+        state(&store),
+        SessionState::Busy,
+        "the replaced provider's answer held the next execution blocked"
+    );
+
+    assert!(store.fail_withdrawn_request_answer(key, &old_request, attempt, &Answer::Allow));
+    assert_eq!(state(&store), SessionState::Busy);
+    assert!(store.pending_requests(key).is_empty());
+    assert!(store.begin_steer_attempt(second, "steer-1", "go on"));
+}
+
+#[test]
+fn a_withdrawn_request_whose_answer_never_left_resumes_its_execution() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let execution = running(&store, key);
+    let request = store
+        .open_request(execution, approval_draft("p1"))
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let Some(AnswerClaim::Started(attempt)) =
+        store.begin_request_answer(key, &request, &Answer::Allow)
+    else {
+        panic!("the answer to r1 did not start");
+    };
+    assert!(store.cancel_requests(store.lease(key), "p1").is_empty());
+    assert_eq!(state(&store), SessionState::Blocked, "r1 is still sending");
+
+    assert!(store.retry_request_answer(key, &request, attempt, &Answer::Allow));
+
+    assert!(store.pending_requests(key).is_empty());
+    assert_eq!(state(&store), SessionState::Busy);
 }
 
 #[test]

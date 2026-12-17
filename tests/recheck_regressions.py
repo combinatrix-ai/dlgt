@@ -378,6 +378,41 @@ class RecheckRegressions(unittest.TestCase):
             "the withdrawn old-provider attempt must settle without affecting the replacement Session",
         )
 
+    def test_an_old_answer_failure_never_strands_the_replacement_blocked(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "3000"})
+        h = self.harness
+        session = h.create("claude", "ask", approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        answer = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if h.state(session)["requests"][0]["answer_state"] == "sending":
+                break
+            time.sleep(0.005)
+        restarted = h.rpc(
+            "session.restart",
+            {"session": session, "environment": h.provider_env(), "startup_timeout_ms": 2_000},
+        )
+        self.assertIn("result", restarted, restarted)
+        # The replacement opens r2 and withdraws it while the answer to r1 is
+        # still on its way to the replaced process.
+        sent = h.rpc("session.send", {"session": session, "request_id": "withdraw", "prompt": "withdraw"})
+        self.assertIn("result", sent, sent)
+        h.wait_state(session, "busy")
+
+        answered = h.receive(answer)
+        state = h.state(session)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        self.assertEqual((state["session"]["state"], state["requests"]), ("busy", []), state)
+        steer = h.rpc(
+            "session.send",
+            {"session": session, "request_id": "steer", "prompt": "go on", "steer": True},
+        )
+        self.assertIn("result", steer, steer)
+        settled = h.wait_state(session, "idle")
+        self.assertEqual(settled["execution_seq"], 2, settled)
+
     def test_cancel_returns_the_captured_execution_after_a_new_turn_starts(self) -> None:
         h = self.harness
         ready = h.root / "interrupt-result-ready"

@@ -23,7 +23,7 @@ impl State {
             .requests
             .entry(key)
             .or_default()
-            .open_id(draft, Some(lease.seq), now_ms());
+            .open_id(draft, Some(lease), now_ms());
         self.changed(key);
         let _ = self.transition(lease.owner, &Event::Blocked { seq: lease.seq }, None);
         Some(id)
@@ -94,7 +94,7 @@ impl State {
         };
         request.answer_state == crate::requests::AnswerState::Sending
             && request.answer_attempt_id == Some(attempt_id)
-            && request.execution_seq == Some(lease.seq)
+            && request.execution() == Some(lease)
     }
 
     /// The execution `lease` names is running: busy, not blocked, not
@@ -130,27 +130,23 @@ impl State {
         receipt: Value,
     ) -> bool {
         let key = self.ids.current(key);
-        let resolved = self
-            .requests
-            .get_mut(&key)
-            .and_then(|table| {
-                table.deliver_with_receipt(
-                    id,
-                    attempt_id,
-                    answer,
-                    Resolution {
-                        outcome,
-                        answer: Some(answer.clone()),
-                    },
-                    receipt,
-                )
-            })
-            .is_some();
-        if resolved {
-            self.changed(key);
-            self.unblock_if_settled(key);
-        }
-        resolved
+        let Some(delivered) = self.requests.get_mut(&key).and_then(|table| {
+            table.deliver_with_receipt(
+                id,
+                attempt_id,
+                answer,
+                Resolution {
+                    outcome,
+                    answer: Some(answer.clone()),
+                },
+                receipt,
+            )
+        }) else {
+            return false;
+        };
+        self.changed(key);
+        self.unblock_if_settled(delivered.execution());
+        true
     }
 
     pub fn retry_request_answer(
@@ -161,12 +157,16 @@ impl State {
         answer: &Answer,
     ) -> bool {
         let key = self.ids.current(key);
+        let execution = self.request_execution(key, id);
         let retried = self
             .requests
             .get_mut(&key)
             .is_some_and(|table| table.retry_answer(id, attempt_id, answer));
         if retried {
             self.changed(key);
+            // An attempt the provider withdrew meanwhile fails rather than
+            // waiting for another answer.
+            self.unblock_if_settled(execution);
         }
         retried
     }
@@ -190,8 +190,8 @@ impl State {
     }
 
     /// Settle an old delivery failure only when the provider has already
-    /// withdrawn the Request. This deliberately does not change Session or
-    /// execution state, which may belong to a replacement runtime.
+    /// withdrawn the Request. Only the execution the Request blocked can
+    /// resume: the Session may belong to a replacement runtime by now.
     pub fn fail_withdrawn_request_answer(
         &mut self,
         key: SessionKey,
@@ -200,12 +200,14 @@ impl State {
         answer: &Answer,
     ) -> bool {
         let key = self.ids.current(key);
+        let execution = self.request_execution(key, id);
         let failed = self
             .requests
             .get_mut(&key)
             .is_some_and(|table| table.fail_withdrawn_answer(id, attempt_id, answer));
         if failed {
             self.changed(key);
+            self.unblock_if_settled(execution);
         }
         failed
     }
@@ -227,31 +229,39 @@ impl State {
             .unwrap_or_default();
         if !closed.is_empty() {
             self.changed(key);
-            self.unblock_if_settled(key);
+        }
+        for record in &closed {
+            self.unblock_if_settled(record.execution());
         }
         closed
     }
 
-    /// A Session is blocked exactly while one of its Requests is pending:
-    /// once the last one settles, whichever execution is blocked on them now
-    /// resumes. Request settlement is owned by the Request and its answer
-    /// attempt rather than by a generation, so the execution comes from the
-    /// lifecycle in this same critical section.
-    fn unblock_if_settled(&mut self, key: SessionKey) {
-        let key = self.ids.current(key);
+    /// The execution the Request `id` blocks, read before settling the
+    /// Request can let retention drop it.
+    fn request_execution(&self, key: SessionKey, id: &str) -> Option<ExecLease> {
+        self.requests.get(&key)?.get(id)?.execution()
+    }
+
+    /// An execution is blocked exactly while one of its own Requests is
+    /// pending: once the last one settles, that execution resumes. A Request
+    /// of a replaced generation neither holds nor resumes its successor's
+    /// execution, and its own lease no longer reaches the Session.
+    fn unblock_if_settled(&mut self, execution: Option<ExecLease>) {
+        let Some(execution) = execution else {
+            return;
+        };
+        let key = self.ids.current(execution.key());
         if self
             .requests
             .get(&key)
-            .is_some_and(RequestTable::has_pending)
+            .is_some_and(|table| table.blocks(execution))
         {
             return;
         }
-        let Some(lease) = self
-            .gen_lease(key)
-            .and_then(|lease| self.active_execution(lease))
-        else {
-            return;
-        };
-        let _ = self.transition(lease.owner, &Event::Unblocked { seq: lease.seq }, None);
+        let _ = self.transition(
+            execution.owner,
+            &Event::Unblocked { seq: execution.seq },
+            None,
+        );
     }
 }

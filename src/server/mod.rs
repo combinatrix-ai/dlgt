@@ -392,7 +392,17 @@ pub(crate) mod tests {
     };
     use crate::ops::canonical_session_id;
     use crate::protocol::{ApprovalsMode, SessionState};
-    use crate::state::{Hub, NewSession, State};
+    use crate::state::{ExecLease, Hub, NewSession, State};
+
+    /// A lease on the first execution of a Session a State runs, for code
+    /// that only carries one.
+    pub(crate) fn running_execution() -> ExecLease {
+        let mut store = ready_store("claude");
+        let key = store.key("claude:thread-1");
+        store
+            .insert_turn("turn_1", key)
+            .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"))
+    }
 
     pub(crate) fn ready_store(agent: &str) -> State {
         let mut store = State::default();
