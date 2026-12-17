@@ -792,6 +792,29 @@ class RecheckRegressions(unittest.TestCase):
         ]
         self.assertEqual(replies, [("perm-1", {"outcome": {"outcome": "selected", "optionId": "allow"}})], replies)
 
+    def test_an_acp_permission_sharing_a_prompts_request_id_stays_answerable(self) -> None:
+        h = self.harness
+        log = h.root / "acp.log"
+        extra = {"DLGT_FAKE_ACP_LOG": str(log)}
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "collide-id", extra, harness_spec=agent)["result"]["session"]["id"]
+        blocked = h.wait_state(session, "blocked")
+        self.assertEqual([listed["id"] for listed in blocked["requests"]], ["r1"], blocked)
+        answered = h.rpc("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.assertIn("result", answered, answered)
+        h.wait_state(session, "idle")
+        fetched = h.rpc("session.fetch", {"session": session})["result"]
+        results = fetched["sessions"][0]["results"]
+        self.assertEqual(len(results), 1, results)
+        self.assertEqual(results[0]["status"], "completed", results)
+        self.assertEqual(results[0]["final_text"], "said:collide-id", results)
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        asked = [entry["asked"] for entry in entries if "asked" in entry]
+        replied = [(entry["replied"], entry["result"]) for entry in entries if "replied" in entry]
+        self.assertEqual(len(asked), 1, entries)
+        self.assertIsInstance(asked[0], int, entries)
+        self.assertEqual(replied, [(asked[0], {"outcome": {"outcome": "selected", "optionId": "allow"}})], entries)
+
     def test_cancel_returns_the_captured_execution_after_a_new_turn_starts(self) -> None:
         h = self.harness
         ready = h.root / "interrupt-result-ready"
