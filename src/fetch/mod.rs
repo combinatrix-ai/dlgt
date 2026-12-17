@@ -242,18 +242,17 @@ fn take_session_cut(
     position.m = messages.start;
 
     if bound.is_none() {
-        *bound = session
-            .active_turn_id
-            .as_deref()
-            .and_then(|id| state.get_turn(id))
-            .or_else(|| state.latest_turn(key))
-            .map(|turn| turn.execution_seq);
+        *bound = state
+            .lifecycle(key)
+            .and_then(|lifecycle| lifecycle.active())
+            .map(|execution| execution.seq)
+            .or_else(|| state.latest_execution_seq(key));
     }
     let bound_terminal = bound.is_some_and(|seq| {
         seq <= position.x
             || state
-                .turn_for_execution(key, seq)
-                .is_some_and(|turn| turn.state.is_terminal())
+                .execution(key, seq)
+                .is_some_and(|execution| execution.state().is_terminal())
     });
     let requests = state.pending_requests(key);
     let public = public_session_locked(state, key, &session);

@@ -4,8 +4,8 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{SessionSlot, State, now_ms};
-use crate::lifecycle::{Generation, Phase};
+use super::{GenLease, SessionSlot, State, now_ms};
+use crate::lifecycle::Phase;
 use crate::protocol::SessionRecord;
 
 /// Why publishing a provider Session ID was refused.
@@ -91,22 +91,22 @@ impl State {
         Ok(self.ids.issue(id))
     }
 
-    /// Publish `id` for the Session `key` names while `generation` still owns
-    /// a bindable phase (`Starting`, `Idle`, or `Active`): a late rotation
-    /// from a replaced, restarting, stopping, or ended process must not rename
-    /// the Session. An ID the daemon already published keeps naming its
-    /// Session. Only an unpublished launch that reserved `id` via
+    /// Publish `id` for the Session while the generation `lease` names still
+    /// owns a bindable phase (`Starting`, `Idle`, or `Active`): a late
+    /// rotation from a replaced, restarting, stopping, or ended process must
+    /// not rename the Session. An ID the daemon already published keeps
+    /// naming its Session. Only an unpublished launch that reserved `id` via
     /// `reserve_provider_session` may bind the ID a retained terminal Session
     /// holds, which resumes it under the retained key with its cursors,
-    /// messages, results, and creation time. Returns the key the Session
-    /// continues under.
+    /// messages, results, and creation time. Returns the lease under the key
+    /// the Session continues under.
     pub fn bind_session_id(
         &mut self,
-        key: SessionKey,
-        generation: Generation,
+        lease: GenLease,
         id: &str,
-    ) -> std::result::Result<SessionKey, BindError> {
-        let key = self.ids.current(key);
+    ) -> std::result::Result<GenLease, BindError> {
+        let generation = lease.generation;
+        let key = self.ids.current(lease.key);
         let Some(slot) = self.slots.get(&key) else {
             return Err(BindError::Stale("session not found".to_owned()));
         };
@@ -120,6 +120,7 @@ impl State {
                 slot.meta.id
             )));
         }
+        let continued = GenLease { key, generation };
         if slot.meta.id == id {
             if !slot.published {
                 if let Some(slot) = self.slots.get_mut(&key) {
@@ -127,7 +128,7 @@ impl State {
                 }
                 self.changed(key);
             }
-            return Ok(key);
+            return Ok(continued);
         }
         let unpublished = !slot.published;
         let previous_id = slot.meta.id.clone();
@@ -170,7 +171,7 @@ impl State {
                 slot.meta.updated_at_ms = now_ms();
             }
             self.changed(key);
-            return Ok(key);
+            return Ok(continued);
         };
         let (Some(mut launch), Some(previous)) =
             (self.slots.remove(&key), self.slots.remove(&retained))
@@ -193,7 +194,10 @@ impl State {
         self.evicted_result_seq.remove(&key);
         self.ids.resumed.insert(key, retained);
         self.changed(retained);
-        Ok(retained)
+        Ok(GenLease {
+            key: retained,
+            generation,
+        })
     }
 
     /// Whether `key` has bound a public provider-qualified Session ID.

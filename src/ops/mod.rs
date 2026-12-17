@@ -11,14 +11,15 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config;
-use crate::error::{Code, WithCode, coded, fail};
+use crate::error::{Code, WithCode, fail};
+use crate::lifecycle::Lifecycle;
 use crate::protocol::{HarnessSpec, SessionRecord, SessionState, TurnRecord};
 use crate::provider::{Agent, claude_session_marker};
 use crate::providers::AgentRuntime;
 use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
-use crate::state::{LiveRuntime, SessionKey, State, now_ms};
+use crate::state::{ExecLease, LiveRuntime, SessionKey, State, now_ms};
 
 impl Daemon {
     fn public_session(&self, key: SessionKey, session: &SessionRecord) -> Value {
@@ -60,17 +61,27 @@ impl Daemon {
     }
 
     pub(crate) fn stop_session(&self, params: &Value) -> Result<Value> {
-        let (key, session) = self.resolve_session(params_string(params, "session")?)?;
-        let runtime = self.runtime(key, &session)?;
+        let selector = params_string(params, "session")?;
+        let (session, runtime) = self
+            .hub
+            .with(|state| {
+                let key = state.resolve(selector)?;
+                Some((state.session(key)?, state.live_runtime(key)))
+            })
+            .with_context(|| format!("session not found: {selector}"))
+            .code(Code::NotFound)?;
+        let runtime = runtime
+            .with_context(|| format!("session is not active: {}", session.id))
+            .code(Code::SessionUnavailable)?;
         let force = params
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.answer_pending_acp_permissions(key, &runtime.handle)?;
+        self.answer_pending_acp_permissions(runtime.lease.key(), &runtime.handle)?;
         // Stop the generation this request found; a restart in between owns
         // the Session now. A stop already in progress can still be forced.
         self.hub
-            .with(|state| state.begin_stop(key, runtime.generation, force))
+            .with(|state| state.begin_stop(runtime.lease, force))
             .map_err(|refusal| refusal.into_error(&session.id))?;
         if force {
             runtime.handle.force_stop();
@@ -80,40 +91,31 @@ impl Daemon {
         Ok(json!({"stopping": true, "force": force, "session_id": session.id}))
     }
 
-    /// Resolve a selector to a Session whose provider process is live.
-    fn live_session(&self, selector: &str) -> Result<(SessionKey, SessionRecord, LiveRuntime)> {
-        let (key, session) = self.resolve_session(selector).map_err(|_| {
-            coded(
-                Code::SessionNotRunning,
-                format!(
-                    "no live Session matches {selector}; retry with --resume using the same Session ID"
-                ),
-            )
-        })?;
-        let runtime = self.live_runtime(key, &session)?;
-        Ok((key, session, runtime))
-    }
-
-    /// The provider process of a Session that can take work.
-    fn live_runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<LiveRuntime> {
-        match self.hub.with(|state| state.live_runtime(key)) {
-            Some(runtime)
-                if !matches!(
-                    session.state,
-                    SessionState::Stopped
-                        | SessionState::Failed
-                        | SessionState::Starting
-                        | SessionState::Stopping
-                ) =>
-            {
-                Ok(runtime)
-            }
-            _ => fail!(
+    /// Resolve a selector to a Session whose provider process is live, and
+    /// take the leases an operation on it carries across its I/O.
+    fn live_session(&self, selector: &str) -> Result<LiveSession> {
+        let found = self.hub.with(|state| {
+            let key = state.resolve(selector)?;
+            let session = state.session(key)?;
+            let runtime = state.live_runtime(key);
+            let execution = runtime
+                .as_ref()
+                .and_then(|runtime| state.active_execution(runtime.lease));
+            Some((key, session, runtime, execution))
+        });
+        let Some((key, session, runtime, execution)) = found else {
+            fail!(
                 SessionNotRunning,
-                "Session {} is not running; retry with --resume using the same Session ID",
-                session.id
-            ),
-        }
+                "no live Session matches {selector}; retry with --resume using the same Session ID"
+            );
+        };
+        let runtime = live_runtime(&session, runtime)?;
+        Ok(LiveSession {
+            key,
+            session,
+            runtime,
+            execution,
+        })
     }
 
     pub(crate) fn read_session(&self, params: &Value) -> Result<Value> {
@@ -121,7 +123,7 @@ impl Daemon {
         let (latest_seq, result, launch_failure, requests, published, public) =
             self.hub.with(|state| {
                 (
-                    state.latest_turn(key).map(|turn| turn.execution_seq),
+                    state.latest_execution_seq(key),
                     // A running execution must not hide the answer to the
                     // previous one.
                     state.latest_terminal_turn(key).cloned(),
@@ -150,6 +152,40 @@ impl Daemon {
             value["launch_failure"] = launch_failure;
         }
         Ok(value)
+    }
+}
+
+/// A Session as an operation found it when it began, all in one critical
+/// section: its record, the lease of the generation that owns it with that
+/// generation's ready process, and the lease of the execution it runs. The
+/// operation carries these leases across its I/O instead of finding the
+/// Session again.
+struct LiveSession {
+    key: SessionKey,
+    session: SessionRecord,
+    runtime: LiveRuntime,
+    execution: Option<ExecLease>,
+}
+
+/// The provider process of a Session that can take work.
+fn live_runtime(session: &SessionRecord, runtime: Option<LiveRuntime>) -> Result<LiveRuntime> {
+    match runtime {
+        Some(runtime)
+            if !matches!(
+                session.state,
+                SessionState::Stopped
+                    | SessionState::Failed
+                    | SessionState::Starting
+                    | SessionState::Stopping
+            ) =>
+        {
+            Ok(runtime)
+        }
+        _ => fail!(
+            SessionNotRunning,
+            "Session {} is not running; retry with --resume using the same Session ID",
+            session.id
+        ),
     }
 }
 
@@ -316,11 +352,11 @@ fn busy_metrics(state: &State, key: SessionKey, session: &SessionRecord) -> Opti
     // A turn is reserved before provider execution starts. Use that creation
     // timestamp rather than the provider's started_at timestamp so the
     // reported age cannot jump backwards while a provider binds.
-    let busy_for_ms = session
-        .active_turn_id
-        .as_deref()
-        .and_then(|turn_id| state.get_turn(turn_id))
-        .map_or(0, |turn| age(turn.created_at_ms));
+    let busy_for_ms = state
+        .lifecycle(key)
+        .and_then(Lifecycle::active)
+        .and_then(|active| state.execution(key, active.seq))
+        .map_or(0, |execution| age(execution.created_at_ms()));
     Some(clamp_busy_metrics(
         busy_for_ms,
         state.last_provider_event_ms(key).map(age),
@@ -543,12 +579,12 @@ mod tests {
         let turn = store
             .insert_turn("turn_private", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert_eq!(turn.execution_seq, 1);
-        assert!(store.mark_turn_started("turn_private", Some("provider_private")));
+        assert_eq!(turn.seq(), 1);
+        assert!(store.mark_turn_started(store.exec("turn_private"), Some("provider_private")));
         assert!(
             store
                 .complete_turn_if_matching(
-                    "turn_private",
+                    store.exec("turn_private"),
                     Some("provider_private"),
                     Some("done"),
                     false,
@@ -572,12 +608,10 @@ mod tests {
         store
             .insert_turn("turn_restart", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        let generation = store
-            .runtime_generation(store.key("codex:thread-1"))
-            .unwrap_or_default();
+        let generation = store.lease(store.key("codex:thread-1"));
         assert!(
             store
-                .begin_session_restart(store.key("codex:thread-1"), generation, "codex:thread-1")
+                .begin_session_restart(generation, "codex:thread-1")
                 .unwrap_or(false)
         );
         let turn = store

@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{BindError, EVENT_RETENTION, Hub, NewSession, SessionKey, State};
+use super::{
+    BindError, EVENT_RETENTION, ExecLease, ExecView, GenLease, Hub, NewSession, SessionKey, State,
+};
 use crate::cursor::Cursor;
 use crate::error::{Code, code_of};
 use crate::messages::{Decider, Decision, MessageBody};
@@ -41,14 +43,19 @@ fn mark_ready(store: &mut State, selector: &str) {
 
 /// Publish `id` for the Session `selector` names, as its own generation.
 fn bind(store: &mut State, selector: &str, id: &str) -> SessionKey {
-    let key = store.key(selector);
-    let generation = store.runtime_generation(key).unwrap_or_default();
+    let lease = store.lease(store.key(selector));
     store
-        .bind_session_id(key, generation, id)
+        .bind_session_id(lease, id)
         .unwrap_or_else(|error| panic!("failed to bind {id}: {error}"))
+        .key()
 }
 
 fn insert(store: &mut State, id: &str, alias: &str) -> SessionKey {
+    insert_lease(store, id, alias).key()
+}
+
+/// Insert a Session and keep the lease of the generation that launches it.
+fn insert_lease(store: &mut State, id: &str, alias: &str) -> GenLease {
     store
         .insert_session(&NewSession {
             id,
@@ -69,12 +76,19 @@ fn complete(store: &mut State, key: SessionKey, turn_id: &str) {
     store
         .insert_turn(turn_id, key, "prompt")
         .unwrap_or_else(|error| panic!("failed to insert {turn_id}: {error}"));
-    assert!(store.mark_turn_started(turn_id, Some(turn_id)));
+    assert!(store.mark_turn_started(store.exec(turn_id), Some(turn_id)));
     assert!(
         store
-            .complete_turn_if_matching(turn_id, Some(turn_id), Some("done"), false)
+            .complete_turn_if_matching(store.exec(turn_id), Some(turn_id), Some("done"), false)
             .unwrap_or_else(|error| panic!("failed to complete {turn_id}: {error}"))
     );
+}
+
+/// The execution the Session `key` names is running now.
+fn running(store: &State, key: SessionKey) -> ExecLease {
+    store
+        .active_execution(store.lease(key))
+        .unwrap_or_else(|| panic!("no execution is running"))
 }
 
 fn execution_seqs(store: &State, key: SessionKey, after: i64) -> Vec<i64> {
@@ -116,63 +130,39 @@ fn stale_delivery_failure_cannot_fail_a_replaced_execution() {
     let first = store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
-    let generation = store
-        .runtime_generation(store.key("codex:thread-1"))
-        .unwrap_or_else(|| panic!("runtime generation missing"));
-    assert!(store.mark_turn_started("turn_1", Some("provider-1")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-1")));
     assert!(
         store
-            .complete_turn_if_matching("turn_1", Some("provider-1"), Some("done"), false)
+            .complete_turn_if_matching(
+                store.exec("turn_1"),
+                Some("provider-1"),
+                Some("done"),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
     );
     assert!(
         store
-            .begin_session_restart(
-                store.key("codex:thread-1"),
-                store
-                    .runtime_generation(store.key("codex:thread-1"))
-                    .unwrap_or_default(),
-                "codex:thread-1",
-            )
+            .begin_session_restart(store.lease(store.key("codex:thread-1")), "codex:thread-1",)
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
-    let old_generation = store
-        .runtime_generation(store.key("codex:thread-1"))
-        .unwrap_or_default();
-    store.exited(store.key("codex:thread-1"), old_generation, "replaced");
-    assert!(store.start_restarted_session(store.key("codex:thread-1"), old_generation));
+    let old_generation = store.lease(store.key("codex:thread-1"));
+    store.exited(old_generation, "replaced");
+    assert!(store.start_restarted_session(old_generation).is_some());
     mark_ready(&mut store, "codex:thread-1");
     store
         .insert_turn("turn_2", store.key("codex:thread-1"), "second")
         .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
-    assert!(store.mark_turn_started("turn_2", Some("provider-2")));
+    assert!(store.mark_turn_started(store.exec("turn_2"), Some("provider-2")));
     assert!(store.set_session_state(store.key("codex:thread-1"), SessionState::Busy));
 
     // A stale delivery callback may mutate only while its generation and
     // execution still own the Session.
-    if store.execution_is_current(
-        store.key("codex:thread-1"),
-        generation,
-        &first.id,
-        first.execution_seq,
-    ) {
+    if store.execution_is_current(first) {
         store.set_session_failed(store.key("codex:thread-1"));
     }
 
-    let current_generation = store
-        .runtime_generation(store.key("codex:thread-1"))
-        .unwrap_or_else(|| panic!("runtime generation missing after restart"));
-    assert!(
-        store.execution_is_current(
-            store.key("codex:thread-1"),
-            current_generation,
-            "turn_2",
-            store
-                .get_turn("turn_2")
-                .unwrap_or_else(|| panic!("second turn missing"))
-                .execution_seq,
-        )
-    );
+    assert!(store.execution_is_current(store.exec("turn_2")));
 
     assert_eq!(
         store
@@ -207,7 +197,10 @@ fn retains_session_turn_and_event() {
     let turn = store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert_eq!(turn.state, TurnState::Submitted);
+    assert_eq!(
+        store.execution_of(turn).map(ExecView::state),
+        Some(TurnState::Submitted)
+    );
     let next_seq = store.latest_event_seq() + 1;
     assert_eq!(
         store.record_event(
@@ -239,10 +232,10 @@ fn a_provider_reported_cancel_ends_the_execution_as_canceled() {
     store
         .insert_turn("turn_1", store.key("agy:conversation-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", None));
+    assert!(store.mark_turn_started(store.exec("turn_1"), None));
 
     let finished = store
-        .finish_turn_if_matching("turn_1", None, TurnState::Canceled, None, None)
+        .finish_turn_if_matching(store.exec("turn_1"), None, TurnState::Canceled, None, None)
         .unwrap_or_else(|error| panic!("canceled provider finish was refused: {error}"));
     assert!(finished);
     assert_eq!(
@@ -281,11 +274,11 @@ fn an_active_state_is_not_a_provider_finish_state() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
 
     let error = store
         .finish_turn_if_matching(
-            "turn_1",
+            store.exec("turn_1"),
             Some("provider-turn"),
             TurnState::Running,
             None,
@@ -324,21 +317,24 @@ fn a_running_execution_never_hides_the_previous_result() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", Some("p1")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("p1")));
     assert!(
         store
-            .complete_turn_if_matching("turn_1", Some("p1"), Some("first-answer"), false)
+            .complete_turn_if_matching(
+                store.exec("turn_1"),
+                Some("p1"),
+                Some("first-answer"),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
     );
     store
         .insert_turn("turn_2", store.key("codex:thread-1"), "second")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_2", Some("p2")));
+    assert!(store.mark_turn_started(store.exec("turn_2"), Some("p2")));
 
     assert_eq!(
-        store
-            .latest_turn(store.key("codex:thread-1"))
-            .map(|turn| turn.execution_seq),
+        store.latest_execution_seq(store.key("codex:thread-1")),
         Some(2)
     );
     let retained = store
@@ -400,35 +396,40 @@ fn a_rotation_reaches_its_session_only_while_its_generation_owns_it() {
     mark_ready(&mut store, "claude:first");
     // What a provider callback captures when its process starts.
     let key = store.key("claude:first");
-    let first = store.runtime_generation(key).unwrap_or_default();
+    let first = store.lease(key);
     let id = |store: &State| store.session(key).map(|session| session.meta.id);
 
     let rotated = store
-        .bind_session_id(key, first, "claude:second")
+        .bind_session_id(first, "claude:second")
         .unwrap_or_else(|error| panic!("the owning generation could not rotate: {error}"));
-    assert_eq!(rotated, key, "a rotation moved the Session");
+    assert_eq!(rotated.key(), key, "a rotation moved the Session");
     assert_eq!(id(&store).as_deref(), Some("claude:second"));
     assert_eq!(store.resolve("claude:first"), Some(key));
     assert_eq!(store.resolve("claude:second"), Some(key));
 
     assert!(
         store
-            .begin_session_restart(key, first, "claude:second")
+            .begin_session_restart(first, "claude:second")
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
-    store.exited(key, first, "restarted");
-    assert!(store.start_restarted_session(key, first));
-    let second = store.runtime_generation(key).unwrap_or_default();
+    store.exited(first, "restarted");
+    let second = store
+        .start_restarted_session(first)
+        .unwrap_or_else(|| panic!("the restart did not launch"));
+    assert_eq!(store.lease(key), second);
     assert_ne!(second, first);
 
     assert!(
-        store.bind_session_id(key, first, "claude:stale").is_err(),
+        store.bind_session_id(first, "claude:stale").is_err(),
         "a replaced process renamed its replacement"
     );
     assert_eq!(id(&store).as_deref(), Some("claude:second"));
     assert_eq!(store.resolve("claude:stale"), None);
     assert_eq!(
-        store.bind_session_id(key, second, "claude:third").ok(),
+        store
+            .bind_session_id(second, "claude:third")
+            .ok()
+            .map(GenLease::key),
         Some(key)
     );
     assert_eq!(id(&store).as_deref(), Some("claude:third"));
@@ -441,13 +442,11 @@ fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
     let key = insert(&mut store, "claude:first", "@worker");
     mark_ready(&mut store, "claude:first");
     // What a restart observes before it claims the Session.
-    let generation = store.runtime_generation(key).unwrap_or_default();
+    let generation = store.lease(key);
     bind(&mut store, "claude:first", "claude:second");
 
     assert_eq!(
-        store
-            .begin_session_restart(key, generation, "claude:first")
-            .ok(),
+        store.begin_session_restart(generation, "claude:first").ok(),
         Some(false),
         "a restart claimed the conversation the Session rotated away from"
     );
@@ -457,7 +456,7 @@ fn a_restart_cannot_claim_a_session_that_rotated_after_it_was_observed() {
     );
     assert_eq!(
         store
-            .begin_session_restart(key, generation, "claude:second")
+            .begin_session_restart(generation, "claude:second")
             .ok(),
         Some(true)
     );
@@ -469,10 +468,15 @@ fn retained_events_survive_result_eviction_and_rekey_unchanged() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
     assert!(
         store
-            .complete_turn_if_matching("turn_1", Some("provider-turn"), Some("done"), false)
+            .complete_turn_if_matching(
+                store.exec("turn_1"),
+                Some("provider-turn"),
+                Some("done"),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
     );
     let key = store.key("codex:thread-1");
@@ -585,10 +589,7 @@ fn terminal_session_can_restart_without_losing_identity() {
     assert!(
         store
             .begin_session_restart(
-                store.key("claude:provider-thread"),
-                store
-                    .runtime_generation(store.key("claude:provider-thread"))
-                    .unwrap_or_default(),
+                store.lease(store.key("claude:provider-thread")),
                 "claude:provider-thread",
             )
             .unwrap_or_else(|error| panic!("failed to restart session: {error}"))
@@ -603,21 +604,15 @@ fn terminal_session_can_restart_without_losing_identity() {
     assert!(
         !store
             .begin_session_restart(
-                store.key("claude:provider-thread"),
-                store
-                    .runtime_generation(store.key("claude:provider-thread"))
-                    .unwrap_or_default(),
+                store.lease(store.key("claude:provider-thread")),
                 "claude:provider-thread",
             )
             .unwrap_or(false)
     );
     assert!(
-        store.start_restarted_session(
-            store.key("claude:provider-thread"),
-            store
-                .runtime_generation(store.key("claude:provider-thread"))
-                .unwrap_or_default()
-        )
+        store
+            .start_restarted_session(store.lease(store.key("claude:provider-thread")))
+            .is_some()
     );
     assert_eq!(
         store
@@ -652,10 +647,7 @@ fn terminal_session_cannot_restart_after_its_alias_is_reused() {
     }
     let error = store
         .begin_session_restart(
-            store.key("codex:old-session"),
-            store
-                .runtime_generation(store.key("codex:old-session"))
-                .unwrap_or_default(),
+            store.lease(store.key("codex:old-session")),
             "codex:old-session",
         )
         .err()
@@ -687,13 +679,7 @@ fn active_session_can_enter_restart_without_releasing_its_alias() {
 
     assert!(
         store
-            .begin_session_restart(
-                store.key("codex:thread-1"),
-                store
-                    .runtime_generation(store.key("codex:thread-1"))
-                    .unwrap_or_default(),
-                "codex:thread-1",
-            )
+            .begin_session_restart(store.lease(store.key("codex:thread-1")), "codex:thread-1",)
             .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
     );
     assert_eq!(
@@ -748,10 +734,8 @@ fn process_exit_interrupts_active_turn() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    let generation = store
-        .runtime_generation(store.key("codex:thread-1"))
-        .unwrap_or_default();
-    store.exited(store.key("codex:thread-1"), generation, "agent exited");
+    let generation = store.lease(store.key("codex:thread-1"));
+    store.exited(generation, "agent exited");
     let turn = store
         .get_turn("turn_1")
         .unwrap_or_else(|| panic!("turn missing"));
@@ -768,19 +752,16 @@ fn a_terminal_result_ignores_every_late_report() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    let generation = store
-        .runtime_generation(store.key("codex:thread-1"))
-        .unwrap_or_default();
-    assert!(
-        store
-            .cancel_turn_with_controls("turn_1", generation, 1)
-            .unwrap_or(false)
-    );
+    let generation = store.lease(store.key("codex:thread-1"));
+    assert!(store.cancel_execution(store.exec("turn_1"), 1));
     let published = store.get_turn("turn_1").map(|turn| format!("{turn:?}"));
 
-    store.set_turn_usage("turn_1", serde_json::json!({"output_tokens": 9}));
-    store.raise_denied_requests("turn_1", 3);
-    store.mark_turn_started("turn_1", Some("provider-late"));
+    store.set_turn_usage(
+        store.exec("turn_1"),
+        serde_json::json!({"output_tokens": 9}),
+    );
+    store.raise_denied_requests(store.exec("turn_1"), 3);
+    store.mark_turn_started(store.exec("turn_1"), Some("provider-late"));
     store.append_execution_message(
         store.key("codex:thread-1"),
         Some(1),
@@ -793,7 +774,7 @@ fn a_terminal_result_ignores_every_late_report() {
             "x",
         ),
     );
-    store.exited(store.key("codex:thread-1"), generation, "late exit");
+    store.exited(generation, "late exit");
 
     let mut after = store
         .get_turn("turn_1")
@@ -812,7 +793,7 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
         .insert_turn("turn_1", key, "hello")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     let request_id = store
-        .open_request(key, approval_draft("provider-1"))
+        .open_request(running(&store, key), approval_draft("provider-1"))
         .unwrap_or_else(|| panic!("request was not opened"));
     let Some(crate::requests::AnswerClaim::Started(attempt)) =
         store.begin_request_answer(key, &request_id, &Answer::Allow)
@@ -907,15 +888,25 @@ fn stop_must_match_a_running_provider_turn() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", Some("provider-1")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-1")));
     assert!(
         !store
-            .complete_turn_if_matching("turn_1", Some("provider-2"), Some("wrong"), false)
+            .complete_turn_if_matching(
+                store.exec("turn_1"),
+                Some("provider-2"),
+                Some("wrong"),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to reject stop: {error}"))
     );
     assert!(
         store
-            .complete_turn_if_matching("turn_1", Some("provider-1"), Some("done"), false)
+            .complete_turn_if_matching(
+                store.exec("turn_1"),
+                Some("provider-1"),
+                Some("done"),
+                false
+            )
             .unwrap_or_else(|error| panic!("failed to complete turn: {error}"))
     );
 }
@@ -940,20 +931,16 @@ fn late_cancel_cannot_clear_a_newer_active_turn() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert first turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", None));
+    assert!(store.mark_turn_started(store.exec("turn_1"), None));
     assert!(
         store
-            .complete_turn_if_matching("turn_1", None, Some("done"), false)
+            .complete_turn_if_matching(store.exec("turn_1"), None, Some("done"), false)
             .unwrap_or_else(|error| panic!("failed to complete first turn: {error}"))
     );
     store
         .insert_turn("turn_2", store.key("codex:thread-1"), "second")
         .unwrap_or_else(|error| panic!("failed to insert second turn: {error}"));
-    assert!(
-        !store
-            .cancel_turn("turn_1")
-            .unwrap_or_else(|error| panic!("failed to reject late cancel: {error}"))
-    );
+    assert!(!store.cancel_turn(store.exec("turn_1")));
     let session = store
         .get_session("codex:thread-1")
         .unwrap_or_else(|| panic!("session missing"));
@@ -980,23 +967,15 @@ fn active_cancel_waits_for_provider_quiescence() {
     store
         .insert_turn("turn_1", store.key("codex:thread-1"), "first")
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-    assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+    assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
     store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
-    assert!(
-        store
-            .cancel_turn("turn_1")
-            .unwrap_or_else(|error| panic!("failed to cancel turn: {error}"))
-    );
+    assert!(store.cancel_turn(store.exec("turn_1")));
     let session = store
         .get_session("codex:thread-1")
         .unwrap_or_else(|| panic!("session missing"));
     assert_eq!(session.state, SessionState::Quiescing);
     assert_eq!(session.active_turn_id.as_deref(), Some("turn_1"));
-    assert!(
-        store
-            .settle_canceled_turn("turn_1", Some("provider-turn"))
-            .unwrap_or_else(|error| panic!("failed to settle canceled turn: {error}"))
-    );
+    assert!(store.settle_canceled_turn(store.exec("turn_1"), Some("provider-turn")));
     let session = store
         .get_session("codex:thread-1")
         .unwrap_or_else(|| panic!("settled session missing"));
@@ -1062,7 +1041,8 @@ fn provider_qualified_lookup_and_reservation_are_agent_scoped() {
             harness_options: &[],
             approvals: ApprovalsMode::Auto,
         })
-        .unwrap_or_else(|error| panic!("failed to insert launch: {error}"));
+        .unwrap_or_else(|error| panic!("failed to insert launch: {error}"))
+        .key();
     assert!(!store.reserve_provider_session("codex:shared-id", launch));
     assert!(store.reserve_provider_session("claude:shared-id", launch));
     store.release_provider_session("claude:shared-id", launch);
@@ -1108,7 +1088,7 @@ fn launch_id_rekeys_every_retained_session_record() {
         .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
     store.record_event(
         Some(store.key("internal:ABC12345")),
-        Some(&turn.id),
+        Some("turn_rekey"),
         "turn.submitted",
     );
     store.append_message(store.key("internal:ABC12345"), MessageBody::notice("new"));
@@ -1124,10 +1104,8 @@ fn launch_id_rekeys_every_retained_session_record() {
     assert!(store.get_session("internal:ABC12345").is_none());
     assert_eq!(store.list_sessions().len(), 1);
     assert_eq!(
-        store
-            .turn_for_execution(retained, turn.execution_seq)
-            .map(|turn| turn.id.clone()),
-        Some("turn_rekey".to_owned())
+        store.execution(retained, turn.seq()).map(ExecView::turn_id),
+        Some("turn_rekey")
     );
     // The launch event keeps the identity it was written with; the
     // canonical timeline is recorded after binding.
@@ -1203,11 +1181,11 @@ fn an_id_a_session_rotated_away_from_never_names_another_session() {
     bind(&mut store, "claude:A", "claude:B");
     let other = insert(&mut store, "claude:C", "@other");
     mark_ready(&mut store, "claude:C");
-    let generation = store.runtime_generation(other).unwrap_or_default();
+    let generation = store.lease(other);
 
     assert!(
         matches!(
-            store.bind_session_id(other, generation, "claude:A"),
+            store.bind_session_id(generation, "claude:A"),
             Err(BindError::Conflict(_))
         ),
         "another Session rotated to an ID the daemon already published"
@@ -1253,10 +1231,10 @@ fn a_published_session_never_merges_into_a_stopped_one() {
     let live = insert(&mut store, "claude:B", "@live");
     mark_ready(&mut store, "claude:B");
     complete(&mut store, live, "turn_b");
-    let generation = store.runtime_generation(live).unwrap_or_default();
+    let generation = store.lease(live);
 
     assert!(
-        store.bind_session_id(live, generation, "claude:A").is_err(),
+        store.bind_session_id(generation, "claude:A").is_err(),
         "a published Session merged into a stopped one"
     );
     assert_eq!(execution_seqs(&store, stopped, 0), [1]);
@@ -1269,12 +1247,10 @@ fn an_ended_session_never_binds_a_late_rotation() {
     let mut store = State::default();
     let retained = insert(&mut store, "claude:A", "@worker");
     mark_ready(&mut store, "claude:A");
-    let generation = store.runtime_generation(retained).unwrap_or_default();
+    let generation = store.lease(retained);
     store.set_session_stopped(retained);
     assert!(
-        store
-            .bind_session_id(retained, generation, "claude:B")
-            .is_err(),
+        store.bind_session_id(generation, "claude:B").is_err(),
         "a stopped Session took a rotation from its ended generation"
     );
     assert_eq!(
@@ -1287,11 +1263,11 @@ fn an_ended_session_never_binds_a_late_rotation() {
     assert_eq!(store.resolve("claude:B"), None);
 
     let launch = insert(&mut store, "internal:LAUNCH01", "@worker");
-    let launch_generation = store.runtime_generation(launch).unwrap_or_default();
+    let launch_generation = store.lease(launch);
     store.set_session_failed(launch);
     assert!(
         store
-            .bind_session_id(launch, launch_generation, "claude:A")
+            .bind_session_id(launch_generation, "claude:A")
             .is_err(),
         "a failed launch resumed the retained Session"
     );
@@ -1324,14 +1300,14 @@ fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
     let mut store = State::default();
     let key = insert(&mut store, "claude:A", "@worker");
     mark_ready(&mut store, "claude:A");
-    let generation = store.runtime_generation(key).unwrap_or_default();
+    let generation = store.lease(key);
     store
-        .begin_session_restart(key, generation, "claude:A")
+        .begin_session_restart(generation, "claude:A")
         .unwrap_or_else(|error| panic!("restart failed: {error}"));
 
     assert!(
         matches!(
-            store.bind_session_id(key, generation, "claude:B"),
+            store.bind_session_id(generation, "claude:B"),
             Err(BindError::Stale(_))
         ),
         "an old generation rotated a Session while it was restarting"
@@ -1344,13 +1320,13 @@ fn a_restarting_or_stopping_session_rejects_old_generation_rotation() {
 
     let stopping = insert(&mut store, "claude:C", "@stop");
     mark_ready(&mut store, "claude:C");
-    let stop_gen = store.runtime_generation(stopping).unwrap_or_default();
+    let stop_gen = store.lease(stopping);
     store
-        .begin_stop(stopping, stop_gen, false)
+        .begin_stop(stop_gen, false)
         .unwrap_or_else(|error| panic!("stop failed: {error:?}"));
     assert!(
         matches!(
-            store.bind_session_id(stopping, stop_gen, "claude:D"),
+            store.bind_session_id(stop_gen, "claude:D"),
             Err(BindError::Stale(_))
         ),
         "a stopping Session accepted a rotation"
@@ -1373,10 +1349,10 @@ fn an_unreserved_launch_never_merges_into_a_stopped_session() {
 
     // A fresh launch with no provider reservation must not absorb stopped_a.
     let fresh = insert(&mut store, "internal:FRESH01", "@fresh");
-    let fresh_gen = store.runtime_generation(fresh).unwrap_or_default();
+    let fresh_gen = store.lease(fresh);
     assert!(
         matches!(
-            store.bind_session_id(fresh, fresh_gen, "claude:A"),
+            store.bind_session_id(fresh_gen, "claude:A"),
             Err(BindError::Conflict(_))
         ),
         "an unreserved launch merged into a stopped Session"
@@ -1385,11 +1361,11 @@ fn an_unreserved_launch_never_merges_into_a_stopped_session() {
 
     // A launch that reserved claude:A must not merge into claude:B.
     let wrong = insert(&mut store, "internal:WRONG01", "@wrong");
-    let wrong_gen = store.runtime_generation(wrong).unwrap_or_default();
+    let wrong_gen = store.lease(wrong);
     assert!(store.reserve_provider_session("claude:A", wrong));
     assert!(
         matches!(
-            store.bind_session_id(wrong, wrong_gen, "claude:B"),
+            store.bind_session_id(wrong_gen, "claude:B"),
             Err(BindError::Conflict(_))
         ),
         "a launch merged into a stopped Session it did not reserve"
@@ -1438,22 +1414,23 @@ fn a_session_never_binds_an_id_reserved_by_another_launch() {
 
     let other = insert(&mut store, "claude:other", "@other");
     mark_ready(&mut store, "claude:other");
-    let generation = store.runtime_generation(other).unwrap_or_default();
+    let generation = store.lease(other);
 
     assert!(
         matches!(
-            store.bind_session_id(other, generation, "claude:external-1"),
+            store.bind_session_id(generation, "claude:external-1"),
             Err(BindError::Conflict(_))
         ),
         "another Session rotated onto an ID reserved by an in-flight resume"
     );
     assert_eq!(store.resolve("claude:external-1"), None);
 
-    let launch_gen = store.runtime_generation(reserving).unwrap_or_default();
+    let launch_gen = store.lease(reserving);
     assert_eq!(
         store
-            .bind_session_id(reserving, launch_gen, "claude:external-1")
-            .ok(),
+            .bind_session_id(launch_gen, "claude:external-1")
+            .ok()
+            .map(GenLease::key),
         Some(reserving),
         "the launch holding the reservation must still bind its own ID"
     );
@@ -1494,10 +1471,16 @@ fn state(store: &State) -> SessionState {
 fn a_session_is_blocked_exactly_while_a_request_is_pending() {
     let mut store = busy_store();
     let first = store
-        .open_request(store.key("codex:thread-1"), approval_draft("p1"))
+        .open_request(
+            running(&store, store.key("codex:thread-1")),
+            approval_draft("p1"),
+        )
         .unwrap_or_else(|| panic!("request was not opened"));
     let second = store
-        .open_request(store.key("codex:thread-1"), approval_draft("p2"))
+        .open_request(
+            running(&store, store.key("codex:thread-1")),
+            approval_draft("p2"),
+        )
         .unwrap_or_else(|| panic!("request was not opened"));
     assert_eq!((first.as_str(), second.as_str()), ("r1", "r2"));
     assert_eq!(
@@ -1561,9 +1544,13 @@ fn a_session_is_blocked_exactly_while_a_request_is_pending() {
 #[test]
 fn an_idle_session_cannot_be_blocked() {
     let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    complete(&mut store, key, "turn_1");
+    // Only an execution lease can block a Session, and the one left from the
+    // finished execution no longer owns it.
     assert!(
         store
-            .open_request(store.key("codex:thread-1"), approval_draft("p1"))
+            .open_request(store.exec("turn_1"), approval_draft("p1"))
             .is_none()
     );
     assert_eq!(state(&store), SessionState::Idle);
@@ -1572,12 +1559,11 @@ fn an_idle_session_cannot_be_blocked() {
 #[test]
 fn ending_the_execution_closes_its_pending_requests_as_canceled() {
     let mut store = busy_store();
-    store.open_request(store.key("codex:thread-1"), approval_draft("p1"));
-    assert!(
-        store
-            .cancel_turn("turn_1")
-            .unwrap_or_else(|error| panic!("failed to cancel: {error}"))
+    store.open_request(
+        running(&store, store.key("codex:thread-1")),
+        approval_draft("p1"),
     );
+    assert!(store.cancel_turn(store.exec("turn_1")));
     assert!(
         store
             .pending_requests(store.key("codex:thread-1"))
@@ -1606,7 +1592,7 @@ fn a_refused_approval_is_counted_on_the_running_execution() {
         store.get_turn("turn_1").map(|turn| turn.denied_requests),
         Some(2)
     );
-    store.raise_denied_requests("turn_1", 1);
+    store.raise_denied_requests(store.exec("turn_1"), 1);
     assert_eq!(
         store.get_turn("turn_1").map(|turn| turn.denied_requests),
         Some(2),
@@ -1652,12 +1638,12 @@ fn only_observable_changes_advance_the_change_stamps() {
     let mut store = ready_store();
     let worker = store.key("codex:thread-1");
     let other = insert(&mut store, "claude:other", "@other");
-    let generation = store.runtime_generation(worker).unwrap_or_default();
+    let generation = store.lease(worker);
     let version = store.version();
     let other_changed = store.changed_at(other);
 
     store.touch_provider(worker);
-    store.set_launch_failure(worker, generation, json!({"code": "PROVIDER_ERROR"}));
+    store.set_launch_failure(generation, json!({"code": "PROVIDER_ERROR"}));
     store.record_event(Some(worker), None, "provider.stop_unmatched");
     assert_eq!(
         store.version(),
@@ -1741,7 +1727,7 @@ fn a_request_retention_kept_for_its_waiter_is_dropped_observably() {
     let mut awaited = Vec::new();
     for index in 0..=RESOLVED_RETENTION {
         let request_id = store
-            .open_request(key, approval_draft(&format!("p{index}")))
+            .open_request(running(&store, key), approval_draft(&format!("p{index}")))
             .unwrap_or_else(|| panic!("request {index} was not opened"));
         let Some(AnswerClaim::Started(attempt)) =
             store.begin_request_answer(key, &request_id, &Answer::Allow)
@@ -1792,14 +1778,22 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
         (
             "a withdrawal before the transport took it",
             |store, key, id, attempt, provider_key| {
-                assert!(store.cancel_requests(key, Some(provider_key)).is_empty());
+                assert!(
+                    store
+                        .cancel_requests(store.lease(key), provider_key)
+                        .is_empty()
+                );
                 store.retry_request_answer(key, id, attempt, &Answer::Allow)
             },
         ),
         (
             "a withdrawal from a replaced runtime",
             |store, key, id, attempt, provider_key| {
-                assert!(store.cancel_requests(key, Some(provider_key)).is_empty());
+                assert!(
+                    store
+                        .cancel_requests(store.lease(key), provider_key)
+                        .is_empty()
+                );
                 store.fail_withdrawn_request_answer(key, id, attempt, &Answer::Allow)
             },
         ),
@@ -1809,7 +1803,7 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
         let key = store.key("codex:thread-1");
         let answer = |store: &mut State, index: usize| {
             let request_id = store
-                .open_request(key, approval_draft(&format!("p{index}")))
+                .open_request(running(store, key), approval_draft(&format!("p{index}")))
                 .unwrap_or_else(|| panic!("request {index} was not opened"));
             let Some(AnswerClaim::Started(attempt)) =
                 store.begin_request_answer(key, &request_id, &Answer::Allow)
@@ -1845,7 +1839,11 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
 
         // A later cancel that closes nothing has nothing to drop, unseen.
         let version = store.version();
-        assert!(store.cancel_requests(key, Some("unknown")).is_empty());
+        assert!(
+            store
+                .cancel_requests(store.lease(key), "unknown")
+                .is_empty()
+        );
         assert!(store.request(key, &resolved[1]).is_some(), "{way}");
         assert_eq!(store.version(), version, "{way}");
     }
@@ -1869,7 +1867,7 @@ fn a_waiter_wakes_once_what_it_waits_for_is_committed() {
                     .map(|turn| turn.provider_turn_id.clone())
             })
         });
-        hub.with(|state| state.mark_turn_started("turn_1", Some("provider-turn")));
+        hub.with(|state| state.mark_turn_started(state.exec("turn_1"), Some("provider-turn")));
         waiter
             .join()
             .unwrap_or_else(|_| panic!("the waiter panicked"))
@@ -1882,36 +1880,40 @@ fn a_generation_projection_lives_until_its_process_exits() {
     let mut store = State::default();
     let key = insert(&mut store, "claude:s1", "@s1");
     mark_ready(&mut store, "claude:s1");
-    let generation = store.runtime_generation(key).unwrap_or_default();
+    let generation = store.lease(key);
     store.attach_projection(
-        key,
         generation,
         ProviderProjection::Claude(ClaudeTurns::default()),
     );
-    let begin = |store: &mut State, generation| {
-        store.with_projection(
-            key,
-            generation,
-            ProviderProjection::as_claude_mut,
-            |_, turns| turns.begin("u-prompt"),
-        )
+    let begin = |store: &mut State, generation: GenLease| {
+        let execution = ExecLease {
+            owner: generation,
+            seq: 1,
+        };
+        store.with_projection(generation, ProviderProjection::as_claude_mut, |_, turns| {
+            turns.begin(execution, "u-prompt");
+        })
     };
     let unread = |store: &State| {
         store
-            .projection(key, generation)
+            .projection(generation)
             .and_then(ProviderProjection::as_claude)
             .map(|turns| turns.unread().len())
     };
 
+    let other = GenLease {
+        key,
+        generation: generation.generation + 1,
+    };
     assert_eq!(
-        begin(&mut store, generation + 1),
+        begin(&mut store, other),
         None,
         "another generation reached the projection"
     );
     assert_eq!(begin(&mut store, generation), Some(()));
     assert_eq!(unread(&store), Some(1), "the projection left its Session");
 
-    store.exited(key, generation, "provider exited");
+    store.exited(generation, "provider exited");
     assert_eq!(unread(&store), None);
     assert_eq!(begin(&mut store, generation), None);
 }

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use super::LiveSession;
 use crate::error::{Code, WithCode, fail};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::SessionRecord;
@@ -12,7 +13,7 @@ use crate::requests::{
 };
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::{LiveRuntime, SessionKey, State};
+use crate::state::{ExecLease, LiveRuntime, SessionKey, State};
 
 /// How long a duplicate answer waits for the delivery already in flight.
 const ANSWER_ATTEMPT_WAIT: Duration = Duration::from_mins(1);
@@ -21,7 +22,14 @@ impl Daemon {
     /// Answer a pending Request. Idempotent by Request: the same answer
     /// replays the original receipt, a different one is rejected.
     pub(crate) fn answer_request(&self, params: &Value) -> Result<Value> {
-        let (key, session, runtime) = self.live_session(params_string(params, "session")?)?;
+        // The answer is owned by the execution the request found running:
+        // the leases taken here decide every change it makes to the Session.
+        let LiveSession {
+            key,
+            session,
+            runtime,
+            execution,
+        } = self.live_session(params_string(params, "session")?)?;
         let request_id = params_string(params, "request")?;
         let answer = Answer::parse(params)?;
         let record = self
@@ -55,17 +63,12 @@ impl Daemon {
         let cursor = match self.hub.with(|state| Self::acceptance_cursor(state, key)) {
             Ok(cursor) => cursor,
             Err(error) => {
-                if self.runtime_is_current(key, &runtime)
-                    && let Some(turn_id) = session.active_turn_id.as_deref()
-                {
+                if let Some(execution) = execution {
                     self.hub.with(|state| {
-                        if state.answer_attempt_owns_execution(
-                            key,
-                            runtime.generation,
-                            &record.id,
-                            attempt_id,
-                            turn_id,
-                        ) {
+                        if state.runtime_is_current(runtime.lease)
+                            && state
+                                .answer_attempt_owns_execution(execution, &record.id, attempt_id)
+                        {
                             state.retry_request_answer(key, &record.id, attempt_id, &answer);
                         }
                     });
@@ -75,7 +78,7 @@ impl Daemon {
         };
         let receipt_extra = match self.deliver_answer(
             key,
-            &session,
+            execution,
             &runtime.handle,
             &record,
             &answer,
@@ -85,7 +88,7 @@ impl Daemon {
             Ok(receipt_extra) => receipt_extra,
             Err(failure) => {
                 self.handle_answer_delivery_failure(
-                    key, &session, &runtime, &record, &answer, attempt_id, &failure,
+                    key, execution, &runtime, &record, &answer, attempt_id, &failure,
                 );
                 fail!(
                     RequestDeliveryFailed,
@@ -207,7 +210,7 @@ impl Daemon {
     fn deliver_answer(
         &self,
         key: SessionKey,
-        session: &SessionRecord,
+        execution: Option<ExecLease>,
         runtime: &AgentRuntime,
         record: &RequestRecord,
         answer: &Answer,
@@ -240,9 +243,13 @@ impl Daemon {
                             | ProviderRequest::CodexFileChange
                             | ProviderRequest::CodexPermissions { .. }
                     ) {
-                    let provider_turn_id = session.active_turn_id.as_deref().and_then(|id| {
-                        self.hub
-                            .with(|state| state.get_turn(id)?.provider_turn_id.clone())
+                    let provider_turn_id = execution.and_then(|execution| {
+                        self.hub.with(|state| {
+                            state
+                                .execution_of(execution)?
+                                .provider_turn_id()
+                                .map(str::to_owned)
+                        })
                     });
                     Some(match provider_turn_id {
                         Some(turn_id) => control
@@ -296,7 +303,7 @@ impl Daemon {
     fn handle_answer_delivery_failure(
         &self,
         key: SessionKey,
-        session: &SessionRecord,
+        execution: Option<ExecLease>,
         runtime: &LiveRuntime,
         record: &RequestRecord,
         answer: &Answer,
@@ -304,24 +311,15 @@ impl Daemon {
         failure: &crate::provider::DeliveryFailure,
     ) {
         let stop = self.hub.with(|state| {
-            let owns_execution = state.runtime_is_current(key, runtime.generation)
-                && session.active_turn_id.as_deref().is_some_and(|turn_id| {
-                    state.answer_attempt_owns_execution(
-                        key,
-                        runtime.generation,
-                        &record.id,
-                        attempt_id,
-                        turn_id,
-                    )
-                });
-            if !owns_execution {
+            let owned = execution.filter(|&execution| {
+                state.runtime_is_current(runtime.lease)
+                    && state.answer_attempt_owns_execution(execution, &record.id, attempt_id)
+            });
+            let Some(execution) = owned else {
                 // A replaced provider may report its write failure after the
                 // Request was withdrawn for restart. Settle that old attempt
                 // without touching the replacement Session or execution.
                 state.fail_withdrawn_request_answer(key, &record.id, attempt_id, answer);
-                return false;
-            }
-            let Some(turn_id) = session.active_turn_id.as_deref() else {
                 return false;
             };
             match failure.certainty {
@@ -333,8 +331,7 @@ impl Daemon {
                     let failed = state.fail_request_answer(key, &record.id, attempt_id, answer);
                     if failed {
                         state.fail_execution(
-                            turn_id,
-                            runtime.generation,
+                            execution,
                             "REQUEST_DELIVERY_FAILED",
                             &sanitize_message(&failure.to_string()),
                         );

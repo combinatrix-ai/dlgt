@@ -12,44 +12,36 @@ use crate::provider::{
 use crate::providers::codex::CodexConnection;
 use crate::providers::codex_events;
 use crate::server::Daemon;
-use crate::state::{Hub, SessionKey};
+use crate::state::{ExecLease, GenLease, Hub};
 
 impl Daemon {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn spawn_codex_runtime(
         &self,
-        key: SessionKey,
+        lease: GenLease,
         options: &LaunchOptions<'_>,
         startup_timeout: Duration,
-        generation: u64,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
         let event_hub = Arc::clone(&self.hub);
-        let event_generation = generation;
         let handler = Arc::new(move |message: Value| {
             match message.get("method").and_then(Value::as_str) {
                 Some("dlgt/server/request") => {
-                    return codex_events::open_server_request(
-                        &event_hub,
-                        key,
-                        event_generation,
-                        &message,
-                    );
+                    return codex_events::open_server_request(&event_hub, lease, &message);
                 }
                 Some("dlgt/transport/closed") => {
                     let reason = message
                         .pointer("/params/message")
                         .and_then(Value::as_str)
                         .unwrap_or("Codex app-server connection closed");
-                    record_session_exit(&event_hub, key, event_generation, reason, None);
+                    record_session_exit(&event_hub, lease, reason, None);
                 }
                 _ => {
                     let applied = event_hub.with(|state| {
                         state.with_projection(
-                            key,
-                            event_generation,
+                            lease,
                             ProviderProjection::as_codex_mut,
                             |state, items| {
-                                codex_events::apply_notification(state, key, items, &message)
+                                codex_events::apply_notification(state, lease, items, &message)
                             },
                         )
                     });
@@ -94,7 +86,8 @@ impl Daemon {
                 })?
         };
         if let Some(model) = thread.get("model").and_then(Value::as_str) {
-            self.hub.with(|state| state.set_resolved_model(key, model));
+            self.hub
+                .with(|state| state.set_resolved_model(lease.key(), model));
         }
         control
             .set_thread_name(&thread_id, &provider_display_name(options.title))
@@ -114,21 +107,19 @@ pub(crate) struct CodexStart {
     pub(crate) hub: Arc<Hub>,
     pub(crate) control: Arc<CodexConnection>,
     pub(crate) thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) generation: u64,
+    pub(crate) execution: ExecLease,
     pub(crate) prompt: String,
 }
 
 impl CodexStart {
     pub(crate) fn run(self) -> Result<()> {
         let binding_hub = Arc::clone(&self.hub);
-        let binding_turn_id = self.turn_id.clone();
+        let execution = self.execution;
         let started = self
             .control
             .start_turn(&self.thread_id, &self.prompt, move |provider_turn_id| {
-                binding_hub.with(|state| {
-                    state.mark_turn_started(&binding_turn_id, Some(provider_turn_id))
-                });
+                binding_hub
+                    .with(|state| state.mark_turn_started(execution, Some(provider_turn_id)));
             })
             .and_then(|turn| self.control.watch_turn(&self.thread_id, &turn))
             .code(Code::SessionUnavailable);
@@ -139,8 +130,7 @@ impl CodexStart {
         // execution is being canceled: no turn ID will come.
         let failed = self.hub.with(|state| {
             state.fail_execution(
-                &self.turn_id,
-                self.generation,
+                execution,
                 "provider_error",
                 &sanitize_message(&error.to_string()),
             )

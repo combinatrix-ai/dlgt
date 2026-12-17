@@ -76,8 +76,8 @@ fn refresh_submission_receipt(state: &State, receipt: &mut Value) {
     };
     if state
         .resolve(session_id)
-        .and_then(|key| state.turn_for_execution(key, execution_seq))
-        .is_none_or(|turn| turn.started_at_ms.is_none())
+        .and_then(|key| state.execution(key, execution_seq))
+        .is_none_or(|execution| execution.started_at_ms().is_none())
     {
         return;
     }
@@ -295,11 +295,11 @@ mod tests {
         store
             .insert_turn("turn_1", store.key("claude:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         let key = store.key("claude:thread-1");
-        let generation = store.runtime_generation(key).unwrap_or_default();
+        let generation = store.lease(key);
         store
-            .bind_session_id(key, generation, "claude:thread-2")
+            .bind_session_id(generation, "claude:thread-2")
             .unwrap_or_else(|error| panic!("failed to rekey session: {error}"));
         let mut receipt = json!({
             "session": {"id": "claude:thread-1"},

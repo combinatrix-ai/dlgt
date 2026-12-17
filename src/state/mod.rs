@@ -1,6 +1,7 @@
 mod cut;
 mod exec;
 mod ids;
+mod lease;
 mod requests;
 mod runtime;
 
@@ -13,15 +14,17 @@ use serde_json::{Value, json};
 
 use crate::cursor::CursorTable;
 use crate::error::fail;
-use crate::lifecycle::{Effect, Event, Generation, Lifecycle, Outcome as RunOutcome, Refusal};
+use crate::lifecycle::{Effect, Event, Lifecycle, Outcome as RunOutcome, Refusal};
 use crate::messages::MessageLog;
 use crate::protocol::{
     Approvals, ApprovalsMode, Auth, EventRecord, SessionMeta, SessionRecord, SessionState,
     TurnRecord, TurnState,
 };
 use crate::requests::RequestTable;
+pub use exec::ExecView;
 use ids::IdIndex;
 pub use ids::{BindError, SessionKey};
+pub use lease::{ExecLease, GenLease};
 pub use runtime::LiveRuntime;
 use runtime::Runtime;
 
@@ -216,16 +219,13 @@ impl SessionSlot {
     }
 }
 
-#[derive(Clone)]
+/// A steer written to the provider for the execution its lease names.
+#[derive(Clone, Copy)]
 struct SteerAttempt {
-    session: SessionKey,
-    runtime_generation: u64,
-    turn_id: String,
-    execution_seq: i64,
+    lease: ExecLease,
 }
 
 struct FinishTurn<'a> {
-    id: &'a str,
     provider_turn_id: Option<&'a str>,
     state: TurnState,
     final_message: Option<&'a str>,
@@ -292,7 +292,9 @@ impl State {
         }
     }
 
-    pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<SessionKey> {
+    /// Add a `starting` Session, and lease its first generation to the
+    /// launch that inserts it.
+    pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<GenLease> {
         if self
             .slots
             .values()
@@ -302,6 +304,11 @@ impl State {
         }
         let key = self.issue_key(session.id)?;
         let now = now_ms();
+        let lifecycle = Lifecycle::new();
+        let lease = GenLease {
+            key,
+            generation: lifecycle.generation(),
+        };
         self.slots.insert(
             key,
             SessionSlot {
@@ -325,7 +332,7 @@ impl State {
                     updated_at_ms: now,
                 },
                 published: !session.id.starts_with("internal:"),
-                lifecycle: Lifecycle::new(),
+                lifecycle,
                 last_provider_event_ms: None,
                 launch_failure: None,
                 changed_at: 0,
@@ -333,88 +340,86 @@ impl State {
             },
         );
         self.changed(key);
-        Ok(key)
+        Ok(lease)
     }
 
-    /// The provider process for `generation` exists.
-    pub fn spawned(&mut self, key: SessionKey, generation: Generation) -> bool {
-        self.transition(key, generation, &Event::Spawned, None)
-            .is_ok()
+    /// The lease of the generation that owns the Session `key` names now:
+    /// what an operation takes as it begins, before any I/O.
+    pub fn gen_lease(&self, key: SessionKey) -> Option<GenLease> {
+        let key = self.ids.current(key);
+        let slot = self.slots.get(&key)?;
+        Some(GenLease {
+            key,
+            generation: slot.lifecycle.generation(),
+        })
     }
 
-    /// The provider process for `generation` is ready for prompts.
-    pub fn ready(&mut self, key: SessionKey, generation: Generation) -> bool {
-        let ready = self
-            .transition(key, generation, &Event::Ready, None)
-            .is_ok();
-        if ready && let Some(slot) = self.slot_mut(key) {
+    /// Whether the generation `lease` names still owns its Session.
+    pub fn is_current(&self, lease: GenLease) -> bool {
+        self.slot(lease.key)
+            .is_some_and(|slot| slot.lifecycle.generation() == lease.generation)
+    }
+
+    /// The provider process of `lease` exists.
+    fn spawned(&mut self, lease: GenLease) -> bool {
+        self.transition(lease, &Event::Spawned, None).is_ok()
+    }
+
+    /// The provider process of `lease` is ready for prompts.
+    fn ready(&mut self, lease: GenLease) -> bool {
+        let ready = self.transition(lease, &Event::Ready, None).is_ok();
+        if ready && let Some(slot) = self.slot_mut(lease.key) {
             // A launch that succeeded replaces any earlier launch's diagnostics.
             slot.launch_failure = None;
         }
         ready
     }
 
-    /// The provider process for `generation` exited. An execution it was
-    /// running gets a result carrying `reason`, and the process leaves the
-    /// Session.
-    pub fn exited(&mut self, key: SessionKey, generation: Generation, reason: &str) {
-        let _ = self.transition(
-            key,
-            generation,
-            &Event::Exited,
-            Some(("provider_exit", reason)),
-        );
-        self.retire_runtime(key, generation);
+    /// The provider process of `lease` exited. An execution it was running
+    /// gets a result carrying `reason`, and the process leaves the Session.
+    pub fn exited(&mut self, lease: GenLease, reason: &str) {
+        let _ = self.transition(lease, &Event::Exited, Some(("provider_exit", reason)));
+        self.retire_runtime(lease);
     }
 
-    /// The provider or its transport failed for `generation`. An active
-    /// execution gets a failed result carrying `code` and `message`.
-    pub fn fail_session(
-        &mut self,
-        key: SessionKey,
-        generation: Generation,
-        code: &str,
-        message: &str,
-    ) -> bool {
-        self.transition(
-            key,
-            generation,
-            &Event::Fail { seq: None },
-            Some((code, message)),
-        )
-        .is_ok()
+    /// The provider or its transport failed for `lease`. An active execution
+    /// gets a failed result carrying `code` and `message`.
+    pub fn fail_session(&mut self, lease: GenLease, code: &str, message: &str) -> bool {
+        self.transition(lease, &Event::Fail { seq: None }, Some((code, message)))
+            .is_ok()
     }
 
-    pub fn begin_stop(
-        &mut self,
-        key: SessionKey,
-        generation: Generation,
-        force: bool,
-    ) -> Result<(), Refusal> {
-        self.transition(key, generation, &Event::Stop { force }, None)
+    pub fn begin_stop(&mut self, lease: GenLease, force: bool) -> Result<(), Refusal> {
+        self.transition(lease, &Event::Stop { force }, None)
     }
 
     /// Give up a restart whose replacement never launched.
-    pub fn abandon_restart(&mut self, key: SessionKey, generation: Generation) {
-        let _ = self.transition(key, generation, &Event::RestartTimeout, None);
+    pub fn abandon_restart(&mut self, lease: GenLease) {
+        let _ = self.transition(lease, &Event::RestartTimeout, None);
     }
 
     pub fn lifecycle(&self, key: SessionKey) -> Option<&Lifecycle> {
         self.slot(key).map(|slot| &slot.lifecycle)
     }
 
+    /// The lease of the Session's current generation, which a test knows
+    /// exists.
+    #[cfg(test)]
+    pub fn lease(&self, key: SessionKey) -> GenLease {
+        self.gen_lease(key)
+            .unwrap_or_else(|| panic!("no Session has key {key:?}"))
+    }
+
     #[cfg(test)]
     pub fn set_session_running(&mut self, key: SessionKey) -> bool {
-        let generation = self.runtime_generation(key).unwrap_or_default();
-        self.spawned(key, generation)
+        self.spawned(self.lease(key))
     }
 
     /// Test shorthand for the transitions the old state setter covered.
     #[cfg(test)]
     pub fn set_session_state(&mut self, key: SessionKey, state: SessionState) -> bool {
-        let generation = self.runtime_generation(key).unwrap_or_default();
         match state {
-            SessionState::Idle => self.ready(key, generation),
+            SessionState::Idle => self.ready(self.lease(key)),
             SessionState::Busy => self
                 .lifecycle(key)
                 .is_some_and(|lifecycle| lifecycle.active().is_some()),
@@ -424,15 +429,14 @@ impl State {
 
     #[cfg(test)]
     pub fn set_session_stopped(&mut self, key: SessionKey) {
-        let generation = self.runtime_generation(key).unwrap_or_default();
-        let _ = self.begin_stop(key, generation, false);
-        self.exited(key, generation, "stopped");
+        let lease = self.lease(key);
+        let _ = self.begin_stop(lease, false);
+        self.exited(lease, "stopped");
     }
 
     #[cfg(test)]
     pub fn set_session_failed(&mut self, key: SessionKey) {
-        let generation = self.runtime_generation(key).unwrap_or_default();
-        self.fail_session(key, generation, "test", "test failure");
+        self.fail_session(self.lease(key), "test", "test failure");
     }
 
     #[cfg(test)]
@@ -445,21 +449,22 @@ impl State {
         self.slot(key).map(|slot| slot.changed_at)
     }
 
-    /// Apply one lifecycle event and carry out its effects. Nothing changes
-    /// when the lifecycle refuses the event. `detail` names the error code and
-    /// message for an execution this event terminalizes.
+    /// Apply one lifecycle event of the generation `lease` names and carry
+    /// out its effects. Nothing changes when the lifecycle refuses the event,
+    /// as it refuses every event of a generation that no longer owns the
+    /// Session. `detail` names the error code and message for an execution
+    /// this event terminalizes.
     fn transition(
         &mut self,
-        key: SessionKey,
-        generation: Generation,
+        lease: GenLease,
         event: &Event<'_>,
         detail: Option<(&str, &str)>,
     ) -> Result<(), Refusal> {
-        let key = self.ids.current(key);
+        let key = self.ids.current(lease.key);
         let Some(slot) = self.slots.get_mut(&key) else {
             return Err(Refusal::Stale);
         };
-        let effects = slot.lifecycle.apply(generation, event)?;
+        let effects = slot.lifecycle.apply(lease.generation, event)?;
         slot.meta.updated_at_ms = now_ms();
         self.changed(key);
         let mut records = Vec::new();
@@ -481,44 +486,12 @@ impl State {
         Ok(())
     }
 
-    /// Apply an execution-scoped event for the execution `turn_id` names. Its
-    /// execution sequence decides ownership, so the current generation is
-    /// used: a turn of a replaced generation never matches the active one.
-    fn transition_turn(
-        &mut self,
-        turn_id: &str,
-        event: impl FnOnce(i64) -> Event<'static>,
-        detail: Option<(&str, &str)>,
-    ) -> Result<(), Refusal> {
-        let turn = self.turns.get(turn_id).ok_or(Refusal::Stale)?;
-        let slot = self.slot(turn.session).ok_or(Refusal::Stale)?;
-        let (key, generation, seq) = (
-            turn.session,
-            slot.lifecycle.generation(),
-            turn.execution_seq,
-        );
-        self.transition(key, generation, &event(seq), detail)
-    }
-
-    pub fn runtime_generation(&self, key: SessionKey) -> Option<u64> {
-        self.slot(key).map(|slot| slot.lifecycle.generation())
-    }
-
-    pub fn runtime_generation_is_current(&self, key: SessionKey, generation: u64) -> bool {
-        self.runtime_generation(key) == Some(generation)
-    }
-
-    /// Claim a restart for the runtime generation and public ID the caller
-    /// observed. A restart that another one already completed meanwhile is
-    /// refused, and so is one across a rotation: it would resume the
-    /// provider conversation the Session rotated away from.
-    pub fn begin_session_restart(
-        &mut self,
-        key: SessionKey,
-        expected_generation: u64,
-        expected_id: &str,
-    ) -> Result<bool> {
-        let key = self.ids.current(key);
+    /// Claim a restart for the generation and public ID the caller observed.
+    /// A restart that another one already completed meanwhile is refused,
+    /// and so is one across a rotation: it would resume the provider
+    /// conversation the Session rotated away from.
+    pub fn begin_session_restart(&mut self, lease: GenLease, expected_id: &str) -> Result<bool> {
+        let key = self.ids.current(lease.key);
         let Some(slot) = self
             .slots
             .get(&key)
@@ -534,23 +507,21 @@ impl State {
         }) {
             fail!(AliasInUse, "active session alias already exists");
         }
-        Ok(self
-            .transition(key, expected_generation, &Event::Restart, None)
-            .is_ok())
+        Ok(self.transition(lease, &Event::Restart, None).is_ok())
     }
 
-    /// Launch the replacement under the next generation once the old process
-    /// is gone.
-    pub fn start_restarted_session(&mut self, key: SessionKey, generation: Generation) -> bool {
-        self.transition(key, generation, &Event::RestartLaunch, None)
-            .is_ok()
+    /// Launch the replacement once the old process is gone, and lease the
+    /// replacement's generation to the restart that launches it.
+    pub fn start_restarted_session(&mut self, lease: GenLease) -> Option<GenLease> {
+        self.transition(lease, &Event::RestartLaunch, None).ok()?;
+        self.gen_lease(lease.key)
     }
 
     /// Keep the diagnostics of a launch that failed, only while that launch's
     /// generation still owns the Session.
-    pub fn set_launch_failure(&mut self, key: SessionKey, generation: Generation, failure: Value) {
-        if let Some(slot) = self.slot_mut(key)
-            && slot.lifecycle.generation() == generation
+    pub fn set_launch_failure(&mut self, lease: GenLease, failure: Value) {
+        if self.is_current(lease)
+            && let Some(slot) = self.slot_mut(lease.key)
         {
             slot.launch_failure = Some(failure);
         }
@@ -654,8 +625,8 @@ impl State {
     // execution's usage and denials are published with its result, so
     // recording them early is not an observable change.
 
-    pub fn set_turn_usage(&mut self, id: &str, usage: Value) {
-        if let Some(turn) = self.turns.get_mut(id)
+    pub fn set_turn_usage(&mut self, lease: ExecLease, usage: Value) {
+        if let Some(turn) = self.turn_mut(lease)
             && !turn.state.is_terminal()
         {
             turn.usage = Some(usage);
@@ -663,8 +634,8 @@ impl State {
     }
 
     /// Raise an execution's denial count to what the provider itself counted.
-    pub fn raise_denied_requests(&mut self, id: &str, count: u32) {
-        if let Some(turn) = self.turns.get_mut(id)
+    pub fn raise_denied_requests(&mut self, lease: ExecLease, count: u32) {
+        if let Some(turn) = self.turn_mut(lease)
             && !turn.state.is_terminal()
         {
             turn.provider_denials = turn.provider_denials.max(count);

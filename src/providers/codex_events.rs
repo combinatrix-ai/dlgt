@@ -13,7 +13,7 @@ use crate::providers::ProviderProjection;
 use crate::providers::claude::{brief, input_summary};
 use crate::providers::codex::final_agent_message_text;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
-use crate::state::{Hub, SessionKey, State};
+use crate::state::{ExecLease, ExecView, GenLease, Hub, SessionKey, State};
 
 /// What dlgt remembers about thread items, so a later approval request or
 /// completion can say which tool it is about.
@@ -260,10 +260,11 @@ fn notice(state: &mut State, key: SessionKey, text: Option<&Value>) {
 #[allow(clippy::too_many_lines)]
 pub fn apply_notification(
     state: &mut State,
-    key: SessionKey,
+    lease: GenLease,
     items: &mut CodexItems,
     message: &Value,
 ) -> Result<()> {
+    let key = lease.key();
     let method = message
         .get("method")
         .and_then(Value::as_str)
@@ -289,46 +290,35 @@ pub fn apply_notification(
                 .pointer("/turn/id")
                 .and_then(Value::as_str)
                 .context("Codex turn/started had no turn id")?;
-            let current = state
-                .session(key)
-                .context("session disappeared while starting Codex turn")?;
-            if let Some(turn_id) = current.active_turn_id {
+            if let Some(execution) = state.active_execution(lease) {
                 // An execution dlgt submitted takes its provider turn ID from
                 // the turn/start response only. A notification naming another
                 // turn must not bind to it.
                 let bound = state
-                    .get_turn(&turn_id)
-                    .and_then(|turn| turn.provider_turn_id.as_deref());
+                    .execution_of(execution)
+                    .and_then(ExecView::provider_turn_id);
                 if bound == Some(provider_turn_id) {
-                    state.mark_turn_started(&turn_id, None);
+                    state.mark_turn_started(execution, None);
                 } else {
-                    state.record_event(
-                        Some(key),
-                        Some(&turn_id),
-                        "provider.turn_started_unmatched",
-                    );
+                    state.record_execution_event(execution, "provider.turn_started_unmatched");
                 }
                 return Ok(());
             }
-            let turn_id = {
-                // Codex started a turn dlgt did not submit: it becomes a new
-                // execution so its result stays observable.
-                let turn_id = format!("turn_{}", Uuid::new_v4().simple());
-                let prompt = codex_turn_prompt(params);
-                let generation = state
-                    .runtime_generation(key)
-                    .context("session disappeared while starting Codex turn")?;
-                state.submit_turn(&turn_id, key, generation, &prompt, true)?;
-                turn_id
-            };
-            state.mark_turn_started(&turn_id, Some(provider_turn_id));
+            // Codex started a turn dlgt did not submit: it becomes a new
+            // execution so its result stays observable.
+            let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+            let prompt = codex_turn_prompt(params);
+            let execution = state.submit_turn(lease, &turn_id, &prompt, true)?;
+            state.mark_turn_started(execution, Some(provider_turn_id));
         }
         "error" => {
             if !codex_thread_matches(&session, params)? {
                 return Ok(());
             }
             let provider_turn_id = params.get("turnId").and_then(Value::as_str);
-            let turn_id = local_turn_for_provider(state, key, provider_turn_id)?;
+            let turn_id = local_execution_for_provider(state, lease, provider_turn_id)
+                .and_then(|execution| state.execution_of(execution))
+                .map(|execution| execution.turn_id().to_owned());
             let will_retry = params
                 .get("willRetry")
                 .and_then(Value::as_bool)
@@ -359,7 +349,9 @@ pub fn apply_notification(
                 "interrupted" => TurnState::Interrupted,
                 _ => bail!("invalid Codex terminal turn status {status:?}"),
             };
-            let Some(turn_id) = local_turn_for_provider(state, key, Some(provider_turn_id))? else {
+            let Some(execution) =
+                local_execution_for_provider(state, lease, Some(provider_turn_id))
+            else {
                 state.record_event(Some(key), None, "provider.completion_unmatched");
                 return Ok(());
             };
@@ -367,7 +359,7 @@ pub fn apply_notification(
             let error = (turn_state != TurnState::Completed)
                 .then(|| sanitize_codex_error(params.pointer("/turn/error")));
             let completed = state.finish_turn_if_matching(
-                &turn_id,
+                execution,
                 Some(provider_turn_id),
                 turn_state,
                 final_message.as_deref(),
@@ -376,12 +368,12 @@ pub fn apply_notification(
             // The lifecycle records the result event; a report that matched
             // no execution is recorded here, as a diagnostic.
             let settled = completed
-                || state.settle_canceled_turn(&turn_id, Some(provider_turn_id))?
+                || state.settle_canceled_turn(execution, Some(provider_turn_id))
                 || state
-                    .get_turn(&turn_id)
-                    .is_some_and(|turn| turn.state == TurnState::Canceled);
+                    .execution_of(execution)
+                    .is_some_and(|execution| execution.state() == TurnState::Canceled);
             if !settled {
-                state.record_event(Some(key), Some(&turn_id), "provider.completion_unmatched");
+                state.record_execution_event(execution, "provider.completion_unmatched");
             }
         }
         "item/started" | "item/completed" => {
@@ -389,7 +381,7 @@ pub fn apply_notification(
                 && let Some(item) = params.get("item")
                 && let Some(body) = items.message(method == "item/completed", item)
             {
-                match owning_execution(state, key, params) {
+                match owning_execution(state, lease, params) {
                     Owner::Session => {
                         state.append_message(key, body);
                     }
@@ -411,7 +403,7 @@ pub fn apply_notification(
                 Some("aborted") => Decision::Aborted,
                 _ => return Ok(()),
             };
-            let execution = match owning_execution(state, key, params) {
+            let execution = match owning_execution(state, lease, params) {
                 Owner::Session => None,
                 Owner::Execution(seq) => Some(seq),
                 Owner::Unbound => return Ok(()),
@@ -433,7 +425,7 @@ pub fn apply_notification(
         }
         "serverRequest/resolved" => {
             if let Some(id) = params.get("requestId") {
-                state.cancel_requests(key, Some(&id.to_string()));
+                state.cancel_requests(lease, &id.to_string());
             }
         }
         "dlgt/server/unsupported" => {
@@ -466,11 +458,10 @@ pub fn apply_notification(
 
 /// Open the Request a Codex server request stands for, and say whether dlgt
 /// took it; Codex gets an error reply for one it refused.
-pub fn open_server_request(hub: &Hub, key: SessionKey, generation: u64, message: &Value) -> bool {
+pub fn open_server_request(hub: &Hub, lease: GenLease, message: &Value) -> bool {
     open_measured_server_request(
         hub,
-        key,
-        generation,
+        lease,
         message,
         RequestDraft::fits_minimum_request_budget,
     )
@@ -483,25 +474,20 @@ pub fn open_server_request(hub: &Hub, key: SessionKey, generation: u64, message:
 /// runs the provider turn.
 fn open_measured_server_request(
     hub: &Hub,
-    key: SessionKey,
-    generation: u64,
+    lease: GenLease,
     message: &Value,
     fits: impl FnOnce(&RequestDraft) -> bool,
 ) -> bool {
+    let key = lease.key();
     let params = message.get("params").unwrap_or(&Value::Null);
     let found = hub.with(|state| {
         state
-            .with_projection(
-                key,
-                generation,
-                ProviderProjection::as_codex_mut,
-                |state, items| {
-                    state.touch_provider(key);
-                    let session = state.session(key)?;
-                    let execution = server_request_execution(state, &session, params)?;
-                    Some((session.cwd.clone(), items.item_of(params), execution))
-                },
-            )
+            .with_projection(lease, ProviderProjection::as_codex_mut, |state, items| {
+                state.touch_provider(key);
+                let session = state.session(key)?;
+                let execution = server_request_execution(state, lease, &session, params)?;
+                Some((session.cwd.clone(), items.item_of(params), execution))
+            })
             .flatten()
     });
     let Some((cwd, item, execution)) = found else {
@@ -512,9 +498,9 @@ fn open_measured_server_request(
     };
     let fits = fits(&draft);
     hub.with(|state| {
-        let waiting = state.runtime_generation_is_current(key, generation)
+        let waiting = state.is_current(lease)
             && state.session(key).is_some_and(|session| {
-                server_request_execution(state, &session, params).as_ref() == Some(&execution)
+                server_request_execution(state, lease, &session, params) == Some(execution)
             });
         if !waiting {
             return false;
@@ -528,17 +514,19 @@ fn open_measured_server_request(
             );
             return false;
         }
-        state.open_request(key, draft).is_some()
+        state.open_request(execution, draft).is_some()
     })
 }
 
-/// The execution a server request may block: the active one, while it still
-/// runs the provider turn the request names.
+/// The execution a server request may block: the active one of the
+/// generation `lease` names, while it still runs the provider turn the
+/// request names.
 fn server_request_execution(
     state: &State,
+    lease: GenLease,
     session: &SessionRecord,
     params: &Value,
-) -> Option<String> {
+) -> Option<ExecLease> {
     let inner = params.get("params")?;
     let provider_turn_id = inner.get("turnId").and_then(Value::as_str)?;
     if !codex_thread_matches(session, inner).is_ok_and(|matches| matches)
@@ -546,14 +534,14 @@ fn server_request_execution(
     {
         return None;
     }
-    let turn_id = session.active_turn_id.as_deref()?;
+    let execution = state.active_execution(lease)?;
     state
-        .get_turn(turn_id)
-        .is_some_and(|turn| {
-            turn.state == TurnState::Running
-                && turn.provider_turn_id.as_deref() == Some(provider_turn_id)
+        .execution_of(execution)
+        .is_some_and(|running| {
+            running.state() == TurnState::Running
+                && running.provider_turn_id() == Some(provider_turn_id)
         })
-        .then(|| turn_id.to_owned())
+        .then_some(execution)
 }
 
 fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool> {
@@ -571,21 +559,18 @@ fn codex_thread_matches(session: &SessionRecord, params: &Value) -> Result<bool>
 /// bound to that provider turn, the active one while its turn ID is still
 /// unknown, or none when it names a turn dlgt has not bound. `Some(None)`
 /// means the notification carries no turn and belongs to the Session.
-fn owning_execution(state: &State, key: SessionKey, params: &Value) -> Owner {
+fn owning_execution(state: &State, lease: GenLease, params: &Value) -> Owner {
     let Some(provider_turn_id) = params.get("turnId").and_then(Value::as_str) else {
         return Owner::Session;
     };
-    if let Some(execution) = state.execution_for_provider_turn(key, provider_turn_id) {
+    if let Some(execution) = state.execution_for_provider_turn(lease.key(), provider_turn_id) {
         return Owner::Execution(execution);
     }
     state
-        .session(key)
-        .and_then(|session| session.active_turn_id)
-        .and_then(|turn_id| state.get_turn(&turn_id))
-        .filter(|active| active.provider_turn_id.is_none())
-        .map_or(Owner::Unbound, |active| {
-            Owner::Execution(active.execution_seq)
-        })
+        .active_execution(lease)
+        .and_then(|execution| state.execution_of(execution))
+        .filter(|active| active.provider_turn_id().is_none())
+        .map_or(Owner::Unbound, |active| Owner::Execution(active.seq()))
 }
 
 enum Owner {
@@ -594,22 +579,17 @@ enum Owner {
     Unbound,
 }
 
-fn local_turn_for_provider(
+/// The active execution of the generation `lease` names, unless it is bound
+/// to a provider turn other than `provider_turn_id`.
+fn local_execution_for_provider(
     state: &State,
-    key: SessionKey,
+    lease: GenLease,
     provider_turn_id: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(turn_id) = state.session(key).and_then(|value| value.active_turn_id) else {
-        return Ok(None);
-    };
-    let turn = state.get_turn(&turn_id).context("active turn not found")?;
-    if provider_turn_id.is_some()
-        && turn.provider_turn_id.is_some()
-        && turn.provider_turn_id.as_deref() != provider_turn_id
-    {
-        return Ok(None);
-    }
-    Ok(Some(turn_id))
+) -> Option<ExecLease> {
+    let execution = state.active_execution(lease)?;
+    let bound = state.execution_of(execution)?.provider_turn_id();
+    (provider_turn_id.is_none() || bound.is_none() || bound == provider_turn_id)
+        .then_some(execution)
 }
 
 fn codex_turn_prompt(params: &Value) -> String {
@@ -659,7 +639,7 @@ mod tests {
     };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::ProviderProjection;
-    use crate::state::{Hub, NewSession, SessionKey, State};
+    use crate::state::{GenLease, Hub, NewSession, SessionKey, State};
 
     fn ready_store(_agent: &str) -> State {
         let mut store = State::default();
@@ -686,8 +666,8 @@ mod tests {
         selector: &str,
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        let key = store.key(selector);
-        apply_notification(store, key, &mut CodexItems::default(), message)
+        let lease = store.lease(store.key(selector));
+        apply_notification(store, lease, &mut CodexItems::default(), message)
     }
 
     fn apply(
@@ -695,34 +675,30 @@ mod tests {
         items: &mut CodexItems,
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        let key = store.key("codex:thread-1");
-        apply_notification(store, key, items, message)
+        let lease = store.lease(store.key("codex:thread-1"));
+        apply_notification(store, lease, items, message)
     }
 
     /// The store behind a Hub, its Session holding the projection a Codex
     /// runtime attaches, so a server request takes the runtime's path.
     fn serve(mut store: State) -> Hub {
         let key = store.key("codex:thread-1");
-        let generation = store.runtime_generation(key).unwrap_or_default();
-        store.attach_projection(
-            key,
-            generation,
-            ProviderProjection::Codex(CodexItems::default()),
-        );
+        let generation = store.lease(key);
+        store.attach_projection(generation, ProviderProjection::Codex(CodexItems::default()));
         Hub::new(store)
     }
 
-    fn runtime(hub: &Hub) -> (SessionKey, u64) {
+    fn runtime(hub: &Hub) -> (SessionKey, GenLease) {
         hub.with(|store| {
             let key = store.key("codex:thread-1");
-            (key, store.runtime_generation(key).unwrap_or_default())
+            (key, store.lease(key))
         })
     }
 
     /// Hand Codex's server request to the Session, as its runtime does.
     fn server_request(hub: &Hub, request: &serde_json::Value) -> bool {
-        let (key, generation) = runtime(hub);
-        open_server_request(hub, key, generation, request)
+        let (_, generation) = runtime(hub);
+        open_server_request(hub, generation, request)
     }
 
     fn approval_request() -> serde_json::Value {
@@ -739,7 +715,7 @@ mod tests {
             .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
         // The turn/start response binds the provider turn, as CodexStart does.
-        assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         (store, CodexItems::default())
     }
 
@@ -855,10 +831,7 @@ mod tests {
         let mut stale = request.clone();
         stale["params"]["params"]["turnId"] = json!("other-turn");
         assert!(!server_request(&busy, &stale));
-        assert!(
-            busy.with(|store| store.cancel_turn("turn_1"))
-                .unwrap_or(false)
-        );
+        assert!(busy.with(|store| store.cancel_turn(store.exec("turn_1"))));
         assert!(!server_request(&busy, &request));
     }
 
@@ -872,10 +845,9 @@ mod tests {
                      "changes": [{"path": "src/a.rs"}, {"path": "src/b.rs"}]}}});
         hub.with(|store| {
             store.with_projection(
-                key,
                 generation,
                 ProviderProjection::as_codex_mut,
-                |store, items| apply_notification(store, key, items, &started),
+                |store, items| apply_notification(store, generation, items, &started),
             )
         })
         .transpose()
@@ -897,11 +869,10 @@ mod tests {
         let hub = serve(busy_store().0);
         let (key, generation) = runtime(&hub);
         let mut measured_outside = None;
-        let opened =
-            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
-                measured_outside = Some(hub.is_free());
-                draft.fits_minimum_request_budget()
-            });
+        let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
+            measured_outside = Some(hub.is_free());
+            draft.fits_minimum_request_budget()
+        });
         assert!(opened);
         assert_eq!(
             measured_outside,
@@ -915,18 +886,22 @@ mod tests {
     fn a_request_whose_execution_ended_while_it_was_measured_is_refused() {
         let hub = serve(busy_store().0);
         let (key, generation) = runtime(&hub);
-        let opened =
-            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
-                let replaced = hub.with(|store| {
-                    store
-                        .complete_turn_if_matching("turn_1", Some("provider-turn"), None, false)
-                        .unwrap_or(false)
-                        && store.insert_turn("turn_2", key, "second").is_ok()
-                        && store.mark_turn_started("turn_2", Some("provider-turn-2"))
-                });
-                assert!(replaced, "the next execution did not start");
-                draft.fits_minimum_request_budget()
+        let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
+            let replaced = hub.with(|store| {
+                store
+                    .complete_turn_if_matching(
+                        store.exec("turn_1"),
+                        Some("provider-turn"),
+                        None,
+                        false,
+                    )
+                    .unwrap_or(false)
+                    && store.insert_turn("turn_2", key, "second").is_ok()
+                    && store.mark_turn_started(store.exec("turn_2"), Some("provider-turn-2"))
             });
+            assert!(replaced, "the next execution did not start");
+            draft.fits_minimum_request_budget()
+        });
         assert!(
             !opened,
             "dlgt took a Request for an execution that had ended"
@@ -939,31 +914,35 @@ mod tests {
     fn a_request_whose_runtime_was_replaced_while_it_was_measured_is_refused() {
         let hub = serve(busy_store().0);
         let (key, generation) = runtime(&hub);
-        let opened =
-            open_measured_server_request(&hub, key, generation, &approval_request(), |draft| {
-                let replaced = hub.with(|store| {
-                    let restarting = store
-                        .complete_turn_if_matching("turn_1", Some("provider-turn"), None, false)
-                        .unwrap_or(false)
-                        && store
-                            .begin_session_restart(key, generation, "codex:thread-1")
-                            .unwrap_or(false);
-                    if !restarting {
-                        return false;
-                    }
-                    store.exited(key, generation, "replaced");
-                    store.start_restarted_session(key, generation)
-                        && store.set_session_running(key)
-                        && store.set_session_state(key, SessionState::Idle)
-                        && store.insert_turn("turn_2", key, "second").is_ok()
-                        && store.mark_turn_started("turn_2", Some("provider-turn"))
-                });
-                assert!(
-                    replaced,
-                    "the replacement runtime did not start an execution"
-                );
-                draft.fits_minimum_request_budget()
+        let opened = open_measured_server_request(&hub, generation, &approval_request(), |draft| {
+            let replaced = hub.with(|store| {
+                let restarting = store
+                    .complete_turn_if_matching(
+                        store.exec("turn_1"),
+                        Some("provider-turn"),
+                        None,
+                        false,
+                    )
+                    .unwrap_or(false)
+                    && store
+                        .begin_session_restart(generation, "codex:thread-1")
+                        .unwrap_or(false);
+                if !restarting {
+                    return false;
+                }
+                store.exited(generation, "replaced");
+                store.start_restarted_session(generation).is_some()
+                    && store.set_session_running(key)
+                    && store.set_session_state(key, SessionState::Idle)
+                    && store.insert_turn("turn_2", key, "second").is_ok()
+                    && store.mark_turn_started(store.exec("turn_2"), Some("provider-turn"))
             });
+            assert!(
+                replaced,
+                "the replacement runtime did not start an execution"
+            );
+            draft.fits_minimum_request_budget()
+        });
         assert!(
             !opened,
             "dlgt took a Request for a runtime that was replaced"
@@ -1177,7 +1156,7 @@ mod tests {
         store
             .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         apply_codex_notification(
             &mut store,
             "codex:thread-1",
@@ -1243,13 +1222,9 @@ mod tests {
         store
             .insert_turn("turn_1", store.key("codex:thread-1"), "hello")
             .unwrap_or_else(|error| panic!("failed to insert turn: {error}"));
-        assert!(store.mark_turn_started("turn_1", Some("provider-turn")));
+        assert!(store.mark_turn_started(store.exec("turn_1"), Some("provider-turn")));
         store.set_session_state(store.key("codex:thread-1"), SessionState::Busy);
-        assert!(
-            store
-                .cancel_turn("turn_1")
-                .unwrap_or_else(|error| panic!("failed to cancel turn: {error}"))
-        );
+        assert!(store.cancel_turn(store.exec("turn_1")));
 
         apply_codex_notification(
             &mut store,

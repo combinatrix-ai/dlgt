@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::{EVENT_RETENTION, SessionKey, State};
+use super::{EVENT_RETENTION, ExecLease, SessionKey, State};
 use crate::cursor::Cursor;
 use crate::error::fail;
 use crate::messages::{MessageBody, MessageLog, MessagePage};
@@ -14,6 +14,12 @@ impl State {
         kind: &str,
     ) -> i64 {
         self.record_event_with_retry_attempt(key, turn_id, kind, None)
+    }
+
+    /// Record a diagnostic about the execution `lease` names.
+    pub fn record_execution_event(&mut self, lease: ExecLease, kind: &str) -> i64 {
+        let turn_id = self.turn(lease).map(|turn| turn.id.clone());
+        self.record_event(Some(lease.key()), turn_id.as_deref(), kind)
     }
 
     pub fn record_provider_retry_event(

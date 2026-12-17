@@ -19,7 +19,7 @@ use crate::provider::Agent;
 use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
-use crate::state::{Hub, SessionKey, State};
+use crate::state::{ExecLease, GenLease, Hub, State};
 
 /// The provider process behind one Session generation and its structured
 /// channel.
@@ -85,23 +85,29 @@ impl ProviderProjection {
     }
 }
 
+/// What an ACP agent said in the prompt of one execution, from the prompt's
+/// submission until it ends.
 #[derive(Debug, Default)]
 pub(crate) struct AcpTurnState {
-    turn_id: Option<String>,
-    execution_seq: Option<i64>,
+    execution: Option<ExecLease>,
     final_text: String,
     pending_chunks: String,
     /// Titles by `toolCallId`: a `tool_call_update` may omit the title.
     tool_titles: HashMap<String, String>,
 }
 
+/// The text a prompt left when it ended.
+struct EndedPrompt {
+    final_text: String,
+    pending_chunks: String,
+}
+
 impl AcpTurnState {
-    pub(crate) fn begin(&mut self, turn_id: &str, execution_seq: i64) {
-        self.turn_id = Some(turn_id.to_owned());
-        self.execution_seq = Some(execution_seq);
-        self.final_text.clear();
-        self.pending_chunks.clear();
-        self.tool_titles.clear();
+    pub(crate) fn begin(&mut self, execution: ExecLease) {
+        *self = Self {
+            execution: Some(execution),
+            ..Self::default()
+        };
     }
 
     fn chunk(&mut self, text: &str) {
@@ -109,16 +115,25 @@ impl AcpTurnState {
         self.pending_chunks.push_str(text);
     }
 
-    fn flush_chunks(&mut self) -> Option<(Option<i64>, String)> {
+    fn flush_chunks(&mut self) -> Option<(ExecLease, String)> {
+        let execution = self.execution?;
         if self.pending_chunks.is_empty() {
             return None;
         }
-        Some((self.execution_seq, std::mem::take(&mut self.pending_chunks)))
+        Some((execution, std::mem::take(&mut self.pending_chunks)))
     }
 
-    fn end(&mut self) -> (Option<i64>, String, String) {
+    /// End the prompt of `execution`. A prompt that already ended, or that a
+    /// newer execution's prompt replaced, leaves this state alone.
+    fn end(&mut self, execution: ExecLease) -> Option<EndedPrompt> {
+        if self.execution != Some(execution) {
+            return None;
+        }
         let ended = std::mem::take(self);
-        (ended.execution_seq, ended.final_text, ended.pending_chunks)
+        Some(EndedPrompt {
+            final_text: ended.final_text,
+            pending_chunks: ended.pending_chunks,
+        })
     }
 }
 
@@ -206,42 +221,28 @@ pub(crate) fn sanitize_message(message: &str) -> String {
 
 /// Record that a Session's provider process is gone. An exit nobody asked
 /// for fails the Session and whatever it was executing.
-fn record_session_exit(
-    hub: &Hub,
-    key: SessionKey,
-    runtime_generation: u64,
-    reason: &str,
-    detail: Option<&str>,
-) {
-    hub.with(|state| session_exited(state, key, runtime_generation, reason, detail));
+fn record_session_exit(hub: &Hub, lease: GenLease, reason: &str, detail: Option<&str>) {
+    hub.with(|state| session_exited(state, lease, reason, detail));
 }
 
-fn session_exited(
-    state: &mut State,
-    key: SessionKey,
-    runtime_generation: u64,
-    reason: &str,
-    detail: Option<&str>,
-) {
-    let key = state.current_key(key);
+fn session_exited(state: &mut State, lease: GenLease, reason: &str, detail: Option<&str>) {
     // An exit is a crash only while this generation still expected to run;
     // stop and restart own the exits they cause.
-    let crashed = state.lifecycle(key).is_some_and(|lifecycle| {
-        lifecycle.generation() == runtime_generation
-            && matches!(
-                lifecycle.phase(),
-                Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
-            )
+    let crashed = state.lifecycle_of(lease).is_some_and(|lifecycle| {
+        matches!(
+            lifecycle.phase(),
+            Phase::Starting { .. } | Phase::Idle | Phase::Active(_)
+        )
     });
     if crashed {
         let detail = detail.filter(|detail| !detail.is_empty());
         state.append_message(
-            key,
+            lease.key(),
             MessageBody::notice(&detail.map_or_else(
                 || reason.to_owned(),
                 |detail| format!("{reason}; stderr: {detail}"),
             )),
         );
     }
-    state.exited(key, runtime_generation, reason);
+    state.exited(lease, reason);
 }

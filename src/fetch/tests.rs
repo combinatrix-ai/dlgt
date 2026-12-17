@@ -27,6 +27,7 @@ fn fixture_key() -> SessionKey {
             approvals: ApprovalsMode::Auto,
         })
         .unwrap_or_else(|error| panic!("failed to insert fixture Session: {error}"))
+        .key()
 }
 
 fn fetch_options(max_bytes: usize, cursor: Option<crate::cursor::Cursor>) -> FetchOptions {

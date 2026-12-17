@@ -160,11 +160,9 @@ impl Daemon {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             self.hub.with(|state| -> Option<()> {
-                let key = state.resolve(selector)?;
-                let generation = state.runtime_generation(key)?;
+                let lease = state.gen_lease(state.resolve(selector)?)?;
                 state.with_projection(
-                    key,
-                    generation,
+                    lease,
                     |whole| Some(whole),
                     |_, _| {
                         panic!(

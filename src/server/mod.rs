@@ -17,10 +17,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{Code, WithCode};
-use crate::protocol::{SessionRecord, TurnRecord};
+use crate::protocol::SessionRecord;
 use crate::reaper::Reaper;
 use crate::server::receipts::ReceiptLedger;
-use crate::state::{Hub, LiveRuntime, SessionKey, State};
+use crate::state::{Hub, SessionKey, State};
 use crate::{paths, update};
 
 const EMPTY_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -365,25 +365,6 @@ impl Daemon {
             .with(|state| state.session(key))
             .context("session not found")
             .code(Code::NotFound)
-    }
-
-    pub(crate) fn resolve_turn(&self, id: &str) -> Result<TurnRecord> {
-        self.hub
-            .with(|state| state.get_turn(id).cloned())
-            .with_context(|| format!("turn not found: {id}"))
-            .code(Code::NotFound)
-    }
-
-    pub(crate) fn runtime(&self, key: SessionKey, session: &SessionRecord) -> Result<LiveRuntime> {
-        self.hub
-            .with(|state| state.live_runtime(key))
-            .with_context(|| format!("session is not active: {}", session.id))
-            .code(Code::SessionUnavailable)
-    }
-
-    pub(crate) fn runtime_is_current(&self, key: SessionKey, candidate: &LiveRuntime) -> bool {
-        self.hub
-            .with(|state| state.runtime_is_current(key, candidate.generation))
     }
 }
 

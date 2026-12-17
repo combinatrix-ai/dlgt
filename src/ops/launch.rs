@@ -18,7 +18,7 @@ use crate::providers::acp_runtime::check_acp_approvals;
 use crate::providers::{AgentRuntime, ProviderProjection, acp};
 use crate::server::rpc::{params_string, validate_alias, validate_session_metadata};
 use crate::server::{Daemon, test_pause};
-use crate::state::{Hub, LiveRuntime, NewSession, SessionKey};
+use crate::state::{GenLease, Hub, LiveRuntime, NewSession, SessionKey};
 
 /// Releases a provider conversation reservation when the launch that took
 /// it ends. Its drop enters the Hub, so it must never drop inside `with`.
@@ -141,7 +141,7 @@ impl Daemon {
 
         prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
         let mut attempt = 0;
-        let key = loop {
+        let lease = loop {
             let inserted = self.hub.with(|state| {
                 state.insert_session(&NewSession {
                     id: &id,
@@ -156,7 +156,7 @@ impl Daemon {
                 })
             });
             match inserted {
-                Ok(key) => break key,
+                Ok(lease) => break lease,
                 Err(error) if error.to_string().contains("session id already") && attempt < 15 => {
                     attempt += 1;
                     id = generate_internal_id();
@@ -164,23 +164,22 @@ impl Daemon {
                 Err(error) => return Err(error),
             }
         };
-        // The generation this create launches. Cleanup acts only on it, so a
-        // restart that replaced the Session meanwhile is never failed by it.
-        let generation = self
-            .hub
-            .with(|state| {
-                state.set_auth_env(key, auth_env.clone());
-                state.set_home(key, home.clone());
-                state.set_harness_spec(key, harness_spec.clone());
-                state.runtime_generation(key)
-            })
-            .context("Session runtime generation is missing")?;
+        // `lease` names the generation this create launches. Its initial
+        // submit and its cleanup act only on that generation, so a restart
+        // that replaced the Session meanwhile is never submitted to or failed
+        // by it.
+        let key = lease.key();
+        self.hub.with(|state| {
+            state.set_auth_env(key, auth_env.clone());
+            state.set_home(key, home.clone());
+            state.set_harness_spec(key, harness_spec.clone());
+        });
         let _provider_reservation = if let Some(provider_ref) = provider_ref.as_deref() {
             let reserved = self
                 .hub
                 .with(|state| state.reserve_provider_session(provider_ref, key));
             if !reserved {
-                self.fail_unpublished(key, generation, "provider conversation is already reserved");
+                self.fail_unpublished(lease, "provider conversation is already reserved");
                 fail!(
                     SessionBusy,
                     "provider conversation is already reserved: {provider_ref}"
@@ -197,11 +196,11 @@ impl Daemon {
         };
         self.hub
             .with(|state| state.record_event(Some(key), None, "session.created"));
-        let runtime = self.launch_runtime(key, &options, startup_deadline)?;
-        let reported_session_id = |key| {
+        let runtime = self.launch_runtime(lease, &options, startup_deadline)?;
+        let reported_session_id = |lease| {
             self.hub.with(|state| {
                 state
-                    .projection(key, generation)?
+                    .projection(lease)?
                     .as_claude()?
                     .reported_session_id()
                     .map(str::to_owned)
@@ -211,23 +210,22 @@ impl Daemon {
             AgentRuntime::Codex { thread_id, .. } => thread_id.clone(),
             AgentRuntime::Claude { .. } => resume_provider_id
                 .map(str::to_owned)
-                .or_else(|| reported_session_id(key))
+                .or_else(|| reported_session_id(lease))
                 .or_else(|| new_provider_id.clone())
                 .context("Claude launch had no provider session ID")?,
             AgentRuntime::Acp { session_id, .. } => session_id.clone(),
         };
         let canonical_id = canonical_session_id(agent.as_str(), &provider_id);
-        let key = match self
+        let lease = match self
             .hub
-            .with(|state| state.bind_session_id(key, generation, &canonical_id))
+            .with(|state| state.bind_session_id(lease, &canonical_id))
         {
-            Ok(key) => key,
+            Ok(lease) => lease,
             Err(error) => {
                 runtime.handle.force_stop();
-                self.fail_unpublished(key, generation, "failed to publish provider Session ID");
+                self.fail_unpublished(lease, "failed to publish provider Session ID");
                 return Err(self.session_launch_failure(
-                    generation,
-                    key,
+                    lease,
                     &anyhow::Error::from(error).context("failed to publish provider Session ID"),
                     None,
                 ));
@@ -236,24 +234,24 @@ impl Daemon {
         // Catch a `system/init` that landed between reading the reported ID
         // and marking the Session published above.
         if matches!(*runtime.handle, AgentRuntime::Claude { .. })
-            && let Some(reported) = reported_session_id(key)
+            && let Some(reported) = reported_session_id(lease)
         {
             let reported_canonical = canonical_session_id("claude", &reported);
             if reported_canonical != canonical_id
                 && let Err(error) = self
                     .hub
-                    .with(|state| state.bind_session_id(key, generation, &reported_canonical))
+                    .with(|state| state.bind_session_id(lease, &reported_canonical))
             {
                 runtime.handle.force_stop();
-                self.fail_unpublished(key, generation, "failed to publish provider Session ID");
+                self.fail_unpublished(lease, "failed to publish provider Session ID");
                 return Err(self.session_launch_failure(
-                    generation,
-                    key,
+                    lease,
                     &anyhow::Error::from(error).context("failed to publish provider Session ID"),
                     None,
                 ));
             }
         }
+        let key = lease.key();
         // The launch recorded its lifecycle against an internal ID that is
         // never published. Now that the Session has a public identity, record
         // the canonical timeline a caller can actually observe.
@@ -273,8 +271,7 @@ impl Daemon {
             .unwrap_or("");
         test_pause("DLGT_TEST_PAUSE_BEFORE_INITIAL_SUBMIT_MS");
         let mut response = match self.submit_initial_turn(
-            key,
-            generation,
+            lease,
             &json!({
                 "prompt": initial_prompt,
                 "correlation_id": correlation_id,
@@ -283,10 +280,9 @@ impl Daemon {
             Ok(result) => result,
             Err(error) => {
                 runtime.handle.force_stop();
-                self.fail_unpublished(key, generation, "initial prompt acceptance failed");
+                self.fail_unpublished(lease, "initial prompt acceptance failed");
                 return Err(self.session_launch_failure(
-                    generation,
-                    key,
+                    lease,
                     &error.context("initial prompt acceptance failed"),
                     Some(runtime.handle.stderr_tail()),
                 ));
@@ -301,18 +297,15 @@ impl Daemon {
         Ok(response)
     }
 
-    /// Start the provider process for a `starting` Session and bring the
-    /// Session to `idle`. Every failure is recorded on the Session.
+    /// Start the provider process of the `starting` generation `lease`
+    /// names and bring the Session to `idle`. Every failure is recorded on
+    /// that generation.
     fn launch_runtime(
         &self,
-        key: SessionKey,
+        lease: GenLease,
         options: &LaunchOptions<'_>,
         startup_deadline: Instant,
     ) -> Result<LiveRuntime> {
-        let generation = self
-            .hub
-            .with(|state| state.runtime_generation(key))
-            .context("Session runtime generation is missing")?;
         let timeout = startup_deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             let error = coded(
@@ -320,50 +313,34 @@ impl Daemon {
                 "launch failed: provider startup deadline expired",
             );
             self.hub.with(|state| {
-                state.fail_session(
-                    key,
-                    generation,
-                    "launch_failed",
-                    "provider startup deadline expired",
-                )
+                state.fail_session(lease, "launch_failed", "provider startup deadline expired")
             });
-            return Err(self.session_launch_failure(generation, key, &error, None));
+            return Err(self.session_launch_failure(lease, &error, None));
         }
         self.hub.with(|state| {
-            state.attach_projection(key, generation, ProviderProjection::new(&options.agent));
+            state.attach_projection(lease, ProviderProjection::new(&options.agent));
         });
         let spawned = match &options.agent {
-            Agent::Claude => self.spawn_claude_runtime(key, options, timeout, generation),
-            Agent::Codex => self.spawn_codex_runtime(key, options, timeout, generation),
-            Agent::Acp(_) => self.spawn_acp_runtime(key, options, timeout, generation),
+            Agent::Claude => self.spawn_claude_runtime(lease, options, timeout),
+            Agent::Codex => self.spawn_codex_runtime(lease, options, timeout),
+            Agent::Acp(_) => self.spawn_acp_runtime(lease, options, timeout),
         };
         let handle = match spawned {
             Ok(handle) => handle,
             Err(failure) => {
                 self.hub.with(|state| {
-                    state.fail_session(
-                        key,
-                        generation,
-                        "launch_failed",
-                        "the provider did not start",
-                    )
+                    state.fail_session(lease, "launch_failed", "the provider did not start")
                 });
-                return Err(self.session_launch_failure(
-                    generation,
-                    key,
-                    &failure.error,
-                    failure.detail,
-                ));
+                return Err(self.session_launch_failure(lease, &failure.error, failure.detail));
             }
         };
         // Publish the process only while its generation owns the Session, so
         // a launch that a restart replaced never displaces the replacement.
         let published = self.hub.with(|state| {
-            let published = state.publish_runtime(key, generation, Arc::clone(&handle));
+            let published = state.publish_runtime(lease, Arc::clone(&handle));
             if !published {
                 state.fail_session(
-                    key,
-                    generation,
+                    lease,
                     "launch_failed",
                     "the provider process exited before the Session became ready",
                 );
@@ -373,33 +350,32 @@ impl Daemon {
         if !published {
             handle.force_stop();
             return Err(self.session_launch_failure(
-                generation,
-                key,
+                lease,
                 &anyhow!(
                     "launch failed: the provider process exited before the Session became ready"
                 ),
                 Some(handle.stderr_tail()),
             ));
         }
-        Ok(LiveRuntime { generation, handle })
+        Ok(LiveRuntime { lease, handle })
     }
 
     /// Fail the generation a create launched, if it still owns the Session.
-    fn fail_unpublished(&self, key: SessionKey, generation: u64, message: &str) {
+    fn fail_unpublished(&self, lease: GenLease, message: &str) {
         self.hub
-            .with(|state| state.fail_session(key, generation, "launch_failed", message));
+            .with(|state| state.fail_session(lease, "launch_failed", message));
     }
 
-    /// Describe a launch that never became ready. The provider's stderr tail
-    /// is its own explanation, so it travels with the error and stays on the
-    /// failed Session for `show`.
+    /// Describe a launch of the generation `lease` names that never became
+    /// ready. The provider's stderr tail is its own explanation, so it
+    /// travels with the error and stays on the failed Session for `show`.
     fn session_launch_failure(
         &self,
-        generation: u64,
-        key: SessionKey,
+        lease: GenLease,
         error: &anyhow::Error,
         detail: Option<String>,
     ) -> anyhow::Error {
+        let key = lease.key();
         let (session, published) = self
             .hub
             .with(|state| (state.session(key), state.is_published(key)));
@@ -418,7 +394,7 @@ impl Daemon {
             SessionLaunchFailure::new(session_id, published, agent, command, login, error, detail);
         let diagnostics = failure.to_json();
         self.hub
-            .with(|state| state.set_launch_failure(key, generation, diagnostics));
+            .with(|state| state.set_launch_failure(lease, diagnostics));
         failure.into()
     }
 
@@ -538,7 +514,23 @@ impl Daemon {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn restart_session(&self, params: &Value) -> Result<Value> {
-        let (key, session) = self.resolve_session(params_string(params, "session")?)?;
+        // The restart replaces the generation it found here, in the same cut
+        // as the record it checks and the process it stops.
+        let selector = params_string(params, "session")?;
+        let (key, session, lease, published, previous_runtime) = self
+            .hub
+            .with(|state| {
+                let key = state.resolve(selector)?;
+                Some((
+                    key,
+                    state.session(key)?,
+                    state.gen_lease(key)?,
+                    state.is_published(key),
+                    state.live_runtime(key),
+                ))
+            })
+            .with_context(|| format!("session not found: {selector}"))
+            .code(Code::NotFound)?;
         if matches!(
             session.state,
             SessionState::Starting | SessionState::Stopping | SessionState::Restarting
@@ -549,17 +541,12 @@ impl Daemon {
                 session.state
             );
         }
-        let (expected_generation, published) = self
-            .hub
-            .with(|state| Some((state.runtime_generation(key)?, state.is_published(key))))
-            .context("Session runtime generation is missing")?;
         if !published {
             fail!(
                 SessionUnavailable,
                 "session is unavailable because it has no provider conversation to resume"
             );
         }
-        let previous_runtime = self.hub.with(|state| state.live_runtime(key));
         if let Some(runtime) = &previous_runtime {
             self.answer_pending_acp_permissions(key, &runtime.handle)?;
         }
@@ -617,7 +604,7 @@ impl Daemon {
         }
         if !self
             .hub
-            .with(|state| state.begin_session_restart(key, expected_generation, &session.id))?
+            .with(|state| state.begin_session_restart(lease, &session.id))?
         {
             fail!(
                 SessionUnavailable,
@@ -628,14 +615,13 @@ impl Daemon {
         if let Some(runtime) = previous_runtime {
             runtime.handle.force_stop();
             loop {
-                if !self.hub.with(|state| state.runtime_is_live(key)) {
+                if !self.hub.with(|state| state.runtime_is_current(lease)) {
                     break;
                 }
                 if Instant::now() >= startup_deadline {
                     // Fail rather than stay `restarting`: a failed Session
                     // can be resumed, a stuck one cannot.
-                    self.hub
-                        .with(|state| state.abandon_restart(key, expected_generation));
+                    self.hub.with(|state| state.abandon_restart(lease));
                     fail!(
                         LaunchFailed,
                         "restart launch timed out while stopping the previous process"
@@ -646,24 +632,19 @@ impl Daemon {
         } else {
             // No process of this generation is running.
             self.hub.with(|state| {
-                state.exited(key, expected_generation, "no provider process was running");
+                state.exited(lease, "no provider process was running");
             });
         }
-        if !self
-            .hub
-            .with(|state| state.start_restarted_session(key, expected_generation))
-        {
+        let Some(replacement) = self.hub.with(|state| state.start_restarted_session(lease)) else {
             fail!(LaunchFailed, "session left restarting state before launch");
-        }
+        };
         if Instant::now() >= startup_deadline {
             self.hub.with(|state| {
-                let generation = state.runtime_generation(key)?;
-                Some(state.fail_session(
-                    key,
-                    generation,
+                state.fail_session(
+                    replacement,
                     "launch_failed",
                     "restart launch timed out before starting the replacement process",
-                ))
+                )
             });
             fail!(
                 LaunchFailed,
@@ -676,7 +657,7 @@ impl Daemon {
             state.set_auth_env(key, auth_env.clone());
             state.set_home(key, next_home);
         });
-        self.launch_runtime(key, &options, startup_deadline)
+        self.launch_runtime(replacement, &options, startup_deadline)
             .map_err(|error| {
                 crate::error::with_code(
                     error.context("session restart launch failed"),
@@ -934,6 +915,7 @@ mod tests {
                 })
             })
             .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"))
+            .key()
         };
         let (failed, retry) = (launch("internal:failed"), launch("internal:retry"));
         assert!(hub.with(|state| state.reserve_provider_session("claude:provider", failed)));

@@ -1,34 +1,93 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
 
-use super::{FinishTurn, SessionKey, State, SteerAttempt, now_ms};
-use crate::error::{Code, WithCode, fail};
-use crate::lifecycle::{CancelProgress, Event, Generation, Outcome as RunOutcome};
+use super::{ExecLease, FinishTurn, GenLease, SessionKey, State, SteerAttempt, now_ms};
+use crate::error::fail;
+use crate::lifecycle::{Event, Execution as Active, Outcome as RunOutcome};
 use crate::messages::MessageBody;
 use crate::protocol::{SessionState, TurnRecord, TurnState};
 
-impl State {
-    #[cfg(test)]
-    pub fn insert_turn(&mut self, id: &str, key: SessionKey, prompt: &str) -> Result<TurnRecord> {
-        let generation = self.runtime_generation(key).unwrap_or_default();
-        self.submit_turn(id, key, generation, prompt, false)
+/// What a reader can see of one execution, running or finished.
+#[derive(Clone, Copy)]
+pub struct ExecView<'a> {
+    turn: &'a TurnRecord,
+}
+
+impl<'a> ExecView<'a> {
+    pub const fn seq(self) -> i64 {
+        self.turn.execution_seq
     }
 
-    /// Accept a prompt: reserve its execution and move the Session to busy
-    /// as one step. `acknowledged` is true when the provider itself started
-    /// the execution.
+    /// The internal turn ID diagnostic events carry.
+    pub fn turn_id(self) -> &'a str {
+        &self.turn.id
+    }
+
+    pub const fn state(self) -> TurnState {
+        self.turn.state
+    }
+
+    pub fn provider_turn_id(self) -> Option<&'a str> {
+        self.turn.provider_turn_id.as_deref()
+    }
+
+    pub const fn created_at_ms(self) -> i64 {
+        self.turn.created_at_ms
+    }
+
+    pub const fn started_at_ms(self) -> Option<i64> {
+        self.turn.started_at_ms
+    }
+
+    /// The execution's terminal result, once it has one.
+    pub fn result(self) -> Option<&'a TurnRecord> {
+        self.turn.state.is_terminal().then_some(self.turn)
+    }
+}
+
+impl State {
+    /// Submit a prompt on the Session's current generation, as a test that
+    /// owns the whole Session does.
+    #[cfg(test)]
+    pub fn insert_turn(&mut self, id: &str, key: SessionKey, prompt: &str) -> Result<ExecLease> {
+        let lease = self.lease(key);
+        self.submit_turn(lease, id, prompt, false)
+    }
+
+    /// The lease of the execution named `id`, which a test knows exists.
+    #[cfg(test)]
+    pub fn exec(&self, id: &str) -> ExecLease {
+        let turn = self
+            .turns
+            .get(id)
+            .unwrap_or_else(|| panic!("no execution has turn ID {id}"));
+        ExecLease {
+            owner: self.lease(turn.session),
+            seq: turn.execution_seq,
+        }
+    }
+
+    /// The execution named `id`, as a test reads its record.
+    #[cfg(test)]
+    pub fn get_turn(&self, id: &str) -> Option<&TurnRecord> {
+        self.turns.get(id)
+    }
+
+    /// Accept a prompt for the generation `lease` names: reserve its
+    /// execution and move the Session to busy as one step, and lease the
+    /// execution to the caller that writes the prompt. `acknowledged` is
+    /// true when the provider itself started the execution.
     pub fn submit_turn(
         &mut self,
+        lease: GenLease,
         id: &str,
-        key: SessionKey,
-        generation: Generation,
         prompt: &str,
         acknowledged: bool,
-    ) -> Result<TurnRecord> {
+    ) -> Result<ExecLease> {
         if self.turns.contains_key(id) {
             bail!("turn id already exists");
         }
-        let key = self.ids.current(key);
+        let key = self.ids.current(lease.key);
         let Some(slot) = self.slots.get(&key) else {
             fail!(NotFound, "session not found");
         };
@@ -65,13 +124,12 @@ impl State {
             usage: None,
         };
         // The turn must exist before the transition records its events.
-        self.turns.insert(id.to_owned(), turn.clone());
+        self.turns.insert(id.to_owned(), turn);
         let submitted = self.transition(
-            key,
-            generation,
+            lease,
             &Event::Submit {
                 turn_id: id,
-                seq: turn.execution_seq,
+                seq: execution_seq,
                 acknowledged,
             },
             None,
@@ -80,11 +138,69 @@ impl State {
             self.turns.remove(id);
             return Err(refusal.into_error(&session_id));
         }
-        Ok(turn)
+        Ok(ExecLease {
+            owner: GenLease {
+                key,
+                generation: lease.generation,
+            },
+            seq: execution_seq,
+        })
     }
 
-    pub fn get_turn(&self, id: &str) -> Option<&TurnRecord> {
-        self.turns.get(id)
+    /// The lease of the execution the generation `lease` names is running
+    /// now: what an operation on that execution takes as it begins.
+    pub fn active_execution(&self, lease: GenLease) -> Option<ExecLease> {
+        let lease = self
+            .gen_lease(lease.key)
+            .filter(|current| *current == lease)?;
+        let execution = self.slot(lease.key)?.lifecycle.active()?;
+        Some(ExecLease {
+            owner: lease,
+            seq: execution.seq,
+        })
+    }
+
+    /// Whether the execution `lease` names is still the active execution of
+    /// the generation that owns its Session, canceling included.
+    pub fn execution_owns_session(&self, lease: ExecLease) -> bool {
+        self.active(lease).is_some()
+    }
+
+    /// The lifecycle's record of the execution `lease` names, while it is
+    /// the active execution of the generation that owns the Session.
+    pub(super) fn active(&self, lease: ExecLease) -> Option<&Active> {
+        let slot = self.slot(lease.key())?;
+        let execution = slot.lifecycle.active()?;
+        (slot.lifecycle.generation() == lease.owner.generation && execution.seq == lease.seq)
+            .then_some(execution)
+    }
+
+    pub(super) fn turn(&self, lease: ExecLease) -> Option<&TurnRecord> {
+        let key = self.ids.current(lease.key());
+        self.turns
+            .values()
+            .find(|turn| self.ids.current(turn.session) == key && turn.execution_seq == lease.seq)
+    }
+
+    pub(super) fn turn_mut(&mut self, lease: ExecLease) -> Option<&mut TurnRecord> {
+        let ids = &self.ids;
+        let key = ids.current(lease.key());
+        self.turns
+            .values_mut()
+            .find(|turn| ids.current(turn.session) == key && turn.execution_seq == lease.seq)
+    }
+
+    /// The execution numbered `seq` in the Session `key` names.
+    pub fn execution(&self, key: SessionKey, seq: i64) -> Option<ExecView<'_>> {
+        self.turns
+            .values()
+            .find(|turn| self.owns(key, turn) && turn.execution_seq == seq)
+            .map(|turn| ExecView { turn })
+    }
+
+    /// The execution `lease` names, running or finished.
+    pub fn execution_of(&self, lease: ExecLease) -> Option<ExecView<'_>> {
+        self.turn(lease).map(|turn| ExecView { turn })
     }
 
     /// The execution bound to `provider_turn_id` in this Session, if any.
@@ -101,12 +217,6 @@ impl State {
             .map(|turn| turn.execution_seq)
     }
 
-    pub fn turn_for_execution(&self, key: SessionKey, execution_seq: i64) -> Option<&TurnRecord> {
-        self.turns
-            .values()
-            .find(|turn| self.owns(key, turn) && turn.execution_seq == execution_seq)
-    }
-
     /// Newest retained *terminal* result. An execution that is still running
     /// must not hide the answer the caller has not read yet.
     pub fn latest_terminal_turn(&self, key: SessionKey) -> Option<&TurnRecord> {
@@ -116,15 +226,23 @@ impl State {
             .max_by_key(|turn| turn.execution_seq)
     }
 
-    pub fn latest_turn(&self, key: SessionKey) -> Option<&TurnRecord> {
+    /// The newest execution's sequence, running or finished.
+    pub fn latest_execution_seq(&self, key: SessionKey) -> Option<i64> {
         self.turns
             .values()
             .filter(|turn| self.owns(key, turn))
-            .max_by_key(|turn| turn.execution_seq)
+            .map(|turn| turn.execution_seq)
+            .max()
     }
 
-    pub fn mark_turn_started(&mut self, id: &str, provider_turn_id: Option<&str>) -> bool {
-        let Some(turn) = self.turns.get_mut(id) else {
+    /// The provider acknowledged the execution `lease` names, binding it to
+    /// `provider_turn_id` when given. A canceled execution keeps its result
+    /// and only learns the provider turn it ran as.
+    pub fn mark_turn_started(&mut self, lease: ExecLease, provider_turn_id: Option<&str>) -> bool {
+        if !self.is_current(lease.owner) {
+            return false;
+        }
+        let Some(turn) = self.turn_mut(lease) else {
             return false;
         };
         if !matches!(turn.state, TurnState::Submitted | TurnState::Canceled) {
@@ -139,39 +257,40 @@ impl State {
         if !turn.state.is_terminal() {
             turn.started_at_ms.get_or_insert_with(now_ms);
         }
-        let key = turn.session;
-        self.changed(key);
-        let _ = self.transition_turn(id, |seq| Event::Started { seq }, None);
+        self.changed(lease.key());
+        let _ = self.transition(lease.owner, &Event::Started { seq: lease.seq }, None);
         true
     }
 
     pub fn complete_turn_if_matching(
         &mut self,
-        id: &str,
+        lease: ExecLease,
         provider_turn_id: Option<&str>,
         final_message: Option<&str>,
         recovered: bool,
     ) -> Result<bool> {
-        self.finish_turn(&FinishTurn {
-            id,
-            provider_turn_id,
-            state: TurnState::Completed,
-            final_message,
-            recovered,
-            error: None,
-        })
+        self.finish_turn(
+            lease,
+            &FinishTurn {
+                provider_turn_id,
+                state: TurnState::Completed,
+                final_message,
+                recovered,
+                error: None,
+            },
+        )
     }
 
     pub fn finish_turn_if_matching(
         &mut self,
-        id: &str,
+        lease: ExecLease,
         provider_turn_id: Option<&str>,
         state: TurnState,
         final_message: Option<&str>,
         error: Option<&Value>,
     ) -> Result<bool> {
         self.finish_provider_turn_if_matching(
-            id,
+            lease,
             provider_turn_id,
             state,
             final_message,
@@ -182,29 +301,32 @@ impl State {
 
     pub fn finish_provider_turn_if_matching(
         &mut self,
-        id: &str,
+        lease: ExecLease,
         provider_turn_id: Option<&str>,
         state: TurnState,
         final_message: Option<&str>,
         recovered: bool,
         error: Option<&Value>,
     ) -> Result<bool> {
-        self.finish_turn(&FinishTurn {
-            id,
-            provider_turn_id,
-            state,
-            final_message,
-            recovered,
-            error,
-        })
+        self.finish_turn(
+            lease,
+            &FinishTurn {
+                provider_turn_id,
+                state,
+                final_message,
+                recovered,
+                error,
+            },
+        )
     }
 
-    /// Record the provider's terminal result for `finish.id`. A canceled
-    /// execution keeps its canceled result; the provider's report only
-    /// tells the lifecycle that the provider side has settled.
-    fn finish_turn(&mut self, finish: &FinishTurn<'_>) -> Result<bool> {
+    /// Record the provider's terminal result for the execution `lease`
+    /// names, while it is still the active execution of its generation. The
+    /// result and the lifecycle's `Finished` are accepted together or not at
+    /// all. A canceled execution keeps its canceled result; the provider's
+    /// report only tells the lifecycle that the provider side has settled.
+    fn finish_turn(&mut self, lease: ExecLease, finish: &FinishTurn<'_>) -> Result<bool> {
         let FinishTurn {
-            id,
             provider_turn_id,
             state,
             final_message,
@@ -223,11 +345,12 @@ impl State {
             TurnState::Failed => RunOutcome::Failed,
             _ => RunOutcome::Interrupted,
         };
-        let turn = self
-            .turns
-            .get_mut(id)
-            .context("turn not found")
-            .code(Code::NotFound)?;
+        if self.active(lease).is_none() {
+            return Ok(false);
+        }
+        let Some(turn) = self.turn_mut(lease) else {
+            return Ok(false);
+        };
         if provider_turn_id.is_some()
             && turn.provider_turn_id.is_some()
             && turn.provider_turn_id.as_deref() != provider_turn_id
@@ -245,115 +368,99 @@ impl State {
             turn.final_text_recovered = recovered;
             turn.error = error.cloned();
             turn.completed_at_ms = Some(now_ms());
-            let key = turn.session;
-            self.changed(key);
+            self.changed(lease.key());
             false
         } else {
             return Ok(false);
         };
         let settled = self
-            .transition_turn(id, |seq| Event::Finished { seq, outcome }, None)
+            .transition(
+                lease.owner,
+                &Event::Finished {
+                    seq: lease.seq,
+                    outcome,
+                },
+                None,
+            )
             .is_ok();
         Ok(settled && !canceled)
     }
 
     #[cfg(test)]
-    pub fn cancel_turn(&mut self, id: &str) -> Result<bool> {
-        let generation = self
-            .runtime_generation_for_turn(id)
-            .context("turn runtime generation is missing")?;
-        self.cancel_turn_with_controls(id, generation, 0)
+    pub fn cancel_turn(&mut self, lease: ExecLease) -> bool {
+        self.cancel_execution(lease, 0)
     }
 
-    pub fn cancel_turn_with_controls(
-        &mut self,
-        id: &str,
-        runtime_generation: u64,
-        controls: usize,
-    ) -> Result<bool> {
-        let Some(turn) = self.turns.get(id) else {
-            fail!(NotFound, "turn not found");
-        };
-        if !turn.state.is_active() {
-            return Ok(false);
+    /// Cancel the execution `lease` names with `controls` provider controls
+    /// still to dispatch. Its canceled result is final at once; the Session
+    /// stays canceling until the provider side settles.
+    pub fn cancel_execution(&mut self, lease: ExecLease, controls: usize) -> bool {
+        if !self.turn(lease).is_some_and(|turn| turn.state.is_active()) {
+            return false;
         }
-        let (key, seq) = (turn.session, turn.execution_seq);
         if self
             .transition(
-                key,
-                runtime_generation,
-                &Event::Cancel { seq, controls },
+                lease.owner,
+                &Event::Cancel {
+                    seq: lease.seq,
+                    controls,
+                },
                 None,
             )
             .is_err()
         {
-            return Ok(false);
+            return false;
         }
-        if let Some(turn) = self.turns.get_mut(id) {
+        if let Some(turn) = self.turn_mut(lease) {
             turn.state = TurnState::Canceled;
             turn.completed_at_ms = Some(now_ms());
         }
-        Ok(true)
+        true
     }
 
-    pub fn reserve_cancel_control(&mut self, id: &str) -> bool {
-        self.transition_turn(id, |seq| Event::ControlReserved { seq }, None)
-            .is_ok()
+    pub fn reserve_cancel_control(&mut self, lease: ExecLease) -> bool {
+        self.transition(
+            lease.owner,
+            &Event::ControlReserved { seq: lease.seq },
+            None,
+        )
+        .is_ok()
     }
 
     /// Settle one dispatched cancel control and report whether that settled
     /// the cancel.
-    pub fn finish_cancel_control(&mut self, id: &str) -> bool {
-        self.transition_turn(id, |seq| Event::ControlDone { seq }, None)
+    pub fn finish_cancel_control(&mut self, lease: ExecLease) -> bool {
+        self.transition(lease.owner, &Event::ControlDone { seq: lease.seq }, None)
             .is_ok()
-            && self.cancel_execution_complete(id)
+            && self.cancel_execution_complete(lease)
     }
 
-    pub fn cancel_controls_pending(&self, id: &str) -> bool {
-        self.canceling_execution(id)
+    pub fn cancel_controls_pending(&self, lease: ExecLease) -> bool {
+        self.active(lease)
+            .and_then(|execution| execution.cancel)
             .is_some_and(|cancel| cancel.pending_controls > 0)
     }
 
-    fn canceling_execution(&self, id: &str) -> Option<CancelProgress> {
-        let turn = self.turns.get(id)?;
-        let execution = self.slot(turn.session)?.lifecycle.active()?;
-        (execution.seq == turn.execution_seq)
-            .then_some(execution.cancel)
-            .flatten()
-    }
-
-    /// The execution `id` names is terminal and no longer owns its Session.
-    pub fn cancel_execution_complete(&self, id: &str) -> bool {
-        let Some(turn) = self.turns.get(id) else {
-            return false;
-        };
-        turn.state.is_terminal()
+    /// The execution `lease` names is terminal and no longer owns its
+    /// Session.
+    pub fn cancel_execution_complete(&self, lease: ExecLease) -> bool {
+        self.turn(lease)
+            .is_some_and(|turn| turn.state.is_terminal())
             && self
-                .slot(turn.session)
+                .slot(lease.key())
                 .and_then(|slot| slot.lifecycle.active())
-                .is_none_or(|execution| execution.seq != turn.execution_seq)
+                .is_none_or(|execution| execution.seq != lease.seq)
     }
 
-    /// The provider failed while `id` was active, in any state including
-    /// canceling: the Session fails and the execution gets a failed result.
-    pub fn fail_execution(
-        &mut self,
-        id: &str,
-        runtime_generation: u64,
-        code: &str,
-        message: &str,
-    ) -> bool {
-        let Some((key, seq)) = self
-            .turns
-            .get(id)
-            .map(|turn| (turn.session, turn.execution_seq))
-        else {
-            return false;
-        };
+    /// The provider failed while the execution `lease` names was active, in
+    /// any state including canceling: the Session fails and the execution
+    /// gets a failed result.
+    pub fn fail_execution(&mut self, lease: ExecLease, code: &str, message: &str) -> bool {
         self.transition(
-            key,
-            runtime_generation,
-            &Event::Fail { seq: Some(seq) },
+            lease.owner,
+            &Event::Fail {
+                seq: Some(lease.seq),
+            },
             Some((code, message)),
         )
         .is_ok()
@@ -362,144 +469,104 @@ impl State {
     /// The provider reported the canceled execution's own result.
     pub fn settle_canceled_turn(
         &mut self,
-        id: &str,
+        lease: ExecLease,
         provider_turn_id: Option<&str>,
-    ) -> Result<bool> {
-        let turn = self
-            .turns
-            .get(id)
-            .context("turn not found")
-            .code(Code::NotFound)?;
+    ) -> bool {
+        let Some(turn) = self.turn(lease) else {
+            return false;
+        };
         if turn.state != TurnState::Canceled
             || provider_turn_id.is_some()
                 && turn.provider_turn_id.is_some()
                 && turn.provider_turn_id.as_deref() != provider_turn_id
         {
-            return Ok(false);
+            return false;
         }
-        let _ = self.transition_turn(
-            id,
-            |seq| Event::Finished {
-                seq,
+        let _ = self.transition(
+            lease.owner,
+            &Event::Finished {
+                seq: lease.seq,
                 outcome: RunOutcome::Interrupted,
             },
             None,
         );
-        Ok(self.cancel_execution_complete(id))
+        self.cancel_execution_complete(lease)
     }
 
-    #[cfg(test)]
-    fn runtime_generation_for_turn(&self, id: &str) -> Option<u64> {
-        let turn = self.turns.get(id)?;
-        self.slot(turn.session)
-            .map(|slot| slot.lifecycle.generation())
-    }
-
-    pub fn begin_steer_attempt(
-        &mut self,
-        key: SessionKey,
-        runtime_generation: u64,
-        turn_id: &str,
-        execution_seq: i64,
-        attempt_id: &str,
-        text: &str,
-    ) -> bool {
-        let key = self.ids.current(key);
-        let Some(slot) = self.slots.get(&key) else {
-            return false;
-        };
-        if slot.lifecycle.generation() != runtime_generation
-            || slot.state() != SessionState::Busy
-            || slot.active_turn_id() != Some(turn_id)
-            || !self
-                .turns
-                .get(turn_id)
-                .is_some_and(|turn| turn.state.is_active() && turn.execution_seq == execution_seq)
+    /// Record a steer written to the busy execution `lease` names.
+    pub fn begin_steer_attempt(&mut self, lease: ExecLease, attempt_id: &str, text: &str) -> bool {
+        let busy = self
+            .slot(lease.key())
+            .is_some_and(|slot| slot.state() == SessionState::Busy);
+        if !busy
+            || self.active(lease).is_none()
+            || !self.turn(lease).is_some_and(|turn| turn.state.is_active())
             || self.steer_attempts.contains_key(attempt_id)
         {
             return false;
         }
-        self.steer_attempts.insert(
-            attempt_id.to_owned(),
-            SteerAttempt {
-                session: key,
-                runtime_generation,
-                turn_id: turn_id.to_owned(),
-                execution_seq,
-            },
-        );
+        self.steer_attempts
+            .insert(attempt_id.to_owned(), SteerAttempt { lease });
+        let key = self.ids.current(lease.key());
         self.messages
             .entry(key)
             .or_default()
-            .push(Some(execution_seq), MessageBody::steer(text, false, false));
+            .push(Some(lease.seq), MessageBody::steer(text, false, false));
         self.changed(key);
         true
     }
 
+    /// Settle a steer attempt written for the execution `lease` names:
+    /// delivered, or expired while that execution still runs.
     pub fn finish_steer_attempt(
         &mut self,
-        key: SessionKey,
-        runtime_generation: u64,
+        lease: ExecLease,
         attempt_id: &str,
         text: &str,
         delivered: bool,
     ) -> bool {
-        let Some(attempt) = self.steer_attempts.remove(attempt_id) else {
+        let Some(SteerAttempt { lease: attempt }) = self.steer_attempts.remove(attempt_id) else {
             return false;
         };
-        let key = self.ids.current(key);
-        let Some(slot) = self.slots.get(&key) else {
-            return false;
-        };
-        let owned_attempt = attempt.session == key
-            && attempt.runtime_generation == runtime_generation
-            && self.turns.get(&attempt.turn_id).is_some_and(|turn| {
-                turn.execution_seq == attempt.execution_seq && (delivered || turn.state.is_active())
-            });
-        let session_owns_generation = slot.lifecycle.generation() == runtime_generation;
-        let execution_is_active = slot.state() == SessionState::Busy
-            && slot.active_turn_id() == Some(attempt.turn_id.as_str());
-        if !owned_attempt || !session_owns_generation || !delivered && !execution_is_active {
+        let owned_attempt = attempt == lease
+            && self
+                .turn(attempt)
+                .is_some_and(|turn| delivered || turn.state.is_active());
+        let execution_is_active = self
+            .slot(lease.key())
+            .is_some_and(|slot| slot.state() == SessionState::Busy)
+            && self.active(attempt).is_some();
+        if !owned_attempt || !self.is_current(lease.owner) || !delivered && !execution_is_active {
             return false;
         }
+        let key = self.ids.current(lease.key());
         self.messages.entry(key).or_default().push(
-            Some(attempt.execution_seq),
+            Some(attempt.seq),
             MessageBody::steer(text, delivered, !delivered),
         );
         self.changed(key);
         true
     }
 
-    pub fn expire_steer_attempt(
-        &mut self,
-        key: SessionKey,
-        runtime_generation: u64,
-        attempt_id: &str,
-        text: &str,
-    ) -> bool {
-        let Some(attempt) = self.steer_attempts.remove(attempt_id) else {
+    /// The provider will never read a steer written for the execution
+    /// `lease` names.
+    pub fn expire_steer_attempt(&mut self, lease: ExecLease, attempt_id: &str, text: &str) -> bool {
+        let Some(SteerAttempt { lease: attempt }) = self.steer_attempts.remove(attempt_id) else {
             return false;
         };
-        let key = self.ids.current(key);
-        let Some(slot) = self.slots.get(&key) else {
-            return false;
-        };
-        let owns_generation = attempt.session == key
-            && attempt.runtime_generation == runtime_generation
-            && attempt.runtime_generation == slot.lifecycle.generation()
-            && slot.active_turn_id() == Some(attempt.turn_id.as_str())
-            && matches!(slot.state(), SessionState::Busy | SessionState::Quiescing)
-            && self
-                .turns
-                .get(&attempt.turn_id)
-                .is_some_and(|turn| turn.execution_seq == attempt.execution_seq);
-        if !owns_generation {
+        let owns_execution = attempt == lease
+            && self.active(attempt).is_some()
+            && self.slot(lease.key()).is_some_and(|slot| {
+                matches!(slot.state(), SessionState::Busy | SessionState::Quiescing)
+            });
+        if !owns_execution {
             return false;
         }
-        self.messages.entry(key).or_default().push(
-            Some(attempt.execution_seq),
-            MessageBody::steer(text, false, true),
-        );
+        let key = self.ids.current(lease.key());
+        self.messages
+            .entry(key)
+            .or_default()
+            .push(Some(attempt.seq), MessageBody::steer(text, false, true));
         self.changed(key);
         true
     }

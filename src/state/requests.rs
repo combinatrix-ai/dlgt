@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{SessionKey, State, now_ms};
+use super::{ExecLease, GenLease, SessionKey, State, now_ms};
 use crate::lifecycle::{Event, Execution};
 use crate::protocol::SessionState;
 use crate::requests::{
@@ -8,25 +8,24 @@ use crate::requests::{
 };
 
 impl State {
-    /// Open a Request and block the Session on it. A Session that is not
-    /// running an execution cannot be blocked, so the Request is not opened.
-    /// Returns only the Request ID so storing a large draft never clones its
-    /// summary or input under the Hub lock.
-    pub fn open_request(&mut self, key: SessionKey, draft: RequestDraft) -> Option<String> {
-        let key = self.ids.current(key);
-        let slot = self.slots.get(&key)?;
-        let execution = slot.lifecycle.active()?;
-        if execution.cancel.is_some() {
+    /// Open a Request for the execution `lease` names and block the Session
+    /// on it. Only the running execution of the generation that owns the
+    /// Session can be blocked, and not while it is being canceled, so
+    /// otherwise the Request is not opened. Returns only the Request ID so
+    /// storing a large draft never clones its summary or input under the Hub
+    /// lock.
+    pub fn open_request(&mut self, lease: ExecLease, draft: RequestDraft) -> Option<String> {
+        if self.active(lease)?.cancel.is_some() {
             return None;
         }
-        let (generation, seq) = (slot.lifecycle.generation(), execution.seq);
+        let key = self.ids.current(lease.key());
         let id = self
             .requests
             .entry(key)
             .or_default()
-            .open_id(draft, Some(seq), now_ms());
+            .open_id(draft, Some(lease.seq), now_ms());
         self.changed(key);
-        let _ = self.transition(key, generation, &Event::Blocked { seq }, None);
+        let _ = self.transition(lease.owner, &Event::Blocked { seq: lease.seq }, None);
         Some(id)
     }
 
@@ -66,28 +65,24 @@ impl State {
             .answer_attempt_status(id, attempt_id)
     }
 
+    /// Whether the answer attempt `attempt_id` of `request_id` is still
+    /// delivering to the execution `lease` names, which still runs.
     pub fn answer_attempt_owns_execution(
         &self,
-        key: SessionKey,
-        runtime_generation: u64,
+        lease: ExecLease,
         request_id: &str,
         attempt_id: u64,
-        turn_id: &str,
     ) -> bool {
-        let key = self.ids.current(key);
+        let key = self.ids.current(lease.key());
         let Some(slot) = self.slots.get(&key) else {
             return false;
         };
-        if slot.lifecycle.generation() != runtime_generation
-            || !matches!(slot.state(), SessionState::Busy | SessionState::Blocked)
-            || slot.active_turn_id() != Some(turn_id)
+        if !matches!(slot.state(), SessionState::Busy | SessionState::Blocked)
+            || self.active(lease).is_none()
+            || !self
+                .execution_of(lease)
+                .is_some_and(|execution| execution.state().is_active())
         {
-            return false;
-        }
-        let Some(turn) = self.turns.get(turn_id) else {
-            return false;
-        };
-        if !turn.state.is_active() {
             return false;
         }
         let Some(request) = self
@@ -99,46 +94,19 @@ impl State {
         };
         request.answer_state == crate::requests::AnswerState::Sending
             && request.answer_attempt_id == Some(attempt_id)
-            && request.execution_seq == Some(turn.execution_seq)
+            && request.execution_seq == Some(lease.seq)
     }
 
-    /// `turn_id` is the running execution of `runtime_generation`: busy, not
-    /// blocked, not canceling.
-    pub fn execution_is_current(
-        &self,
-        key: SessionKey,
-        runtime_generation: u64,
-        turn_id: &str,
-        execution_seq: i64,
-    ) -> bool {
-        self.owned_execution(key, runtime_generation, turn_id, execution_seq)
+    /// The execution `lease` names is running: busy, not blocked, not
+    /// canceling.
+    pub fn execution_is_current(&self, lease: ExecLease) -> bool {
+        self.active(lease)
             .is_some_and(|execution| !execution.blocked && execution.cancel.is_none())
     }
 
-    fn owned_execution(
-        &self,
-        key: SessionKey,
-        runtime_generation: u64,
-        turn_id: &str,
-        execution_seq: i64,
-    ) -> Option<&Execution> {
-        let slot = self.slot(key)?;
-        let execution = slot.lifecycle.active()?;
-        (slot.lifecycle.generation() == runtime_generation
-            && execution.turn_id == turn_id
-            && execution.seq == execution_seq)
-            .then_some(execution)
-    }
-
-    pub fn execution_can_cancel(
-        &self,
-        key: SessionKey,
-        runtime_generation: u64,
-        turn_id: &str,
-        execution_seq: i64,
-    ) -> bool {
-        self.owned_execution(key, runtime_generation, turn_id, execution_seq)
-            .is_some_and(|execution| execution.cancel.is_none())
+    pub fn execution_can_cancel(&self, lease: ExecLease) -> bool {
+        self.active(lease)
+            .is_some_and(|execution: &Execution| execution.cancel.is_none())
     }
 
     pub fn release_answer_waiter(&mut self, key: SessionKey, id: &str, attempt_id: u64) {
@@ -242,19 +210,20 @@ impl State {
         failed
     }
 
-    /// Close pending Requests as canceled: all of them, or the one the
-    /// provider withdrew. Returns the Requests it closed; one whose answer is
-    /// being delivered is only marked withdrawn and settles with that answer.
-    pub fn cancel_requests(
-        &mut self,
-        key: SessionKey,
-        provider_key: Option<&str>,
-    ) -> Vec<RequestRecord> {
-        let key = self.ids.current(key);
+    /// Close, as canceled, the pending Request the provider of `lease`
+    /// withdrew. Returns the Requests it closed; one whose answer is being
+    /// delivered is only marked withdrawn and settles with that answer. A
+    /// replaced provider's withdrawal closes nothing: its Requests closed
+    /// when it lost the Session, and the key may name a newer one's.
+    pub fn cancel_requests(&mut self, lease: GenLease, provider_key: &str) -> Vec<RequestRecord> {
+        if !self.is_current(lease) {
+            return Vec::new();
+        }
+        let key = self.ids.current(lease.key);
         let closed = self
             .requests
             .get_mut(&key)
-            .map(|table| table.cancel(provider_key))
+            .map(|table| table.cancel(Some(provider_key)))
             .unwrap_or_default();
         if !closed.is_empty() {
             self.changed(key);
@@ -263,14 +232,13 @@ impl State {
         closed
     }
 
+    /// A Session is blocked exactly while one of its Requests is pending:
+    /// once the last one settles, whichever execution is blocked on them now
+    /// resumes. Request settlement is owned by the Request and its answer
+    /// attempt rather than by a generation, so the execution comes from the
+    /// lifecycle in this same critical section.
     fn unblock_if_settled(&mut self, key: SessionKey) {
         let key = self.ids.current(key);
-        let Some(slot) = self.slots.get(&key) else {
-            return;
-        };
-        let Some(execution) = slot.lifecycle.active() else {
-            return;
-        };
         if self
             .requests
             .get(&key)
@@ -278,7 +246,12 @@ impl State {
         {
             return;
         }
-        let (generation, seq) = (slot.lifecycle.generation(), execution.seq);
-        let _ = self.transition(key, generation, &Event::Unblocked { seq }, None);
+        let Some(lease) = self
+            .gen_lease(key)
+            .and_then(|lease| self.active_execution(lease))
+        else {
+            return;
+        };
+        let _ = self.transition(lease.owner, &Event::Unblocked { seq: lease.seq }, None);
     }
 }

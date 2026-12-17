@@ -5,8 +5,9 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::LiveSession;
 use crate::error::{Code, WithCode, fail};
-use crate::protocol::{SessionRecord, SessionState, TurnRecord};
+use crate::protocol::{SessionRecord, SessionState};
 use crate::providers::acp_runtime::AcpPrompt;
 use crate::providers::claude::ClaudeProcess;
 use crate::providers::codex::CodexConnection;
@@ -14,7 +15,7 @@ use crate::providers::codex_runtime::CodexStart;
 use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
 use crate::server::rpc::{ActionHint, params_string};
 use crate::server::{Daemon, test_pause};
-use crate::state::{LiveRuntime, SessionKey, State};
+use crate::state::{ExecLease, GenLease, LiveRuntime, SessionKey, State};
 
 /// A short confirmation window covers the normal provider acknowledgement
 /// without turning submission into observation. Expiry is a successful
@@ -22,10 +23,9 @@ use crate::state::{LiveRuntime, SessionKey, State};
 const SUBMISSION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SteerDelivery<'a> {
-    key: SessionKey,
     session: &'a SessionRecord,
-    turn: &'a TurnRecord,
-    runtime_generation: u64,
+    /// The execution the steer was sent to, as the operation found it.
+    execution: ExecLease,
     attempt_id: &'a str,
     text: &'a str,
 }
@@ -44,24 +44,22 @@ impl SteerDelivery<'_> {
 
 impl Daemon {
     pub(crate) fn submit_turn(&self, params: &Value) -> Result<Value> {
-        let (key, session, runtime) = self.live_session(params_string(params, "session")?)?;
-        self.submit_turn_to(key, &session, &runtime, params)
+        let live = self.live_session(params_string(params, "session")?)?;
+        self.submit_turn_to(live.key, &live.session, &live.runtime, params)
     }
 
     /// Accept the first prompt of a Session the caller launched, only for the
-    /// generation it launched: a restart in between owns the Session now.
-    pub(super) fn submit_initial_turn(
-        &self,
-        key: SessionKey,
-        generation: u64,
-        params: &Value,
-    ) -> Result<Value> {
-        let session = self.session(key)?;
-        let runtime = self.live_runtime(key, &session)?;
-        if generation != runtime.generation {
+    /// generation `lease` names: a restart in between owns the Session now.
+    pub(super) fn submit_initial_turn(&self, lease: GenLease, params: &Value) -> Result<Value> {
+        let (session, runtime) = self
+            .hub
+            .with(|state| (state.session(lease.key()), state.live_runtime(lease.key())));
+        let session = session.context("session not found").code(Code::NotFound)?;
+        let runtime = super::live_runtime(&session, runtime)?;
+        if runtime.lease != lease {
             return Err(crate::lifecycle::Refusal::Stale.into_error(&session.id));
         }
-        self.submit_turn_to(key, &session, &runtime, params)
+        self.submit_turn_to(lease.key(), &session, &runtime, params)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -100,19 +98,17 @@ impl Daemon {
         // prompt will be written to. The execution and the provider's record
         // of the prompt it waits for become visible as one step, before the
         // transport write can begin.
-        let (turn, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
+        let (execution, acceptance_cursor) = self.hub.with(|state| -> Result<_> {
             let acceptance_cursor = Self::acceptance_cursor(state, key)?;
-            let turn = state.submit_turn(&turn_id, key, runtime.generation, prompt, false)?;
-            match state.projection_mut(key, runtime.generation) {
+            let execution = state.submit_turn(runtime.lease, &turn_id, prompt, false)?;
+            match state.projection_mut(runtime.lease) {
                 Some(ProviderProjection::Claude(turns)) => {
-                    turns.begin(claude_uuid.as_deref().unwrap_or_default());
+                    turns.begin(execution, claude_uuid.as_deref().unwrap_or_default());
                 }
-                Some(ProviderProjection::Acp(acp_turn)) => {
-                    acp_turn.begin(&turn_id, turn.execution_seq);
-                }
+                Some(ProviderProjection::Acp(acp_turn)) => acp_turn.begin(execution),
                 _ => {}
             }
-            Ok((turn, acceptance_cursor))
+            Ok((execution, acceptance_cursor))
         })?;
         // Build a receipt-safe snapshot before provider delivery. After the
         // delivery boundary, internal observation failures must degrade to a
@@ -134,8 +130,7 @@ impl Daemon {
                     hub: Arc::clone(&self.hub),
                     control: Arc::clone(control),
                     thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    generation: runtime.generation,
+                    execution,
                     prompt: prompt.to_owned(),
                 };
                 std::thread::Builder::new()
@@ -160,8 +155,7 @@ impl Daemon {
                 if let Err(error) = delivered {
                     self.hub.with(|state| {
                         state.fail_execution(
-                            &turn_id,
-                            runtime.generation,
+                            execution,
                             "provider_error",
                             &sanitize_message(&error.to_string()),
                         )
@@ -178,9 +172,7 @@ impl Daemon {
                     hub: Arc::clone(&self.hub),
                     control: Arc::clone(control),
                     provider_session_id: provider_session_id.clone(),
-                    session: key,
-                    turn_id: turn_id.clone(),
-                    generation: runtime.generation,
+                    execution,
                     prompt: prompt.to_owned(),
                 };
                 std::thread::Builder::new()
@@ -190,7 +182,8 @@ impl Daemon {
             }
         }
         let confirmed = synchronously_confirmed
-            || (!window_spent && self.wait_for_submission_confirmation(&turn_id, receipt_deadline));
+            || (!window_spent
+                && self.wait_for_submission_confirmation(execution, receipt_deadline));
         let submission = if confirmed { "confirmed" } else { "pending" };
         let public_session = self
             .session(key)
@@ -199,7 +192,7 @@ impl Daemon {
             });
         let mut result = json!({
             "session": public_session,
-            "execution_seq": turn.execution_seq,
+            "execution_seq": execution.seq(),
             "cursor": acceptance_cursor,
             "submission": submission,
         });
@@ -219,7 +212,12 @@ impl Daemon {
     /// Add a message to the execution that is already running. Never creates
     /// an execution, never queues work for later, and never interrupts.
     pub(crate) fn steer_turn(&self, params: &Value) -> Result<Value> {
-        let (key, session, runtime) = self.live_session(params_string(params, "session")?)?;
+        let LiveSession {
+            key,
+            session,
+            runtime,
+            execution,
+        } = self.live_session(params_string(params, "session")?)?;
         let text = params_string(params, "prompt")?;
         if text.is_empty() {
             fail!(InvalidArgument, "prompt must not be empty");
@@ -248,19 +246,13 @@ impl Daemon {
             }
             .into());
         }
-        let turn = session
-            .active_turn_id
-            .as_deref()
-            .and_then(|id| self.hub.with(|state| state.get_turn(id).cloned()))
+        let execution = execution
             .with_context(|| format!("Session {} has no running execution to steer", session.id))
             .code(Code::NoActiveExecution)?;
-        let runtime_generation = runtime.generation;
         let attempt_id = Uuid::new_v4().to_string();
         let delivery = SteerDelivery {
-            key,
             session: &session,
-            turn: &turn,
-            runtime_generation,
+            execution,
             attempt_id: &attempt_id,
             text,
         };
@@ -274,14 +266,22 @@ impl Daemon {
         let current = self.session(key)?;
         Ok(json!({
             "session": self.public_session(key, &current),
-            "execution_seq": turn.execution_seq,
+            "execution_seq": execution.seq(),
             "steer": "accepted",
             "cursor": cursor,
         }))
     }
 
+    /// Cancel the execution the Session runs and submit the prompt in its
+    /// place, both through the leases taken as the request began: a restart
+    /// in between owns the Session, and neither step reaches it.
     pub(crate) fn steer_interrupt(&self, params: &Value) -> Result<Value> {
-        let (_, session, _) = self.live_session(params_string(params, "session")?)?;
+        let LiveSession {
+            key,
+            session,
+            runtime,
+            execution,
+        } = self.live_session(params_string(params, "session")?)?;
         if session.state == SessionState::Idle {
             fail!(
                 NoActiveExecution,
@@ -299,25 +299,21 @@ impl Daemon {
                 session.state.public_name()
             );
         }
-        let old_turn = session
-            .active_turn_id
-            .as_deref()
-            .and_then(|id| self.hub.with(|state| state.get_turn(id).cloned()))
+        let execution = execution
             .context("Session has no active execution to interrupt")
             .code(Code::NoActiveExecution)?;
-        let canceled = self.cancel_session(&json!({
-            "session":session.id,
-            "timeout_ms":30_000,
-        }))?;
+        let canceled =
+            self.cancel_execution(&session, execution, Some(&runtime), Duration::from_secs(30))?;
         if canceled.get("canceled").and_then(Value::as_bool) != Some(true) {
             fail!(
                 NoActiveExecution,
                 "execution {} ended before it could be interrupted",
-                old_turn.execution_seq
+                execution.seq()
             );
         }
-        let mut result = self.submit_turn(params)?;
-        result["canceled_execution_seq"] = json!(old_turn.execution_seq);
+        let session = self.session(key)?;
+        let mut result = self.submit_turn_to(key, &session, &runtime, params)?;
+        result["canceled_execution_seq"] = json!(execution.seq());
         result["steer"] = json!("interrupted");
         Ok(result)
     }
@@ -328,23 +324,26 @@ impl Daemon {
         control: &CodexConnection,
         thread_id: &str,
     ) -> Result<String> {
-        let provider_turn_id = delivery
-            .turn
-            .provider_turn_id
-            .as_deref()
+        let provider_turn_id = self
+            .hub
+            .with(|state| {
+                state
+                    .execution_of(delivery.execution)?
+                    .provider_turn_id()
+                    .map(str::to_owned)
+            })
             .with_context(|| {
                 format!(
                     "session is unavailable: Codex has not acknowledged execution {} yet",
-                    delivery.turn.execution_seq
+                    delivery.execution.seq()
                 )
             })
             .code(Code::SessionUnavailable)?;
         let cursor = self.hub.with(|state| Self::begin_steer(state, delivery))?;
-        let delivered = control.steer_turn(thread_id, provider_turn_id, delivery.text);
+        let delivered = control.steer_turn(thread_id, &provider_turn_id, delivery.text);
         self.hub.with(|state| {
             state.finish_steer_attempt(
-                delivery.key,
-                delivery.runtime_generation,
+                delivery.execution,
                 delivery.attempt_id,
                 delivery.text,
                 delivered.is_ok(),
@@ -359,17 +358,18 @@ impl Daemon {
         delivery: &SteerDelivery<'_>,
         process: &ClaudeProcess,
     ) -> Result<String> {
+        let generation = delivery.execution.gen_lease();
         let cursor = self.hub.with(|state| {
-            let claimed = state
-                .projection(delivery.key, delivery.runtime_generation)
+            let accepts = state
+                .projection(generation)
                 .and_then(ProviderProjection::as_claude)
-                .is_some_and(|turns| turns.cancel_claimed(delivery.turn.execution_seq));
-            if claimed {
+                .is_some_and(|turns| turns.accepts_steer(delivery.execution));
+            if !accepts {
                 return Err(delivery.ended());
             }
             let cursor = Self::begin_steer(state, delivery)?;
             if let Some(turns) = state
-                .projection_mut(delivery.key, delivery.runtime_generation)
+                .projection_mut(generation)
                 .and_then(ProviderProjection::as_claude_mut)
             {
                 turns.add_steer(delivery.attempt_id, delivery.text);
@@ -379,14 +379,13 @@ impl Daemon {
         if let Err(error) = process.send_user(delivery.attempt_id, delivery.text) {
             self.hub.with(|state| {
                 state.finish_steer_attempt(
-                    delivery.key,
-                    delivery.runtime_generation,
+                    delivery.execution,
                     delivery.attempt_id,
                     delivery.text,
                     false,
                 );
                 if let Some(turns) = state
-                    .projection_mut(delivery.key, delivery.runtime_generation)
+                    .projection_mut(generation)
                     .and_then(ProviderProjection::as_claude_mut)
                 {
                     turns.discard_without_record(delivery.attempt_id);
@@ -400,40 +399,29 @@ impl Daemon {
     /// Claim the running execution for a steer and position the caller's
     /// cursor before it.
     fn begin_steer(state: &mut State, delivery: &SteerDelivery<'_>) -> Result<String> {
-        if !state.execution_is_current(
-            delivery.key,
-            delivery.runtime_generation,
-            &delivery.turn.id,
-            delivery.turn.execution_seq,
-        ) {
+        if !state.execution_is_current(delivery.execution) {
             return Err(delivery.ended());
         }
-        let cursor = Self::acceptance_cursor(state, delivery.key)?;
-        if !state.begin_steer_attempt(
-            delivery.key,
-            delivery.runtime_generation,
-            &delivery.turn.id,
-            delivery.turn.execution_seq,
-            delivery.attempt_id,
-            delivery.text,
-        ) {
+        let cursor = Self::acceptance_cursor(state, delivery.execution.key())?;
+        if !state.begin_steer_attempt(delivery.execution, delivery.attempt_id, delivery.text) {
             return Err(delivery.ended());
         }
         Ok(cursor)
     }
 
-    /// Whether the provider acknowledged the accepted turn before
-    /// `deadline`. A turn that ended or disappeared first is unconfirmed.
-    fn wait_for_submission_confirmation(&self, turn_id: &str, deadline: Instant) -> bool {
+    /// Whether the provider acknowledged the accepted execution before
+    /// `deadline`. An execution that ended or disappeared first is
+    /// unconfirmed.
+    fn wait_for_submission_confirmation(&self, execution: ExecLease, deadline: Instant) -> bool {
         self.hub
             .wait_until(deadline, |state| {
-                let Some(turn) = state.get_turn(turn_id) else {
+                let Some(execution) = state.execution_of(execution) else {
                     return Some(false);
                 };
-                if turn.started_at_ms.is_some() {
+                if execution.started_at_ms().is_some() {
                     return Some(true);
                 }
-                turn.state.is_terminal().then_some(false)
+                execution.state().is_terminal().then_some(false)
             })
             .unwrap_or(false)
     }
