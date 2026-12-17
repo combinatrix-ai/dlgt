@@ -572,7 +572,7 @@ impl Daemon {
             );
         }
         if let Some(runtime) = &previous_runtime {
-            self.answer_pending_acp_permissions(key, &runtime.handle)?;
+            self.cancel_acp_permissions(runtime)?;
         }
         let provider_id = provider_id_from_session(&session)
             .context("session is unavailable because it has no provider conversation to resume")

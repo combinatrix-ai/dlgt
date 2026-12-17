@@ -20,6 +20,10 @@
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
 # already ended; DLGT_FAKE_FINISH_BEFORE_INTERRUPT=1 ends a held turn on its
 # own just before it reads the interrupt.
+# DLGT_FAKE_SERVER_REQUEST_ID=<id> asks every approval or form under the one
+# request ID <id> instead of a fresh one per turn.
+# DLGT_FAKE_WITHDRAW_FILE=<path> withdraws the first approval or form once
+# <path> exists, then ends its turn.
 
 if [ -n "${DLGT_FAKE_PID_LOG:-}" ]; then
   printf '%s\n' "$$" >>"$DLGT_FAKE_PID_LOG"
@@ -54,6 +58,18 @@ finish() {
   finished="$finished $turn"
   holding=0
 }
+server_request() {
+  printf '%s' "${DLGT_FAKE_SERVER_REQUEST_ID:-srv-$turns}"
+}
+withdraw_when_asked() {
+  [ -n "${DLGT_FAKE_WITHDRAW_FILE:-}" ] || return 0
+  (
+    while [ ! -e "$DLGT_FAKE_WITHDRAW_FILE" ]; do sleep 0.02; done
+    notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
+    finish withdrawn
+  ) &
+  unset DLGT_FAKE_WITHDRAW_FILE
+}
 finish_empty() {
   notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"items\":[]}}"
   finished="$finished $turn"
@@ -75,7 +91,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"result":{"decision":'* | *'"result":{"action":"accept"'*)
       asking=0
-      notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"srv-$turns\"}"
+      notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
       case "$line" in
         *'"decision":"accept"'*) finish allowed ;;
         *'"action":"accept"'*)
@@ -178,14 +194,16 @@ while IFS= read -r line; do
         form*)
           asking=1
           notify item/started "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"item\":{\"type\":\"mcpElicitation\",\"id\":\"form-$turns\"}}"
-          printf '{"id":"srv-%s","method":"mcpServer/elicitation/request","params":{"threadId":"%s","turnId":"%s","serverName":"profile","mode":"form","message":"Complete the profile","requestedSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"count":{"type":"integer","minimum":1}},"required":["name","count"]}}}\n' \
-            "$turns" "$thread" "$turn"
+          printf '{"id":"%s","method":"mcpServer/elicitation/request","params":{"threadId":"%s","turnId":"%s","serverName":"profile","mode":"form","message":"Complete the profile","requestedSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"count":{"type":"integer","minimum":1}},"required":["name","count"]}}}\n' \
+            "$(server_request)" "$thread" "$turn"
+          withdraw_when_asked
           ;;
         ask*)
           asking=1
           notify item/started "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd-$turns\",\"command\":\"touch outside.txt\"}}"
-          printf '{"id":"srv-%s","method":"item/commandExecution/requestApproval","params":{"threadId":"%s","turnId":"%s","itemId":"cmd-%s","startedAtMs":1,"command":"touch outside.txt","cwd":"/work","reason":"writes outside the workspace"}}\n' \
-            "$turns" "$thread" "$turn" "$turns"
+          printf '{"id":"%s","method":"item/commandExecution/requestApproval","params":{"threadId":"%s","turnId":"%s","itemId":"cmd-%s","startedAtMs":1,"command":"touch outside.txt","cwd":"/work","reason":"writes outside the workspace"}}\n' \
+            "$(server_request)" "$thread" "$turn" "$turns"
+          withdraw_when_asked
           ;;
         *) finish "fake:$text" ;;
       esac
@@ -209,7 +227,7 @@ while IFS= read -r line; do
       fi
       [ -z "${DLGT_FAKE_INTERRUPT_REPLY_LAST:-}" ] && reply '{}'
       if [ "$asking" = 1 ]; then
-        notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"srv-$turns\"}"
+        notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
       fi
       asking=0
       holding=0

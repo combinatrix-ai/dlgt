@@ -8,8 +8,11 @@ pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
-use serde_json::Value;
+use anyhow::Context as _;
+use serde_json::{Value, json};
 
 pub(crate) use codex_events::CodexTurns;
 
@@ -133,7 +136,74 @@ impl PromptTurn {
     }
 }
 
+/// How long the writer of a provider gets to write an answer it took.
+const ANSWER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An answer rendered for its provider's wire.
+pub(crate) struct AnswerLine(Vec<u8>);
+
+/// An answer its provider's writer took. Its bytes belong to the transport
+/// now: the answer may reach the provider whatever happens to the Request.
+pub(crate) struct HandedAnswer(Receiver<Result<(), String>>);
+
+impl HandedAnswer {
+    /// Wait for the writer to write the answer. An error says why the
+    /// provider may have read only part of it, or none.
+    pub(crate) fn written(self) -> Result<(), String> {
+        match self.0.recv_timeout(ANSWER_WRITE_TIMEOUT) {
+            Ok(written) => written,
+            Err(RecvTimeoutError::Timeout) => {
+                Err("timed out writing the answer to the provider".to_owned())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("the provider's writer stopped before reporting the answer written".to_owned())
+            }
+        }
+    }
+}
+
 impl AgentRuntime {
+    /// Render the reply to the provider request `provider_key` names. This
+    /// copies the reply, so it runs outside the Hub.
+    pub(crate) fn answer_line(
+        &self,
+        provider_key: &str,
+        reply: &Value,
+    ) -> anyhow::Result<AnswerLine> {
+        let message = match self {
+            Self::Claude { .. } => json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": provider_key, "response": reply},
+            }),
+            Self::Codex { .. } => {
+                let id = serde_json::from_str::<Value>(provider_key)
+                    .context("retained Codex request ID is not valid JSON")?;
+                json!({"id": id, "result": reply})
+            }
+            Self::Acp { .. } => {
+                let id = serde_json::from_str::<Value>(provider_key)
+                    .context("retained ACP request ID is not valid JSON")?;
+                json!({"jsonrpc": "2.0", "id": id, "result": reply})
+            }
+        };
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        Ok(AnswerLine(line))
+    }
+
+    /// Give `line` to the provider's writer without waiting for the write:
+    /// the step of the Hub's critical section that found the answer still
+    /// deliverable. Refused, with nothing given, while the writer cannot
+    /// take it.
+    pub(crate) fn hand_answer(&self, line: AnswerLine) -> Result<HandedAnswer, String> {
+        match self {
+            Self::Codex { control, .. } => control.hand(line.0),
+            Self::Claude { process } => process.hand(line.0),
+            Self::Acp { control, .. } => control.hand(line.0),
+        }
+        .map(HandedAnswer)
+    }
+
     pub(crate) fn stop(&self) {
         match self {
             Self::Codex { control, .. } => control.stop(),

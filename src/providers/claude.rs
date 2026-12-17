@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -316,32 +316,19 @@ impl ClaudeProcess {
         }))
     }
 
-    pub fn respond_delivery(
+    /// Queue `line` for stdin without waiting for its write, which the
+    /// returned receiver reports. Refused, with nothing queued, while the
+    /// writer is full or closed; stopping the process is left to the caller,
+    /// since this runs inside the Hub.
+    pub(crate) fn hand(
         &self,
-        request_id: &str,
-        response: &Value,
-    ) -> std::result::Result<(), crate::provider::DeliveryFailure> {
-        let mut line = serde_json::to_vec(&json!({
-            "type": "control_response",
-            "response": {"subtype": "success", "request_id": request_id, "response": response},
-        }))
-        .map_err(|error| crate::provider::DeliveryFailure::not_handed(error.to_string()))?;
-        line.push(b'\n');
+        line: Vec<u8>,
+    ) -> std::result::Result<Receiver<std::result::Result<(), String>>, String> {
         let (written, result) = mpsc::channel();
-        if let Err(error) = self.enqueue(WriteCommand { line, written }) {
-            return Err(crate::provider::DeliveryFailure::not_handed(
-                error.to_string(),
-            ));
-        }
-        match result.recv_timeout(WRITE_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(crate::provider::DeliveryFailure::ambiguous(message)),
-            Err(_) => {
-                self.force_stop();
-                Err(crate::provider::DeliveryFailure::ambiguous(
-                    "timed out writing to the Claude process",
-                ))
-            }
+        match self.writer.try_send(WriteCommand { line, written }) {
+            Ok(()) => Ok(result),
+            Err(TrySendError::Full(_)) => Err("Claude stdin writer queue is full".to_owned()),
+            Err(TrySendError::Disconnected(_)) => Err("Claude process stdin is closed".to_owned()),
         }
     }
 
@@ -1577,7 +1564,7 @@ mod tests {
         );
         assert_eq!(state(&store), SessionState::Blocked);
         let uid = store.key(SESSION);
-        let pending = store.pending_requests(uid);
+        let pending = store.open_requests(uid);
         let approval = pending[0].public();
         assert_eq!(approval["kind"], "approval");
         assert_eq!(approval["tool"], "Bash");
@@ -1602,7 +1589,7 @@ mod tests {
                 &json!({"type": "control_cancel_request", "request_id": withdrawn}),
             );
         }
-        assert!(store.pending_requests(uid).is_empty());
+        assert!(store.open_requests(uid).is_empty());
         assert_eq!(state(&store), SessionState::Busy);
     }
 

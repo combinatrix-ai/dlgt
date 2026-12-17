@@ -685,7 +685,7 @@ impl State {
 
     fn close_requests(&mut self, key: SessionKey) {
         if let Some(table) = self.requests.get_mut(&key) {
-            table.cancel(None);
+            table.cancel(|_| true);
         }
     }
 

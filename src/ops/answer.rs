@@ -7,28 +7,38 @@ use super::LiveSession;
 use crate::error::{Code, WithCode, fail};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::SessionRecord;
-use crate::providers::{AgentRuntime, sanitize_message};
+use crate::provider::{DeliveryCertainty, DeliveryFailure};
+use crate::providers::{AgentRuntime, AnswerLine, HandedAnswer, sanitize_message};
 use crate::requests::{
     Answer, AnswerAttemptState, AnswerClaim, Outcome, ProviderRequest, RequestKind, RequestRecord,
 };
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::{ExecLease, LiveRuntime, SessionKey, State};
+use crate::state::{LiveRuntime, SessionKey, State};
 
 /// How long a duplicate answer waits for the delivery already in flight.
 const ANSWER_ATTEMPT_WAIT: Duration = Duration::from_mins(1);
+
+/// What became of an answer at its provider's writer.
+enum HandOff {
+    Handed(HandedAnswer),
+    /// The Request stopped waiting for the answer first.
+    Unwanted,
+    /// The writer could not take the answer.
+    Refused(String),
+}
 
 impl Daemon {
     /// Answer a pending Request. Idempotent by Request: the same answer
     /// replays the original receipt, a different one is rejected.
     pub(crate) fn answer_request(&self, params: &Value) -> Result<Value> {
-        // The answer is owned by the execution the request found running:
-        // the leases taken here decide every change it makes to the Session.
+        // Only the process of the generation found here may carry the
+        // answer, and only to the execution its Request blocks.
         let LiveSession {
             key,
             session,
             runtime,
-            execution,
+            ..
         } = self.live_session(params_string(params, "session")?)?;
         let request_id = params_string(params, "request")?;
         let answer = Answer::parse(params)?;
@@ -38,14 +48,9 @@ impl Daemon {
             .with_context(|| format!("Session {} has no Request {request_id}", session.id))
             .code(Code::RequestNotFound)?;
         let (outcome, payload) = record.reply(&answer)?;
-        let codex_request_id = if matches!(*runtime.handle, AgentRuntime::Codex { .. }) {
-            Some(
-                serde_json::from_str::<Value>(&record.draft.provider_key)
-                    .context("retained Codex request ID is not valid JSON")?,
-            )
-        } else {
-            None
-        };
+        let line = runtime
+            .handle
+            .answer_line(&record.draft.provider_key, &payload)?;
         let (claim, waited) = self.claim_request_answer(key, &session, &record, &answer)?;
         if let AnswerClaim::Replay(resolution) = claim {
             // Build the receipt while a waiter still pins the Request against
@@ -66,40 +71,27 @@ impl Daemon {
         {
             Ok(((), cursor)) => cursor,
             Err(error) => {
-                if let Some(execution) = execution {
-                    self.hub.with(|state| {
-                        if state.runtime_is_current(runtime.lease)
-                            && state
-                                .answer_attempt_owns_execution(execution, &record.id, attempt_id)
-                        {
-                            state.retry_request_answer(key, &record.id, attempt_id, &answer);
-                        }
-                    });
-                }
+                let failure = DeliveryFailure::not_handed(error.to_string());
+                self.handle_answer_delivery_failure(
+                    key, &runtime, &record, &answer, attempt_id, &failure,
+                );
                 return Err(error);
             }
         };
-        let receipt_extra = match self.deliver_answer(
-            key,
-            execution,
-            &runtime.handle,
-            &record,
-            &answer,
-            &payload,
-            codex_request_id.as_ref(),
-        ) {
-            Ok(receipt_extra) => receipt_extra,
-            Err(failure) => {
-                self.handle_answer_delivery_failure(
-                    key, execution, &runtime, &record, &answer, attempt_id, &failure,
-                );
-                fail!(
-                    RequestDeliveryFailed,
-                    "delivery failed for Request {}",
-                    record.id
-                );
-            }
-        };
+        let receipt_extra =
+            match self.deliver_answer(key, &runtime, &record, &answer, attempt_id, line) {
+                Ok(receipt_extra) => receipt_extra,
+                Err(failure) => {
+                    self.handle_answer_delivery_failure(
+                        key, &runtime, &record, &answer, attempt_id, &failure,
+                    );
+                    fail!(
+                        RequestDeliveryFailed,
+                        "delivery failed for Request {}",
+                        record.id
+                    );
+                }
+            };
         self.finish_answer(key, &record, &answer, attempt_id, outcome, &receipt_extra)?;
         // The delivery's own fields, not a re-read: retention may already
         // have trimmed this Request from the table.
@@ -209,73 +201,57 @@ impl Daemon {
         Ok(value)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Deliver an answer to the process of the generation `runtime` names.
+    /// The last check that the Request still waits for this answer and the
+    /// hand-off to that process's writer share one critical section: a
+    /// withdrawal, a cancel, or a restart either comes first and stops the
+    /// answer, or finds it already on its way. Only the write itself is
+    /// awaited outside the Hub.
     fn deliver_answer(
         &self,
         key: SessionKey,
-        execution: Option<ExecLease>,
-        runtime: &AgentRuntime,
+        runtime: &LiveRuntime,
         record: &RequestRecord,
         answer: &Answer,
-        payload: &Value,
-        codex_request_id: Option<&Value>,
-    ) -> std::result::Result<serde_json::Map<String, Value>, crate::provider::DeliveryFailure> {
+        attempt_id: u64,
+        line: AnswerLine,
+    ) -> std::result::Result<serde_json::Map<String, Value>, DeliveryFailure> {
         let mut receipt_extra = serde_json::Map::new();
         test_pause("DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS");
-        let provider_delivery = match runtime {
-            AgentRuntime::Claude { process, .. } => {
-                process.respond_delivery(&record.draft.provider_key, payload)
+        if let Some(reason) = self.steer_denial_reason(runtime, record, answer, attempt_id)? {
+            receipt_extra.insert("reason_delivered".to_owned(), json!(reason.is_ok()));
+            if let Err(error) = reason {
+                receipt_extra.insert("reason_error".to_owned(), json!(error));
             }
-            AgentRuntime::Acp { control, .. } => control
-                .respond_server_request(&record.draft.provider_key, payload)
-                .map_err(|error| crate::provider::DeliveryFailure::ambiguous(error.to_string())),
-            AgentRuntime::Codex {
-                control, thread_id, ..
-            } => {
-                let Some(id) = codex_request_id else {
-                    return Err(crate::provider::DeliveryFailure::not_handed(
-                        "Codex request ID is missing",
-                    ));
-                };
-                let reason_delivery = if let Answer::Deny {
-                    message: Some(message),
-                } = &answer
-                    && matches!(
-                        &record.draft.provider,
-                        ProviderRequest::CodexCommand
-                            | ProviderRequest::CodexFileChange
-                            | ProviderRequest::CodexPermissions { .. }
-                    ) {
-                    let provider_turn_id = execution.and_then(|execution| {
-                        self.hub.with(|state| {
-                            state
-                                .execution_of(execution)?
-                                .provider_turn_id()
-                                .map(str::to_owned)
-                        })
-                    });
-                    Some(match provider_turn_id {
-                        Some(turn_id) => control
-                            .steer_turn(thread_id, &turn_id, message)
-                            .map_err(|error| sanitize_message(&error.to_string())),
-                        None => Err("Codex has not acknowledged the active turn".to_owned()),
-                    })
-                } else {
-                    None
-                };
-                if let Some(reason_delivery) = reason_delivery {
-                    receipt_extra.insert(
-                        "reason_delivered".to_owned(),
-                        json!(reason_delivery.is_ok()),
-                    );
-                    if let Err(error) = reason_delivery {
-                        receipt_extra.insert("reason_error".to_owned(), json!(error));
-                    }
+        }
+        let hand_off = self.hub.with(|state| {
+            if !state.answer_deliverable(runtime.lease, &record.id, attempt_id) {
+                return HandOff::Unwanted;
+            }
+            match runtime.handle.hand_answer(line) {
+                Ok(handed) => {
+                    state.mark_answer_handed(key, &record.id, attempt_id);
+                    HandOff::Handed(handed)
                 }
-                control.respond_delivery(id, payload)
+                Err(error) => HandOff::Refused(error),
+            }
+        });
+        let handed = match hand_off {
+            HandOff::Handed(handed) => handed,
+            HandOff::Unwanted => return Err(no_longer_waits(record)),
+            HandOff::Refused(error) => {
+                // A writer that cannot take a line is stuck or gone: the
+                // process cannot be trusted with the execution any more.
+                runtime.handle.force_stop();
+                return Err(DeliveryFailure::not_handed(error));
             }
         };
-        provider_delivery?;
+        if let Err(error) = handed.written() {
+            // The provider may have read part of the answer: its process
+            // cannot be trusted with the execution any more.
+            runtime.handle.force_stop();
+            return Err(DeliveryFailure::ambiguous(error));
+        }
         if let ProviderRequest::AcpPermission { options } = &record.draft.provider {
             if matches!(answer, Answer::Deny { message: Some(_) }) {
                 receipt_extra.insert("reason_delivered".to_owned(), json!(false));
@@ -302,19 +278,78 @@ impl Daemon {
         Ok(receipt_extra)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_answer_delivery_failure(
+    /// Steer the Codex turn a denied approval belongs to with the denial's
+    /// reason, which the approval's reply cannot carry, while the Request
+    /// still waits for that answer. Returns whether the reason went out, or
+    /// nothing for an answer without such a reason.
+    fn steer_denial_reason(
         &self,
-        key: SessionKey,
-        execution: Option<ExecLease>,
         runtime: &LiveRuntime,
         record: &RequestRecord,
         answer: &Answer,
         attempt_id: u64,
-        failure: &crate::provider::DeliveryFailure,
+    ) -> std::result::Result<Option<std::result::Result<(), String>>, DeliveryFailure> {
+        let AgentRuntime::Codex {
+            control, thread_id, ..
+        } = &*runtime.handle
+        else {
+            return Ok(None);
+        };
+        let Answer::Deny {
+            message: Some(message),
+        } = answer
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            &record.draft.provider,
+            ProviderRequest::CodexCommand
+                | ProviderRequest::CodexFileChange
+                | ProviderRequest::CodexPermissions { .. }
+        ) {
+            return Ok(None);
+        }
+        let provider_turn_id = self.hub.with(|state| {
+            state
+                .answer_deliverable(runtime.lease, &record.id, attempt_id)
+                .then(|| {
+                    record.execution().and_then(|execution| {
+                        state
+                            .execution_of(execution)?
+                            .provider_turn_id()
+                            .map(str::to_owned)
+                    })
+                })
+        });
+        let Some(provider_turn_id) = provider_turn_id else {
+            return Err(no_longer_waits(record));
+        };
+        Ok(Some(match provider_turn_id {
+            Some(turn_id) => control
+                .steer_turn(thread_id, &turn_id, message)
+                .map_err(|error| sanitize_message(&error.to_string())),
+            None => Err("Codex has not acknowledged the active turn".to_owned()),
+        }))
+    }
+
+    fn handle_answer_delivery_failure(
+        &self,
+        key: SessionKey,
+        runtime: &LiveRuntime,
+        record: &RequestRecord,
+        answer: &Answer,
+        attempt_id: u64,
+        failure: &DeliveryFailure,
     ) {
+        let message = sanitize_message(&failure.to_string());
         let stop = self.hub.with(|state| {
-            let owned = execution.filter(|&execution| {
+            if failure.certainty == DeliveryCertainty::NotHandedToTransport {
+                // No byte reached a transport: the Request waits for another
+                // answer, unless it was withdrawn meanwhile and closes now.
+                state.retry_request_answer(key, &record.id, attempt_id, answer);
+                return false;
+            }
+            let owned = record.execution().filter(|&execution| {
                 state.runtime_is_current(runtime.lease)
                     && state.answer_attempt_owns_execution(execution, &record.id, attempt_id)
             });
@@ -325,23 +360,11 @@ impl Daemon {
                 state.fail_withdrawn_request_answer(key, &record.id, attempt_id, answer);
                 return false;
             };
-            match failure.certainty {
-                crate::provider::DeliveryCertainty::NotHandedToTransport => {
-                    state.retry_request_answer(key, &record.id, attempt_id, answer);
-                    false
-                }
-                crate::provider::DeliveryCertainty::Ambiguous => {
-                    let failed = state.fail_request_answer(key, &record.id, attempt_id, answer);
-                    if failed {
-                        state.fail_execution(
-                            execution,
-                            "REQUEST_DELIVERY_FAILED",
-                            &sanitize_message(&failure.to_string()),
-                        );
-                    }
-                    failed
-                }
+            let failed = state.fail_request_answer(key, &record.id, attempt_id, answer);
+            if failed {
+                state.fail_execution(execution, "REQUEST_DELIVERY_FAILED", &message);
             }
+            failed
         });
         // The provider may have half-read the answer: its process cannot be
         // trusted with the execution any more. Stopping it is I/O, so it
@@ -391,4 +414,13 @@ impl Daemon {
             Ok(())
         })
     }
+}
+
+/// The failure of an answer whose Request stopped waiting for it before the
+/// answer reached the provider's writer.
+fn no_longer_waits(record: &RequestRecord) -> DeliveryFailure {
+    DeliveryFailure::not_handed(format!(
+        "Request {} no longer waits for an answer",
+        record.id
+    ))
 }

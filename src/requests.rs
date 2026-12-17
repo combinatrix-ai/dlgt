@@ -186,6 +186,9 @@ pub struct RequestRecord {
     pub answer_attempt_id: Option<u64>,
     attempts: Vec<AnswerAttempt>,
     provider_withdrawn: bool,
+    /// An answer's bytes went to the provider's transport: the answer, not
+    /// a cancel, is what the provider gets for this Request.
+    answer_handed: bool,
     pub answer_receipt: Option<Value>,
 }
 
@@ -239,6 +242,17 @@ impl RequestRecord {
             self.answer_state,
             AnswerState::Pending | AnswerState::Sending
         )
+    }
+
+    /// The caller can still answer it: it is pending, and its provider has
+    /// not withdrawn it while an answer was on its way.
+    pub const fn answerable(&self) -> bool {
+        self.pending() && !self.provider_withdrawn
+    }
+
+    /// An answer to it was handed to the provider's transport.
+    pub const fn answer_handed(&self) -> bool {
+        self.answer_handed
     }
 
     /// The execution the Request blocks.
@@ -513,6 +527,7 @@ impl RequestDraft {
             answer_attempt_id: None,
             attempts: Vec::new(),
             provider_withdrawn: false,
+            answer_handed: false,
             answer_receipt: None,
         };
         serde_json::to_vec(&record.public_as(Some(i64::MAX))).is_ok_and(|encoded| {
@@ -546,6 +561,15 @@ fn resolved_retention() -> usize {
     RESOLVED_RETENTION
 }
 
+/// A Request a cancel closed or withdrew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedRequest {
+    pub id: String,
+    /// The execution it blocked.
+    pub execution: Option<ExecLease>,
+    pub provider_key: String,
+}
+
 #[derive(Debug, Default)]
 pub struct RequestTable {
     records: Vec<RequestRecord>,
@@ -574,6 +598,7 @@ impl RequestTable {
             answer_attempt_id: None,
             attempts: Vec::new(),
             provider_withdrawn: false,
+            answer_handed: false,
             answer_receipt: None,
         });
         id
@@ -594,19 +619,27 @@ impl RequestTable {
         self.records.iter().find(|record| record.id == id)
     }
 
-    pub fn pending(&self) -> Vec<RequestRecord> {
-        self.records
-            .iter()
-            .filter(|record| record.pending())
-            .cloned()
-            .collect()
+    /// The Requests the caller can still answer, oldest first.
+    pub fn answerable(&self) -> impl Iterator<Item = &RequestRecord> {
+        self.records.iter().filter(|record| record.answerable())
     }
 
-    /// Whether a Request that blocks `execution` is still pending.
+    /// Whether a Request that blocks `execution` can still be answered.
     pub fn blocks(&self, execution: ExecLease) -> bool {
-        self.records
-            .iter()
-            .any(|record| record.pending() && record.execution == Some(execution))
+        self.answerable()
+            .any(|record| record.execution == Some(execution))
+    }
+
+    /// Record that the bytes of answer attempt `attempt_id` went to the
+    /// provider's transport.
+    pub fn hand_answer(&mut self, id: &str, attempt_id: u64) {
+        if let Some(record) = self.records.iter_mut().find(|record| {
+            record.id == id
+                && record.answer_state == AnswerState::Sending
+                && record.answer_attempt_id == Some(attempt_id)
+        }) {
+            record.answer_handed = true;
+        }
     }
 
     pub fn deliver_with_receipt(
@@ -772,19 +805,24 @@ impl RequestTable {
         self.trim()
     }
 
-    /// Close pending Requests as canceled: every one, or only the one the
-    /// provider named.
-    pub fn cancel(&mut self, provider_key: Option<&str>) -> Vec<RequestRecord> {
+    /// Close as canceled each answerable Request `selects` picks. One whose
+    /// answer is on its way is only marked withdrawn: that answer's outcome
+    /// settles it, and it is no longer answerable meanwhile. Returns what it
+    /// closed or withdrew.
+    pub fn cancel(&mut self, selects: impl Fn(&RequestRecord) -> bool) -> Vec<ClosedRequest> {
         let mut closed = Vec::new();
         for record in &mut self.records {
-            if !record.pending() || provider_key.is_some_and(|key| record.draft.provider_key != key)
-            {
+            if !record.answerable() || !selects(record) {
                 continue;
             }
+            closed.push(ClosedRequest {
+                id: record.id.clone(),
+                execution: record.execution,
+                provider_key: record.draft.provider_key.clone(),
+            });
             if record.answer_state == AnswerState::Sending {
                 record.provider_withdrawn = true;
             } else {
-                closed.push(record.clone());
                 record.resolution = Some(Resolution {
                     outcome: Outcome::Canceled,
                     answer: None,
@@ -1221,7 +1259,13 @@ mod tests {
             panic!("answer attempt did not start");
         };
 
-        assert!(table.cancel(None).is_empty());
+        assert_eq!(table.cancel(|_| true).len(), 1);
+        assert!(
+            table
+                .get("r1")
+                .is_some_and(|record| record.pending() && !record.answerable()),
+            "the answer on its way settles r1"
+        );
         assert!(table.fail_withdrawn_answer("r1", attempt_id, &answer));
         assert_eq!(
             table.get("r1").map(|record| record.answer_state),
@@ -1243,7 +1287,12 @@ mod tests {
             panic!("answer attempt did not start");
         };
 
-        assert!(table.cancel(Some("p1")).is_empty());
+        assert_eq!(
+            table
+                .cancel(|record| record.draft.provider_key == "p1")
+                .len(),
+            1
+        );
         assert!(
             table
                 .deliver_with_receipt(
@@ -1357,9 +1406,14 @@ mod tests {
         let mut other = approval(ProviderRequest::CodexCommand);
         other.provider_key = "p9".to_owned();
         table.open(other, None, 1);
-        assert!(table.cancel(Some("p1")).is_empty(), "already resolved");
-        assert_eq!(table.cancel(None).len(), 1);
-        assert!(table.pending().is_empty());
+        assert!(
+            table
+                .cancel(|record| record.draft.provider_key == "p1")
+                .is_empty(),
+            "already resolved"
+        );
+        assert_eq!(table.cancel(|_| true).len(), 1);
+        assert!(table.answerable().next().is_none());
         assert_eq!(
             table
                 .get("r2")

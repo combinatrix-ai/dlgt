@@ -1246,11 +1246,7 @@ fn an_answer_started_before_a_rotation_commits_after_it() {
         Outcome::Allowed,
         serde_json::json!({}),
     ));
-    assert!(
-        store
-            .pending_requests(store.key("codex:thread-2"))
-            .is_empty()
-    );
+    assert!(store.open_requests(store.key("codex:thread-2")).is_empty());
 }
 
 #[test]
@@ -2022,7 +2018,7 @@ fn an_old_generations_request_neither_holds_nor_strands_the_next_execution() {
         .unwrap_or_else(|| panic!("r2 was not opened"));
     assert_eq!(state(&store), SessionState::Blocked);
 
-    assert_eq!(store.cancel_requests(new, "p2").len(), 1);
+    assert_eq!(store.cancel_requests(new, "p2"), 1);
     assert_eq!(
         state(&store),
         SessionState::Busy,
@@ -2031,8 +2027,184 @@ fn an_old_generations_request_neither_holds_nor_strands_the_next_execution() {
 
     assert!(store.fail_withdrawn_request_answer(key, &old_request, attempt, &Answer::Allow));
     assert_eq!(state(&store), SessionState::Busy);
-    assert!(store.pending_requests(key).is_empty());
+    assert!(store.open_requests(key).is_empty());
     assert!(store.begin_steer_attempt(second, "steer-1", "go on"));
+}
+
+fn permission_draft(provider_key: &str) -> RequestDraft {
+    RequestDraft {
+        provider: ProviderRequest::AcpPermission {
+            options: json!([{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]),
+        },
+        ..approval_draft(provider_key)
+    }
+}
+
+fn start_answer(store: &mut State, key: SessionKey, request: &str) -> u64 {
+    let Some(AnswerClaim::Started(attempt)) =
+        store.begin_request_answer(key, request, &Answer::Allow)
+    else {
+        panic!("the answer to {request} did not start");
+    };
+    attempt
+}
+
+fn open_ids(store: &State, key: SessionKey) -> Vec<String> {
+    store
+        .open_requests(key)
+        .into_iter()
+        .map(|request| request.id)
+        .collect()
+}
+
+#[test]
+fn a_withdrawn_request_keeps_its_receipt_but_is_never_offered_or_answered_again() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let lease = store.lease(key);
+    let first = store.exec("turn_1");
+    let r1 = store
+        .open_request(first, approval_draft("7"))
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let attempt = start_answer(&mut store, key, &r1);
+    assert!(store.answer_deliverable(lease, &r1, attempt));
+    assert!(!store.answer_deliverable(lease, &r1, attempt + 1));
+
+    // Codex withdraws r1 before its answer reaches the transport, ends the
+    // execution, and asks again under the same request ID in the next one.
+    let version = store.version();
+    assert_eq!(store.cancel_requests(lease, "7"), 1);
+    assert!(store.version() > version, "the withdrawal went unseen");
+    assert_eq!(state(&store), SessionState::Busy);
+    assert!(
+        store
+            .complete_turn_if_matching(first, None, Some("done".to_owned()), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
+    );
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    let r2 = store
+        .open_request(second, approval_draft("7"))
+        .unwrap_or_else(|| panic!("r2 was not opened"));
+
+    assert!(
+        !store.answer_deliverable(lease, &r1, attempt),
+        "r1's answer would answer r2"
+    );
+    assert_eq!(open_ids(&store, key), std::slice::from_ref(&r2));
+    assert!(
+        store.request(key, &r1).is_some(),
+        "r1 is kept for its answer's receipt"
+    );
+
+    assert!(store.retry_request_answer(key, &r1, attempt, &Answer::Allow));
+    assert_eq!(
+        store
+            .request(key, &r1)
+            .and_then(|request| request.resolution.as_ref())
+            .map(|resolution| resolution.outcome),
+        Some(Outcome::Canceled)
+    );
+    assert_eq!(open_ids(&store, key), [r2]);
+    assert_eq!(state(&store), SessionState::Blocked, "r1 resumed turn_2");
+}
+
+#[test]
+fn an_answer_reaches_only_the_process_of_its_requests_generation() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    let old = store.lease(key);
+    let first = store
+        .insert_turn("turn_1", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+    let r1 = store
+        .open_request(first, permission_draft("1"))
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let old_attempt = start_answer(&mut store, key, &r1);
+    assert!(
+        store
+            .begin_session_restart(old, "codex:thread-1")
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    store.exited(old, "replaced");
+    let new = store
+        .start_restarted_session(old)
+        .unwrap_or_else(|| panic!("the replacement did not launch"));
+    mark_ready(&mut store, "codex:thread-1");
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    // The replacement numbers its requests afresh.
+    let r2 = store
+        .open_request(second, permission_draft("1"))
+        .unwrap_or_else(|| panic!("r2 was not opened"));
+    let new_attempt = start_answer(&mut store, key, &r2);
+
+    assert!(!store.answer_deliverable(new, &r1, old_attempt));
+    assert!(!store.answer_deliverable(old, &r1, old_attempt));
+    assert!(!store.answer_deliverable(old, &r2, new_attempt));
+    assert!(store.answer_deliverable(new, &r2, new_attempt));
+    assert_eq!(
+        store.acp_permissions_of(second),
+        ["1"],
+        "a cancel would answer the replaced process's permission in the replacement"
+    );
+    assert!(store.acp_permissions_of(first).is_empty());
+    assert!(store.withdraw_acp_permissions(old).is_empty());
+}
+
+#[test]
+fn a_permission_whose_answer_was_handed_over_is_never_cancelled() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let lease = store.lease(key);
+    let execution = running(&store, key);
+    let handed = store
+        .open_request(execution, permission_draft("1"))
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let sending = store
+        .open_request(execution, permission_draft("2"))
+        .unwrap_or_else(|| panic!("r2 was not opened"));
+    let waiting = store
+        .open_request(execution, permission_draft("3"))
+        .unwrap_or_else(|| panic!("r3 was not opened"));
+    store
+        .open_request(execution, approval_draft("4"))
+        .unwrap_or_else(|| panic!("r4 was not opened"));
+    let handed_attempt = start_answer(&mut store, key, &handed);
+    let sending_attempt = start_answer(&mut store, key, &sending);
+    assert_eq!(store.acp_permissions_of(execution), ["1", "2", "3"]);
+
+    let version = store.version();
+    store.mark_answer_handed(key, &handed, handed_attempt);
+    assert_eq!(store.version(), version, "nothing observable changed");
+    assert_eq!(store.acp_permissions_of(execution), ["2", "3"]);
+
+    let closed = store
+        .withdraw_acp_permissions(lease)
+        .into_iter()
+        .map(|request| (request.id, request.provider_key))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        closed,
+        [(sending.clone(), "2".to_owned()), (waiting, "3".to_owned())]
+    );
+    assert!(
+        store.version() > version,
+        "the closed permissions went unseen"
+    );
+    assert!(store.acp_permissions_of(execution).is_empty());
+    assert_eq!(open_ids(&store, key), [handed.clone(), "r4".to_owned()]);
+    assert!(!store.answer_deliverable(lease, &sending, sending_attempt));
+    assert!(store.finish_request_answer(
+        key,
+        &handed,
+        handed_attempt,
+        &Answer::Allow,
+        Outcome::Allowed,
+        json!({}),
+    ));
 }
 
 #[test]
@@ -2048,12 +2220,20 @@ fn a_withdrawn_request_whose_answer_never_left_resumes_its_execution() {
     else {
         panic!("the answer to r1 did not start");
     };
-    assert!(store.cancel_requests(store.lease(key), "p1").is_empty());
-    assert_eq!(state(&store), SessionState::Blocked, "r1 is still sending");
+    assert_eq!(store.cancel_requests(store.lease(key), "p1"), 1);
+    assert!(
+        store.open_requests(key).is_empty(),
+        "r1 can no longer be answered"
+    );
+    assert_eq!(
+        state(&store),
+        SessionState::Busy,
+        "nothing is left to answer, though r1's answer is still on its way"
+    );
 
     assert!(store.retry_request_answer(key, &request, attempt, &Answer::Allow));
 
-    assert!(store.pending_requests(key).is_empty());
+    assert!(store.open_requests(key).is_empty());
     assert_eq!(state(&store), SessionState::Busy);
 }
 
@@ -2080,11 +2260,7 @@ fn ending_the_execution_closes_its_pending_requests_as_canceled() {
         approval_draft("p1"),
     );
     assert!(store.cancel_turn(store.exec("turn_1")));
-    assert!(
-        store
-            .pending_requests(store.key("codex:thread-1"))
-            .is_empty()
-    );
+    assert!(store.open_requests(store.key("codex:thread-1")).is_empty());
     assert_eq!(
         store
             .request(store.key("codex:thread-1"), "r1")
@@ -2342,22 +2518,14 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
         (
             "a withdrawal before the transport took it",
             |store, key, id, attempt, provider_key| {
-                assert!(
-                    store
-                        .cancel_requests(store.lease(key), provider_key)
-                        .is_empty()
-                );
+                assert_eq!(store.cancel_requests(store.lease(key), provider_key), 1);
                 store.retry_request_answer(key, id, attempt, &Answer::Allow)
             },
         ),
         (
             "a withdrawal from a replaced runtime",
             |store, key, id, attempt, provider_key| {
-                assert!(
-                    store
-                        .cancel_requests(store.lease(key), provider_key)
-                        .is_empty()
-                );
+                assert_eq!(store.cancel_requests(store.lease(key), provider_key), 1);
                 store.fail_withdrawn_request_answer(key, id, attempt, &Answer::Allow)
             },
         ),
@@ -2403,11 +2571,7 @@ fn every_way_an_answer_fails_applies_request_retention_at_once() {
 
         // A later cancel that closes nothing has nothing to drop, unseen.
         let version = store.version();
-        assert!(
-            store
-                .cancel_requests(store.lease(key), "unknown")
-                .is_empty()
-        );
+        assert_eq!(store.cancel_requests(store.lease(key), "unknown"), 0);
         assert!(store.request(key, &resolved[1]).is_some(), "{way}");
         assert_eq!(store.version(), version, "{way}");
     }

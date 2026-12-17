@@ -452,6 +452,15 @@ An ambiguous write stops the provider transport and fails the Session with
 `REQUEST_DELIVERY_FAILED`; dlgt does not permit a retry. Provider withdrawal
 closes only an undelivered Request. A successful delivery remains replayable
 if withdrawal or execution completion arrives before dlgt commits its receipt.
+A Request withdrawn while its answer is on the way is kept only for that
+answer's outcome: it is no longer listed and blocks nothing. An answer goes
+only to the process of the generation whose execution opened the Request. The
+last check that the Request still waits for the answer and the hand-off to
+that process's writer are one step, so a withdrawal, cancel, or restart
+either stops the answer before any byte leaves or finds it handed over.
+Cancel, stop, and restart reply `cancelled` only to the ACP permissions of the
+execution or generation they end that have no answer handed over, so no
+permission is replied to twice.
 Every reviewer decision dlgt can observe is an `approval` message whose `by`
 is `provider_reviewer`,
 `caller`, or `provider_policy`. Denials and reviewer timeouts count toward the

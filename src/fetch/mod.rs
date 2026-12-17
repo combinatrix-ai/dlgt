@@ -255,7 +255,7 @@ fn take_session_cut(
                 .execution(key, seq)
                 .is_some_and(|execution| execution.state().is_terminal())
     });
-    let requests = state.pending_requests(key);
+    let requests = state.open_requests(key);
     let public = public_session_locked(state, key, &session);
 
     let cut = Cut {

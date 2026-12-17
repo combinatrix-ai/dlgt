@@ -801,7 +801,7 @@ mod tests {
             .map(|message| message["text"].clone())
             .collect::<Vec<_>>();
         assert_eq!(notices, [json!("ACP URL-mode elicitation was declined")]);
-        assert!(store.pending_requests(uid).is_empty());
+        assert!(store.open_requests(uid).is_empty());
     }
 
     #[test]
@@ -823,7 +823,7 @@ mod tests {
 
         let store = hub.with(std::mem::take);
         let uid = store.key(AGY_SESSION);
-        assert!(store.pending_requests(uid).is_empty());
+        assert!(store.open_requests(uid).is_empty());
     }
 
     #[test]

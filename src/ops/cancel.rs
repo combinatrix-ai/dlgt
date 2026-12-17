@@ -11,7 +11,6 @@ use crate::providers::acp::AcpConnection;
 use crate::providers::claude::ClaudeProcess;
 use crate::providers::codex::CodexConnection;
 use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
-use crate::requests::ProviderRequest;
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
 use crate::state::{ExecLease, ExecView, Hub, LiveRuntime, State};
@@ -277,26 +276,19 @@ impl Daemon {
         control: &AcpConnection,
         provider_session_id: &str,
     ) -> Result<()> {
+        // Only this execution's own permissions are cancelled, in the same
+        // critical section that closes them: one of an earlier execution or
+        // generation, or one already answered, is never answered again.
         let permissions = self.hub.with(|state| {
-            let permissions = state
-                .pending_requests(execution.key())
-                .into_iter()
-                .filter(|request| {
-                    matches!(
-                        &request.draft.provider,
-                        ProviderRequest::AcpPermission { .. }
-                    )
-                })
-                .collect::<Vec<_>>();
+            let permissions = state.acp_permissions_of(execution);
             claim_cancel(state, execution, permissions.len() + 1)?;
             Ok::<_, anyhow::Error>(permissions)
         })?;
 
-        for permission in permissions {
-            if let Err(error) = control.respond_server_request(
-                &permission.draft.provider_key,
-                &json!({"outcome":{"outcome":"cancelled"}}),
-            ) {
+        for provider_key in permissions {
+            if let Err(error) = control
+                .respond_server_request(&provider_key, &json!({"outcome":{"outcome":"cancelled"}}))
+            {
                 fail_cancelled_turn(&self.hub, execution, &error.to_string());
                 control.force_stop();
                 return Err(crate::error::with_code(error, Code::SessionUnavailable));

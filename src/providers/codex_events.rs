@@ -1076,7 +1076,7 @@ mod tests {
             }),
         ));
         let (uid, _) = runtime(&hub);
-        let pending = hub.with(|store| store.pending_requests(uid));
+        let pending = hub.with(|store| store.open_requests(uid));
         assert_eq!(pending.len(), 1);
         let public = pending[0].public();
         assert_eq!(public["id"], "r1");
@@ -1096,7 +1096,7 @@ mod tests {
             )
         })
         .unwrap_or_else(|error| panic!("failed to apply resolution: {error}"));
-        assert!(hub.with(|store| store.pending_requests(uid)).is_empty());
+        assert!(hub.with(|store| store.open_requests(uid)).is_empty());
         assert_eq!(
             hub.with(|store| state(store)),
             Some(SessionState::Busy),
@@ -1144,7 +1144,7 @@ mod tests {
                 "method": "item/fileChange/requestApproval", "id": 9,
                 "params": {"threadId": "thread-1", "turnId": "provider-turn", "itemId": "i4"}}}),
         ));
-        let public = hub.with(|store| store.pending_requests(key))[0].public();
+        let public = hub.with(|store| store.open_requests(key))[0].public();
         assert_eq!(public["tool"], "apply_patch");
         assert_eq!(public["summary"], "src/a.rs src/b.rs");
     }
@@ -1164,7 +1164,7 @@ mod tests {
             Some(true),
             "the draft was measured inside the Hub"
         );
-        assert_eq!(hub.with(|store| store.pending_requests(key)).len(), 1);
+        assert_eq!(hub.with(|store| store.open_requests(key)).len(), 1);
     }
 
     #[test]
@@ -1191,7 +1191,7 @@ mod tests {
             !opened,
             "dlgt took a Request for an execution that had ended"
         );
-        assert!(hub.with(|store| store.pending_requests(key)).is_empty());
+        assert!(hub.with(|store| store.open_requests(key)).is_empty());
         assert_eq!(hub.with(|store| state(store)), Some(SessionState::Busy));
     }
 
@@ -1232,7 +1232,7 @@ mod tests {
             !opened,
             "dlgt took a Request for a runtime that was replaced"
         );
-        assert!(hub.with(|store| store.pending_requests(key)).is_empty());
+        assert!(hub.with(|store| store.open_requests(key)).is_empty());
     }
 
     #[test]
@@ -1255,7 +1255,7 @@ mod tests {
             }),
         ));
         let (uid, _) = runtime(&hub);
-        let public = hub.with(|store| store.pending_requests(uid))[0].public();
+        let public = hub.with(|store| store.open_requests(uid))[0].public();
         assert_eq!(public["kind"], "question");
         assert_eq!(public["summary"], "Red or blue?");
         assert_eq!(public["tool"], "request_user_input");
@@ -1293,7 +1293,7 @@ mod tests {
             }),
         ));
         let (uid, _) = runtime(&hub);
-        let public = hub.with(|store| store.pending_requests(uid))[0].public();
+        let public = hub.with(|store| store.open_requests(uid))[0].public();
         assert_eq!(
             public["schema"],
             json!({
@@ -1331,7 +1331,7 @@ mod tests {
         let (uid, _) = runtime(&hub);
 
         assert!(!accepted, "provider was told dlgt accepted a changed form");
-        assert!(hub.with(|store| store.pending_requests(uid)).is_empty());
+        assert!(hub.with(|store| store.open_requests(uid)).is_empty());
         assert!(hub.with(|store| messages(store)).iter().any(|message| {
             message["kind"] == "notice" && message.to_string().contains("form")
         }));
@@ -1859,7 +1859,7 @@ mod tests {
                 "method": "item/fileChange/requestApproval", "id": 9,
                 "params": {"threadId": "thread-1", "turnId": "provider-turn-2", "itemId": "item-1"}}}),
         ));
-        let public = hub.with(|store| store.pending_requests(key))[0].public();
+        let public = hub.with(|store| store.open_requests(key))[0].public();
         assert_eq!(public["summary"], "correct-new.txt");
         assert_eq!(public["execution_seq"], 2);
     }

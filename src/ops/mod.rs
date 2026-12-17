@@ -16,7 +16,7 @@ use crate::lifecycle::Lifecycle;
 use crate::protocol::{HarnessSpec, SessionRecord, SessionState};
 use crate::provider::{Agent, claude_session_marker};
 use crate::providers::AgentRuntime;
-use crate::requests::{PUBLISHED_REQUEST_LIMIT, ProviderRequest};
+use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
 use crate::server::rpc::params_string;
 use crate::state::{ExecLease, FrozenResult, LiveRuntime, SessionKey, State, now_ms};
@@ -27,30 +27,20 @@ impl Daemon {
             .with(|state| public_session_locked(state, key, session))
     }
 
-    fn answer_pending_acp_permissions(
-        &self,
-        key: SessionKey,
-        runtime: &AgentRuntime,
-    ) -> Result<()> {
-        let AgentRuntime::Acp { control, .. } = runtime else {
+    /// Tell the ACP process of `runtime` that the permissions its
+    /// generation still waits on are cancelled. They close first, so an
+    /// answer arriving meanwhile never races that reply.
+    fn cancel_acp_permissions(&self, runtime: &LiveRuntime) -> Result<()> {
+        let AgentRuntime::Acp { control, .. } = runtime.handle.as_ref() else {
             return Ok(());
         };
-        let permissions = self.hub.with(|state| {
-            state
-                .pending_requests(key)
-                .into_iter()
-                .filter(|request| {
-                    matches!(
-                        &request.draft.provider,
-                        ProviderRequest::AcpPermission { .. }
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
+        let permissions = self
+            .hub
+            .with(|state| state.withdraw_acp_permissions(runtime.lease));
         for permission in permissions {
             control
                 .respond_server_request(
-                    &permission.draft.provider_key,
+                    &permission.provider_key,
                     &json!({"outcome":{"outcome":"cancelled"}}),
                 )
                 .with_context(|| {
@@ -77,7 +67,7 @@ impl Daemon {
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.answer_pending_acp_permissions(runtime.lease.key(), &runtime.handle)?;
+        self.cancel_acp_permissions(&runtime)?;
         // Stop the generation this request found; a restart in between owns
         // the Session now. A stop already in progress can still be forced.
         self.hub
@@ -130,7 +120,7 @@ impl Daemon {
                     (session.state == SessionState::Failed)
                         .then(|| state.launch_failure(key).cloned())
                         .flatten(),
-                    state.pending_requests(key),
+                    state.open_requests(key),
                     state.is_published(key),
                     public_session_locked(state, key, &session),
                 )

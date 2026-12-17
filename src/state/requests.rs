@@ -4,7 +4,8 @@ use super::{ExecLease, GenLease, SessionKey, State, now_ms};
 use crate::lifecycle::{Event, Execution};
 use crate::protocol::SessionState;
 use crate::requests::{
-    Answer, AnswerClaim, Outcome, RequestDraft, RequestRecord, RequestTable, Resolution,
+    Answer, AnswerClaim, ClosedRequest, Outcome, ProviderRequest, RequestDraft, RequestRecord,
+    Resolution,
 };
 
 impl State {
@@ -33,11 +34,93 @@ impl State {
         self.requests.get(&self.ids.current(key))?.get(id)
     }
 
-    pub fn pending_requests(&self, key: SessionKey) -> Vec<RequestRecord> {
-        self.requests
-            .get(&self.ids.current(key))
-            .map(RequestTable::pending)
-            .unwrap_or_default()
+    /// The Requests the caller can answer now, oldest first: answerable,
+    /// and blocking the active execution of the generation that owns the
+    /// Session. Any other retained Request is still found by `request`, for
+    /// its receipt, but is never offered as open.
+    pub fn open_requests(&self, key: SessionKey) -> Vec<RequestRecord> {
+        let Some(table) = self.requests.get(&self.ids.current(key)) else {
+            return Vec::new();
+        };
+        table
+            .answerable()
+            .filter(|record| {
+                record
+                    .execution()
+                    .is_some_and(|execution| self.active(execution).is_some())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether answer attempt `attempt_id` of `request_id` may still be
+    /// handed to the process of the generation `runtime` names: the
+    /// Request is still answerable, and that generation's active execution,
+    /// which the Request blocks, still runs. Checked in the same critical
+    /// section that hands the answer over, so a withdrawal or a new
+    /// execution either comes first and stops the answer, or finds it
+    /// already handed.
+    pub fn answer_deliverable(&self, runtime: GenLease, request_id: &str, attempt_id: u64) -> bool {
+        let Some(request) = self.request(runtime.key, request_id) else {
+            return false;
+        };
+        request.answerable()
+            && request.execution().is_some_and(|execution| {
+                execution.gen_lease() == runtime
+                    && self.answer_attempt_owns_execution(execution, request_id, attempt_id)
+            })
+    }
+
+    /// Record that answer attempt `attempt_id` of `request_id` went to the
+    /// provider's transport: a cancel no longer answers that Request.
+    pub fn mark_answer_handed(&mut self, key: SessionKey, request_id: &str, attempt_id: u64) {
+        if let Some(table) = self.requests.get_mut(&self.ids.current(key)) {
+            table.hand_answer(request_id, attempt_id);
+        }
+    }
+
+    /// The provider keys of the ACP permission requests the execution
+    /// `lease` names still waits on: answerable, and with no answer handed
+    /// to the transport.
+    pub fn acp_permissions_of(&self, lease: ExecLease) -> Vec<String> {
+        let Some(table) = self.requests.get(&self.ids.current(lease.key())) else {
+            return Vec::new();
+        };
+        table
+            .answerable()
+            .filter(|record| {
+                record.execution() == Some(lease)
+                    && !record.answer_handed()
+                    && matches!(record.draft.provider, ProviderRequest::AcpPermission { .. })
+            })
+            .map(|record| record.draft.provider_key.clone())
+            .collect()
+    }
+
+    /// Close the ACP permission requests of the generation `lease` names
+    /// that no answer was handed for, before its process is told they are
+    /// cancelled: an answer arriving meanwhile finds them closed instead of
+    /// racing that reply. Returns what it closed.
+    pub fn withdraw_acp_permissions(&mut self, lease: GenLease) -> Vec<ClosedRequest> {
+        if !self.is_current(lease) {
+            return Vec::new();
+        }
+        let key = self.ids.current(lease.key);
+        let closed = self
+            .requests
+            .get_mut(&key)
+            .map(|table| {
+                table.cancel(|record| {
+                    record
+                        .execution()
+                        .is_some_and(|execution| execution.gen_lease() == lease)
+                        && !record.answer_handed()
+                        && matches!(record.draft.provider, ProviderRequest::AcpPermission { .. })
+                })
+            })
+            .unwrap_or_default();
+        self.settle_closed(key, &closed);
+        closed
     }
 
     pub fn begin_request_answer(
@@ -212,28 +295,42 @@ impl State {
         failed
     }
 
-    /// Close, as canceled, the pending Request the provider of `lease`
-    /// withdrew. Returns the Requests it closed; one whose answer is being
-    /// delivered is only marked withdrawn and settles with that answer. A
-    /// replaced provider's withdrawal closes nothing: its Requests closed
-    /// when it lost the Session, and the key may name a newer one's.
-    pub fn cancel_requests(&mut self, lease: GenLease, provider_key: &str) -> Vec<RequestRecord> {
+    /// Close, as canceled, the answerable Request of its own generation the
+    /// provider of `lease` withdrew, and report how many it closed. One whose
+    /// answer is being delivered is only marked withdrawn and settles with
+    /// that answer; either way it no longer blocks its execution. A replaced
+    /// provider's withdrawal closes nothing: its Requests closed when it lost
+    /// the Session, and the key may name a newer one's.
+    pub fn cancel_requests(&mut self, lease: GenLease, provider_key: &str) -> usize {
         if !self.is_current(lease) {
-            return Vec::new();
+            return 0;
         }
         let key = self.ids.current(lease.key);
         let closed = self
             .requests
             .get_mut(&key)
-            .map(|table| table.cancel(Some(provider_key)))
+            .map(|table| {
+                table.cancel(|record| {
+                    record.draft.provider_key == provider_key
+                        && record
+                            .execution()
+                            .is_some_and(|execution| execution.gen_lease() == lease)
+                })
+            })
             .unwrap_or_default();
+        self.settle_closed(key, &closed);
+        closed.len()
+    }
+
+    /// Publish what a cancel closed or withdrew, and resume each execution
+    /// it left with nothing to answer.
+    fn settle_closed(&mut self, key: SessionKey, closed: &[ClosedRequest]) {
         if !closed.is_empty() {
             self.changed(key);
         }
-        for record in &closed {
-            self.unblock_if_settled(record.execution());
+        for request in closed {
+            self.unblock_if_settled(request.execution);
         }
-        closed
     }
 
     /// The execution the Request `id` blocks, read before settling the

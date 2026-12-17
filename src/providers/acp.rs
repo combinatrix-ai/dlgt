@@ -391,6 +391,20 @@ impl AcpConnection {
         self.signal(libc::SIGKILL);
     }
 
+    /// Queue `line` for the agent without waiting for its write, which the
+    /// returned receiver reports. Refused, with nothing queued, once the
+    /// writer closed.
+    pub(crate) fn hand(
+        &self,
+        line: Vec<u8>,
+    ) -> std::result::Result<Receiver<std::result::Result<(), String>>, String> {
+        let (sender, receiver) = mpsc::channel();
+        self.writer
+            .send(WriteCommand::Message(line, Some(sender)))
+            .map(|()| receiver)
+            .map_err(|_| "ACP writer is closed".to_owned())
+    }
+
     fn write(&self, line: Vec<u8>) -> Result<()> {
         let (sender, receiver) = mpsc::channel();
         self.writer

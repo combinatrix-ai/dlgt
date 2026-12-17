@@ -373,10 +373,16 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", restarted, restarted)
         self.assertNotEqual(state["session"]["state"], "failed", state)
         self.assertNotEqual(answer_response.get("error", {}).get("code"), "LAUNCH_FAILED")
-        self.assertFalse(
-            any(request["answer_state"] == "sending" for request in state["requests"]),
-            "the withdrawn old-provider attempt must settle without affecting the replacement Session",
+        self.assertEqual(state["requests"], [], state)
+        # The withdrawn old-provider attempt settled without affecting the
+        # replacement Session: the same answer again is refused at once
+        # instead of waiting for an attempt nobody will finish.
+        again = h.rpc(
+            "session.answer",
+            {"session": session, "request": "r1", "decision": "deny", "message": "x" * 300_000},
+            timeout=10,
         )
+        self.assertEqual(again.get("error", {}).get("code"), "REQUEST_FAILED", again)
 
     def test_an_old_answer_failure_never_strands_the_replacement_blocked(self) -> None:
         self.harness.close()
@@ -412,6 +418,102 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", steer, steer)
         settled = h.wait_state(session, "idle")
         self.assertEqual(settled["execution_seq"], 2, settled)
+
+    def wait_answer_sending(self, session: str, request: str) -> None:
+        h = self.harness
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if any(
+                listed["id"] == request and listed["answer_state"] == "sending"
+                for listed in h.state(session)["requests"]
+            ):
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"the answer to {request} never started")
+
+    def test_an_answer_to_a_withdrawn_request_never_answers_a_later_one_under_its_id(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "2000"})
+        h = self.harness
+        log = h.root / "codex.log"
+        withdraw = h.root / "withdraw"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_WITHDRAW_FILE": str(withdraw),
+        }
+        session = h.create("codex", "ask-first", extra, approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        stale = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.wait_answer_sending(session, "r1")
+        # Codex withdraws r1 while its answer waits to be written, ends the
+        # turn, and asks again under the same request ID in the next one.
+        withdraw.touch()
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "ask-second"})
+        self.assertIn("result", sent, sent)
+        blocked = h.wait_state(session, "blocked")
+        self.assertEqual([listed["id"] for listed in blocked["requests"]], ["r2"], blocked)
+        refused = h.rpc("session.send", {"session": session, "request_id": "third", "prompt": "third"})
+        error = refused.get("error", {})
+        self.assertEqual((error.get("code"), error.get("request_ids")), ("SESSION_BLOCKED", ["r2"]), refused)
+        self.assertIn(" r2 ", error.get("action", ""), refused)
+
+        answered = h.receive(stale)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r2"]),
+            state,
+        )
+        decisions = [line for line in log.read_text().splitlines() if '"result":{"decision"' in line]
+        self.assertEqual(decisions, [], "the answer to r1 reached Codex as the answer to r2")
+
+        allow = {"session": session, "request": "r2", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        replayed = h.rpc("session.answer", allow)
+        self.assertTrue(replayed.get("result", {}).get("replayed"), replayed)
+
+    def test_a_cancel_never_answers_a_permission_the_replaced_process_asked(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "2000"})
+        h = self.harness
+        log = h.root / "acp.log"
+        extra = {"DLGT_FAKE_ACP_LOG": str(log)}
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "ask-first", extra, harness_spec=agent)["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        stale = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.wait_answer_sending(session, "r1")
+        restarted = h.rpc(
+            "session.restart",
+            {"session": session, "environment": h.provider_env(extra), "startup_timeout_ms": 2_000},
+        )
+        self.assertIn("result", restarted, restarted)
+        # The replacement numbers its permissions afresh: r2 is its perm-1.
+        sent = h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "ask-second"})
+        self.assertIn("result", sent, sent)
+        blocked = h.wait_state(session, "blocked")
+        self.assertEqual([listed["id"] for listed in blocked["requests"]], ["r2"], blocked)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertIn("result", canceled, canceled)
+        h.wait_state(session, "idle")
+        answered = h.receive(stale)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        askers = list(dict.fromkeys(entry["pid"] for entry in entries if "asked" in entry))
+        self.assertEqual(len(askers), 2, entries)
+        replacement = [
+            (entry["replied"], entry["result"])
+            for entry in entries
+            if entry["pid"] == askers[1] and "replied" in entry
+        ]
+        self.assertEqual(replacement, [("perm-1", {"outcome": {"outcome": "cancelled"}})], entries)
+        selected = [entry for entry in entries if "selected" in json.dumps(entry.get("result"))]
+        self.assertEqual(selected, [], "the answer to r1 reached a process after its restart")
 
     def test_cancel_returns_the_captured_execution_after_a_new_turn_starts(self) -> None:
         h = self.harness

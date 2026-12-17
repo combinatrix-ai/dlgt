@@ -138,7 +138,7 @@ impl Daemon {
         session: &SessionRecord,
         error: &mut crate::protocol::RpcError,
     ) {
-        let pending = self.hub.with(|state| state.pending_requests(key));
+        let pending = self.hub.with(|state| state.open_requests(key));
         let Some(first) = pending.first() else { return };
         let answer = answer_action(first);
         error.action = Some(format!("dlgt answer {} {} {answer}", session.id, first.id));
