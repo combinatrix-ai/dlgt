@@ -254,7 +254,6 @@ struct SessionSlot {
     /// Diagnostics retained when the Session failed before it became ready.
     launch_failure: Option<Value>,
     /// The `State::version` of this Session's latest observable change.
-    #[allow(dead_code, reason = "a per-Session change wait reads it")]
     changed_at: u64,
     /// The provider process of the generation that owns this Session, from
     /// the start of its launch until it exits.
@@ -346,6 +345,12 @@ impl State {
         if let Some(slot) = self.slot_mut(key) {
             slot.changed_at = version;
         }
+    }
+
+    /// The `version` of the latest observable change to the Session `key`
+    /// names, or `None` once that Session is gone.
+    pub fn changed_at(&self, key: SessionKey) -> Option<u64> {
+        self.slot(key).map(|slot| slot.changed_at)
     }
 
     /// Add a `starting` Session, and lease its first generation to the
@@ -500,11 +505,6 @@ impl State {
     #[cfg(test)]
     pub fn version(&self) -> u64 {
         self.version
-    }
-
-    #[cfg(test)]
-    pub fn changed_at(&self, key: SessionKey) -> Option<u64> {
-        self.slot(key).map(|slot| slot.changed_at)
     }
 
     /// Apply one lifecycle event of the generation `lease` names and carry

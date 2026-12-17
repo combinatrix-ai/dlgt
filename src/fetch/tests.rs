@@ -1,17 +1,39 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{
     BucketSource, Cut, FETCH_DEFAULT_MAX_BYTES, FETCH_EVENT_PAGE, FETCH_HARD_MAX_BYTES,
-    FETCH_MESSAGE_PAGE, FetchOptions, take_session_cut,
+    FETCH_MESSAGE_PAGE, FetchOptions, fetch, take_session_cut,
 };
 use crate::fetch::render::{cli_wrapper_overhead, retention_gap, validate_continuation};
+use crate::messages::MessageBody;
 use crate::ops::public_session;
 use crate::protocol::{ApprovalsMode, SessionState};
 use crate::server::rpc::{SESSION_METADATA_LIMITS, classify_error, validate_session_metadata};
-use crate::state::{FrozenResult, NewSession, SessionKey, State};
+use crate::state::{ExecLease, FrozenResult, Hub, NewSession, SessionKey, State};
+
+type OnRender = Box<dyn FnMut(usize)>;
+
+thread_local! {
+    /// Renders the fetch on this thread started.
+    static RENDERS: Cell<usize> = const { Cell::new(0) };
+    /// Runs as each of them starts, with the count so far.
+    static ON_RENDER: RefCell<Option<OnRender>> = const { RefCell::new(None) };
+}
+
+/// Note that the fetch on this thread starts a render.
+pub(super) fn rendering() {
+    let renders = RENDERS.get() + 1;
+    RENDERS.set(renders);
+    ON_RENDER.with_borrow_mut(|on_render| {
+        if let Some(on_render) = on_render {
+            on_render(renders);
+        }
+    });
+}
 
 /// A Session key for fixtures the renderer never looks up.
 fn fixture_key() -> SessionKey {
@@ -1083,4 +1105,215 @@ fn a_cut_shares_retained_results_with_the_session() {
             .unwrap_or_else(|| panic!("the cut has no result"));
         assert!(Arc::ptr_eq(&stored, shared));
     }
+}
+
+fn add_session(state: &mut State, id: &str, alias: &str) -> SessionKey {
+    state
+        .insert_session(&NewSession {
+            id,
+            alias,
+            title: alias,
+            agent: "claude",
+            cwd: "/tmp",
+            model: None,
+            effort: None,
+            harness_options: &[],
+            approvals: ApprovalsMode::Auto,
+        })
+        .unwrap_or_else(|error| panic!("failed to insert {id}: {error}"))
+        .key()
+}
+
+/// Idle Sessions `claude:a`, which the long polls below watch, and
+/// `claude:b`.
+fn two_sessions() -> (State, SessionKey, SessionKey) {
+    let mut state = State::default();
+    let a = add_session(&mut state, "claude:a", "@a");
+    let b = add_session(&mut state, "claude:b", "@b");
+    for key in [a, b] {
+        assert!(state.set_session_running(key));
+        assert!(state.set_session_state(key, SessionState::Idle));
+    }
+    (state, a, b)
+}
+
+fn submit(state: &mut State, key: SessionKey, turn_id: &str) -> ExecLease {
+    state
+        .insert_turn(turn_id, key)
+        .unwrap_or_else(|error| panic!("failed to submit {turn_id}: {error}"))
+}
+
+fn complete(hub: &Hub, execution: ExecLease) {
+    let completed = hub.with(|state| {
+        state.complete_turn_if_matching(execution, None, Some("done".to_owned()), false)
+    });
+    assert!(completed.unwrap_or_else(|error| panic!("failed to complete: {error}")));
+}
+
+/// The position a fetch of `claude:a` leaves its caller at now.
+fn position_of_a(hub: &Hub) -> Value {
+    let baseline = fetch(hub, &json!({"session": "claude:a"}))
+        .unwrap_or_else(|error| panic!("failed to fetch: {error}"));
+    baseline["cursor"].clone()
+}
+
+/// Long-poll `claude:a` from `cursor` on a thread of its own, calling
+/// `on_render` with the count so far as each render starts. The response
+/// arrives with the number of renders it took.
+fn wait_on_a(
+    hub: &Arc<Hub>,
+    cursor: &Value,
+    wait: Duration,
+    on_render: impl FnMut(usize) + Send + 'static,
+) -> mpsc::Receiver<(Value, usize)> {
+    let params = json!({
+        "session": "claude:a",
+        "cursor": cursor,
+        "wait_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+    });
+    let (sent, response) = mpsc::channel();
+    let hub = Arc::clone(hub);
+    std::thread::spawn(move || {
+        ON_RENDER.set(Some(Box::new(on_render)));
+        let value = fetch(&hub, &params).unwrap_or_else(|error| panic!("failed to fetch: {error}"));
+        let _ = sent.send((value, RENDERS.get()));
+    });
+    response
+}
+
+/// The response a long poll sends within `within`, which is far shorter
+/// than its wait whenever a change must end it.
+fn response(waiting: &mpsc::Receiver<(Value, usize)>, within: Duration) -> (Value, usize) {
+    waiting
+        .recv_timeout(within)
+        .unwrap_or_else(|error| panic!("the long poll did not respond: {error}"))
+}
+
+const LONG_WAIT: Duration = Duration::from_mins(1);
+const PROMPTLY: Duration = Duration::from_secs(5);
+
+#[test]
+fn a_long_poll_wakes_as_soon_as_its_result_commits() {
+    let (mut state, a, _) = two_sessions();
+    let execution = submit(&mut state, a, "turn_1");
+    let hub = Arc::new(Hub::new(state));
+    let waiting = wait_on_a(&hub, &position_of_a(&hub), LONG_WAIT, |_| {});
+    // A poll on a timer never sleeps on the Hub, and fails here.
+    hub.await_sleeper();
+    complete(&hub, execution);
+
+    let (value, renders) = response(&waiting, PROMPTLY);
+    assert_eq!(value["reason"], "result");
+    assert_eq!(
+        renders, 2,
+        "one render before the wait, one after the result"
+    );
+}
+
+#[test]
+fn an_idle_long_poll_renders_once_whatever_other_sessions_do() {
+    let (state, _, b) = two_sessions();
+    let hub = Arc::new(Hub::new(state));
+    let wait = Duration::from_secs(1);
+    let began = Instant::now();
+    let waiting = wait_on_a(&hub, &position_of_a(&hub), wait, |_| {});
+    hub.await_sleeper();
+    // Session B runs a whole turn while A's long poll waits.
+    let execution = hub.with(|state| submit(state, b, "turn_b"));
+    hub.with(|state| state.append_message(b, MessageBody::assistant("working on it")));
+    complete(&hub, execution);
+    assert!(began.elapsed() < wait, "B's turn ended after A's wait did");
+
+    let (value, renders) = response(&waiting, wait + PROMPTLY);
+    assert_eq!(value["reason"], "timeout");
+    assert_eq!(renders, 1, "only changes to A may render A again");
+}
+
+#[test]
+fn a_change_during_the_first_render_wakes_the_long_poll_at_once() {
+    let (mut state, a, _) = two_sessions();
+    let execution = submit(&mut state, a, "turn_1");
+    let hub = Arc::new(Hub::new(state));
+    let racing = Arc::clone(&hub);
+    let waiting = wait_on_a(&hub, &position_of_a(&hub), LONG_WAIT, move |renders| {
+        if renders == 1 {
+            assert!(racing.is_free(), "the fetch renders under the lock");
+            complete(&racing, execution);
+        }
+    });
+
+    let (value, renders) = response(&waiting, PROMPTLY);
+    assert_eq!(value["reason"], "result");
+    assert_eq!(renders, 2);
+}
+
+#[test]
+fn eviction_of_another_sessions_events_wakes_a_long_poll_with_a_gap() {
+    let mut state = State::default();
+    // Neither Session has an event of its own for retention to evict.
+    add_session(&mut state, "claude:a", "@a");
+    let b = add_session(&mut state, "claude:b", "@b");
+    let hub = Arc::new(Hub::new(state));
+    let cursor = position_of_a(&hub);
+    let published = hub.with(|state| state.latest_event_seq());
+    let waiting = wait_on_a(&hub, &cursor, LONG_WAIT, |_| {});
+    hub.await_sleeper();
+    hub.with(|state| {
+        while state.evicted_event_seq() <= published {
+            state.record_event(Some(b), None, "provider.stderr");
+        }
+    });
+
+    let (value, _) = response(&waiting, PROMPTLY);
+    assert_eq!(value["reason"], "gap");
+    assert_eq!(value["gaps"][0]["component"], "events");
+}
+
+#[test]
+fn a_baseline_long_poll_sleeps_through_eviction_that_came_before_it() {
+    let (mut state, _, b) = two_sessions();
+    while state.evicted_event_seq() == 0 {
+        state.record_event(Some(b), None, "provider.stderr");
+    }
+    let hub = Arc::new(Hub::new(state));
+    let wait = Duration::from_millis(300);
+    let waiting = wait_on_a(&hub, &Value::Null, wait, |_| {});
+
+    let (value, renders) = response(&waiting, wait + PROMPTLY);
+    assert_eq!(value["reason"], "snapshot");
+    assert_eq!(renders, 1, "eviction the baseline already saw woke it");
+}
+
+#[test]
+fn a_long_poll_on_a_busy_session_reports_its_ages_as_of_the_response() {
+    let (mut state, a, _) = two_sessions();
+    submit(&mut state, a, "turn_1");
+    let hub = Arc::new(Hub::new(state));
+    let wait = Duration::from_millis(300);
+    let waiting = wait_on_a(&hub, &position_of_a(&hub), wait, |_| {});
+
+    let (value, renders) = response(&waiting, wait + PROMPTLY);
+    assert_eq!(value["reason"], "timeout");
+    let busy_for_ms = value["sessions"][0]["session"]["busy_for_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no busy_for_ms in {value}"));
+    assert!(
+        busy_for_ms >= 250,
+        "busy_for_ms {busy_for_ms} is the age the wait began with"
+    );
+    assert_eq!(
+        renders, 2,
+        "one render before the wait, one at its deadline"
+    );
+}
+
+#[test]
+fn a_long_poll_returns_once_the_daemon_shuts_down() {
+    let (state, _, _) = two_sessions();
+    let hub = Arc::new(Hub::new(state));
+    let waiting = wait_on_a(&hub, &position_of_a(&hub), LONG_WAIT, |_| {});
+    hub.await_sleeper();
+    hub.with(State::begin_shutdown);
+
+    response(&waiting, PROMPTLY);
 }

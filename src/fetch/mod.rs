@@ -25,7 +25,6 @@ const FETCH_MESSAGE_PAGE: usize = 64;
 const FETCH_MESSAGE_MAX: usize = 512;
 /// A long poll is bounded only to catch typos and leaked waiters.
 const FETCH_MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
-const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Daemon {
     pub(crate) fn fetch(&self, params: &Value) -> Result<Value> {
@@ -42,13 +41,19 @@ fn fetch(hub: &Hub, params: &Value) -> Result<Value> {
     let deadline = Instant::now() + options.wait;
     let mut bound: Option<i64> = None;
     loop {
-        let cut = fetch_session_cut(hub, &options, &mut bound)?;
+        let (cut, basis) = fetch_session_cut(hub, &options, &mut bound)?;
+        #[cfg(test)]
+        tests::rendering();
         let rendered = cut.render(&options)?;
-        if rendered.settled || Instant::now() >= deadline || hub.with(|state| state.shutting_down())
-        {
+        if rendered.settled || basis.shutting_down || Instant::now() >= deadline {
             return publish(hub, &options, rendered);
         }
-        std::thread::sleep(FETCH_POLL_INTERVAL);
+        let outdated = hub.wait_until(deadline, |state| basis.outdated(state).then_some(()));
+        // Nothing the cut read changed, so the response already rendered is
+        // still current, unless it reports ages the clock alone advances.
+        if outdated.is_none() && !basis.clocked {
+            return publish(hub, &options, rendered);
+        }
     }
 }
 
@@ -163,8 +168,16 @@ fn fetch_options(hub: &Hub, params: &Value) -> Result<FetchOptions> {
     })
 }
 
-fn fetch_session_cut(hub: &Hub, options: &FetchOptions, bound: &mut Option<i64>) -> Result<Cut> {
-    let (mut cut, messages) = hub.with(|state| take_session_cut(state, options, bound))?;
+fn fetch_session_cut(
+    hub: &Hub,
+    options: &FetchOptions,
+    bound: &mut Option<i64>,
+) -> Result<(Cut, Basis)> {
+    let (mut cut, messages, basis) = hub.with(|state| -> Result<_> {
+        let (cut, messages) = take_session_cut(state, options, bound)?;
+        let basis = Basis::of(state, options, &cut);
+        Ok((cut, messages, basis))
+    })?;
     // Message bodies serialize outside the critical section.
     if let Some(source) = cut.sources.first_mut() {
         source.messages = messages
@@ -173,7 +186,7 @@ fn fetch_session_cut(hub: &Hub, options: &FetchOptions, bound: &mut Option<i64>)
             .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
             .collect();
     }
-    Ok(cut)
+    Ok((cut, basis))
 }
 
 /// Everything one fetch observes, taken in one critical section. Message
@@ -340,6 +353,44 @@ struct Cut {
     /// Scope-wide gaps. Per-Session gaps live on the bucket.
     scope_gaps: Vec<Value>,
     sources: Vec<BucketSource>,
+}
+
+/// What a cut read that can change after it, noted in the critical section
+/// that took the cut, so a long poll sleeps until the cut is out of date.
+struct Basis {
+    scope: SessionKey,
+    /// The Session's latest change the cut saw. A resume that forwards the
+    /// scope moves it too.
+    changed_at: Option<u64>,
+    /// Event retention evicting past this, for any Session, outdates the
+    /// cut: a positioned cut then has a gap to report, and a baseline would
+    /// publish a position retention already passed.
+    event_floor: i64,
+    shutting_down: bool,
+    /// The cut reports a busy Session's ages, which grow with the clock alone.
+    clocked: bool,
+}
+
+impl Basis {
+    fn of(state: &State, options: &FetchOptions, cut: &Cut) -> Self {
+        Self {
+            scope: options.scope,
+            changed_at: state.changed_at(options.scope),
+            event_floor: if cut.baseline {
+                cut.full_event_watermark
+            } else {
+                options.event_position()
+            },
+            shutting_down: state.shutting_down(),
+            clocked: cut.state == Some(SessionState::Busy),
+        }
+    }
+
+    fn outdated(&self, state: &State) -> bool {
+        state.shutting_down()
+            || state.changed_at(self.scope) != self.changed_at
+            || state.evicted_event_seq() > self.event_floor
+    }
 }
 
 /// Everything one Session could contribute. The builder decides what actually
