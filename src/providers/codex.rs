@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 use crate::provider::codex_program;
@@ -55,6 +55,14 @@ struct PendingRequest {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, PendingRequest>>>;
+
+/// The reply dlgt awaits to a request it rendered for the app-server.
+pub(crate) struct AwaitedReply {
+    id: u64,
+    method: &'static str,
+    timeout: Duration,
+    reply: Receiver<Result<Value, String>>,
+}
 
 #[derive(Debug)]
 enum WriteCommand {
@@ -295,15 +303,41 @@ impl CodexConnection {
 
     /// Add input to the turn that is already running.
     pub fn steer_turn(&self, thread_id: &str, turn_id: &str, text: &str) -> Result<()> {
-        self.request(
-            "turn/steer",
-            json!({
-                "threadId": thread_id,
-                "expectedTurnId": turn_id,
-                "input": [text_input(text)],
-            }),
-        )?;
+        self.request("turn/steer", steer_params(thread_id, turn_id, text))?;
         Ok(())
+    }
+
+    /// Render `turn/steer`, which adds `text` to the running turn `turn_id`,
+    /// for a caller that hands its line to the writer itself, behind a gate.
+    pub(crate) fn render_steer(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+    ) -> Result<(Vec<u8>, AwaitedReply)> {
+        self.render(
+            "turn/steer",
+            steer_params(thread_id, turn_id, text),
+            REQUEST_TIMEOUT,
+            None,
+        )
+    }
+
+    /// Wait for `awaited`, the reply to a request whose line went to the
+    /// writer, which `written` reports on: nothing when the writer withheld
+    /// the line.
+    pub(crate) fn reply(
+        &self,
+        awaited: AwaitedReply,
+        written: &Receiver<Result<Written, String>>,
+    ) -> Result<Option<Value>> {
+        await_reply(&self.pending, awaited, written)
+    }
+
+    /// Stop awaiting the reply to a request whose line never went to the
+    /// writer.
+    pub(crate) fn forget(&self, awaited: &AwaitedReply) {
+        forget_reply(&self.pending, awaited.id);
     }
 
     pub fn set_thread_name(&self, thread_id: &str, name: &str) -> Result<()> {
@@ -490,33 +524,48 @@ impl CodexConnection {
         timeout: Duration,
         on_result: Option<OnResult>,
     ) -> Result<Value> {
+        let (line, awaited) = self.render(method, params, timeout, on_result)?;
+        let (sender, written) = mpsc::channel();
+        let queued = self.writer.send(WriteCommand::Message {
+            line,
+            gate: None,
+            written: Some(sender),
+        });
+        if queued.is_err() {
+            self.forget(&awaited);
+            bail!("Codex app-server writer closed");
+        }
+        self.reply(awaited, &written)?
+            .with_context(|| format!("Codex {method} was withheld"))
+    }
+
+    /// Render a request for the app-server, and await its reply from now
+    /// on, so the reply finds its waiter however soon it comes.
+    fn render(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+        on_result: Option<OnResult>,
+    ) -> Result<(Vec<u8>, AwaitedReply)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let line = serialize_message(&Value::Object(Map::from_iter([
+            ("id".to_owned(), json!(id)),
+            ("method".to_owned(), json!(method)),
+            ("params".to_owned(), params),
+        ])))?;
         let (reply, receiver) = mpsc::channel();
         self.pending
             .lock()
             .map_err(|_| anyhow!("Codex request lock poisoned"))?
             .insert(id, PendingRequest { reply, on_result });
-        let message = Value::Object(Map::from_iter([
-            ("id".to_owned(), json!(id)),
-            ("method".to_owned(), json!(method)),
-            ("params".to_owned(), params),
-        ]));
-        if let Err(error) = write_message(&self.writer, &message) {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
-            }
-            return Err(error);
-        }
-        let response = receiver.recv_timeout(timeout);
-        if response.is_err()
-            && let Ok(mut pending) = self.pending.lock()
-        {
-            // A reply that never came must not keep its slot forever.
-            pending.remove(&id);
-        }
-        response
-            .with_context(|| format!("timed out waiting for Codex {method}"))?
-            .map_err(|message| anyhow!("Codex {method} failed: {message}"))
+        let awaited = AwaitedReply {
+            id,
+            method,
+            timeout,
+            reply: receiver,
+        };
+        Ok((line, awaited))
     }
 
     fn notify(&self, method: &'static str, params: Value) -> Result<()> {
@@ -538,6 +587,51 @@ impl Drop for CodexConnection {
 
 fn text_input(text: &str) -> Value {
     json!({"type": "text", "text": text, "text_elements": []})
+}
+
+fn steer_params(thread_id: &str, turn_id: &str, text: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "expectedTurnId": turn_id,
+        "input": [text_input(text)],
+    })
+}
+
+/// Wait for `awaited`, the reply to a request whose line `written` reports
+/// on: nothing when the writer withheld the line. A reply that cannot come
+/// any more, or did not come in time, stops being awaited.
+fn await_reply(
+    pending: &Pending,
+    awaited: AwaitedReply,
+    written: &Receiver<Result<Written, String>>,
+) -> Result<Option<Value>> {
+    let AwaitedReply {
+        id,
+        method,
+        timeout,
+        reply,
+    } = awaited;
+    let outcome = match written.recv_timeout(WRITE_TIMEOUT) {
+        Ok(Ok(Written::Sent)) => match reply.recv_timeout(timeout) {
+            Ok(result) => {
+                return result
+                    .map(Some)
+                    .map_err(|message| anyhow!("Codex {method} failed: {message}"));
+            }
+            Err(_) => Err(anyhow!("timed out waiting for Codex {method}")),
+        },
+        Ok(Ok(Written::Withheld)) => Ok(None),
+        Ok(Err(message)) => Err(anyhow!(message)),
+        Err(_) => Err(anyhow!("timed out writing to the Codex app-server")),
+    };
+    forget_reply(pending, id);
+    outcome
+}
+
+fn forget_reply(pending: &Pending, id: u64) {
+    if let Ok(mut pending) = pending.lock() {
+        pending.remove(&id);
+    }
 }
 
 fn serialize_message(message: &Value) -> Result<Vec<u8>> {
@@ -848,16 +942,17 @@ fn transport_closed(message: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use serde_json::json;
 
     use super::{
-        NotificationHandler, WriteCommand, dispatch_notification, is_rollout_not_ready,
-        terminal_reconciliation_ready, terminal_turn, thread_name_set_params, transport_closed,
-        writer_loop,
+        AwaitedReply, NotificationHandler, Pending, PendingRequest, WriteCommand, await_reply,
+        dispatch_notification, is_rollout_not_ready, terminal_reconciliation_ready, terminal_turn,
+        thread_name_set_params, transport_closed, writer_loop,
     };
     use crate::providers::Written;
     use crate::requests::DeliveryGate;
@@ -918,6 +1013,66 @@ mod tests {
 
         assert_eq!(large.recv(), Ok(Ok(Written::Sent)));
         assert_eq!(answer.recv(), Ok(Ok(Written::Withheld)));
+        drop(writer);
+        assert!(thread.join().is_ok());
+        assert_eq!(
+            taken.lock().map(|taken| taken.clone()).ok(),
+            Some(b"large\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_steer_withdrawn_while_it_waits_behind_a_stalled_write_is_neither_written_nor_awaited() {
+        let (release, released) = std::sync::mpsc::channel();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let stdin = Stalled {
+            release: released,
+            taken: Arc::clone(&taken),
+        };
+        let (writer, commands) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            writer_loop(stdin, commands, &AtomicBool::new(false), u32::MAX);
+        });
+        let large = WriteCommand::Message {
+            line: b"large\n".to_vec(),
+            gate: None,
+            written: None,
+        };
+        assert!(writer.send(large).is_ok());
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (reply, awaited) = std::sync::mpsc::channel();
+        if let Ok(mut pending) = pending.lock() {
+            pending.insert(
+                7,
+                PendingRequest {
+                    reply,
+                    on_result: None,
+                },
+            );
+        }
+        let steer = AwaitedReply {
+            id: 7,
+            method: "turn/steer",
+            timeout: Duration::from_secs(2),
+            reply: awaited,
+        };
+        let gate = DeliveryGate::open();
+        let (sent, written) = std::sync::mpsc::channel();
+        let line = WriteCommand::Message {
+            line: b"steer\n".to_vec(),
+            gate: Some(gate.clone()),
+            written: Some(sent),
+        };
+        assert!(writer.send(line).is_ok());
+
+        gate.close();
+        drop(release);
+
+        assert!(
+            matches!(await_reply(&pending, steer, &written), Ok(None)),
+            "a withheld steer gets no reply to wait for"
+        );
+        assert_eq!(pending.lock().map(|pending| pending.len()).ok(), Some(0));
         drop(writer);
         assert!(thread.join().is_ok());
         assert_eq!(

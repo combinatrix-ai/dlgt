@@ -286,8 +286,12 @@ impl Daemon {
 
     /// Steer the Codex turn a denied approval belongs to with the denial's
     /// reason, which the approval's reply cannot carry, while the Request
-    /// still waits for that answer. Returns whether the reason went out, or
-    /// nothing for an answer without such a reason.
+    /// still waits for that answer. The steer is rendered outside the Hub
+    /// and handed to the writer, behind the answer's gate, in the critical
+    /// section that finds the Request still waiting: a withdrawal either
+    /// comes first and stops the steer, or has the writer withhold it.
+    /// Returns whether the reason went out, or nothing for an answer without
+    /// such a reason.
     fn steer_denial_reason(
         &self,
         runtime: &LiveRuntime,
@@ -330,12 +334,38 @@ impl Daemon {
         let Some(provider_turn_id) = provider_turn_id else {
             return Err(no_longer_waits(record));
         };
-        Ok(Some(match provider_turn_id {
-            Some(turn_id) => control
-                .steer_turn(thread_id, &turn_id, message)
-                .map_err(|error| sanitize_message(&error.to_string())),
-            None => Err("Codex has not acknowledged the active turn".to_owned()),
-        }))
+        let Some(turn_id) = provider_turn_id else {
+            return Ok(Some(Err(
+                "Codex has not acknowledged the active turn".to_owned()
+            )));
+        };
+        let (line, steer) = match control.render_steer(thread_id, &turn_id, message) {
+            Ok(rendered) => rendered,
+            Err(error) => return Ok(Some(Err(sanitize_message(&error.to_string())))),
+        };
+        let handed = self.hub.with(|state| {
+            state
+                .answer_deliverable(runtime.lease, &record.id, attempt_id)
+                .map(|gate| control.hand(line, gate))
+        });
+        let written = match handed {
+            Some(Ok(written)) => written,
+            Some(Err(error)) => {
+                control.forget(&steer);
+                return Ok(Some(Err(error)));
+            }
+            None => {
+                control.forget(&steer);
+                return Err(no_longer_waits(record));
+            }
+        };
+        match control.reply(steer, &written) {
+            Ok(Some(_)) => Ok(Some(Ok(()))),
+            // The Request stopped waiting while the steer waited in the
+            // writer's queue: not a byte of it went out.
+            Ok(None) => Err(no_longer_waits(record)),
+            Err(error) => Ok(Some(Err(sanitize_message(&error.to_string())))),
+        }
     }
 
     fn handle_answer_delivery_failure(

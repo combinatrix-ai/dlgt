@@ -485,7 +485,11 @@ class RecheckRegressions(unittest.TestCase):
         replayed = h.rpc("session.answer", allow)
         self.assertTrue(replayed.get("result", {}).get("replayed"), replayed)
 
-    def test_an_answer_withdrawn_while_queued_never_answers_a_request_asked_again_under_its_id(self) -> None:
+    def answer_withdrawn_while_queued(self, answer: dict) -> tuple[str, list[str]]:
+        """Give r2 `answer` while Codex reads nothing of the large answer to
+        the form r1 before it; Codex then withdraws r2 and asks again under
+        its request ID as r3 before it reads on. Returns the Session and the
+        lines Codex read before r3 was answered."""
         h = self.harness
         log = h.root / "codex.log"
         withdraw = h.root / "withdraw"
@@ -498,17 +502,13 @@ class RecheckRegressions(unittest.TestCase):
         }
         session = h.create("codex", "queue", extra, approvals="ask")["result"]["session"]["id"]
         self.wait_listed(session, "r2")
-        # Codex reads nothing while the large answer to the form r1 is
-        # written, so the answer to the approval r2 waits behind it.
         form = {"session": session, "request": "r1", "decision": "json", "json": {"name": "A" * 1_000_000}}
         large = h.pending("session.answer", form)
         self.wait_answer_sending(session, "r1")
         time.sleep(0.1)
-        queued = h.pending("session.answer", {"session": session, "request": "r2", "decision": "allow"})
+        queued = h.pending("session.answer", dict(answer, session=session, request="r2"))
         self.wait_answer_sending(session, "r2")
-        time.sleep(0.1)
-        # Codex withdraws r2 and asks again under its request ID before it
-        # reads on.
+        time.sleep(0.3)
         withdraw.touch()
         self.wait_listed(session, "r3")
         resume.touch()
@@ -522,11 +522,21 @@ class RecheckRegressions(unittest.TestCase):
             ("blocked", ["r3"]),
             state,
         )
+        read = log.read_text().splitlines()
         allow = {"session": session, "request": "r3", "decision": "allow"}
         self.assertIn("result", h.rpc("session.answer", allow))
         self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
-        decisions = [line for line in log.read_text().splitlines() if '"result":{"decision"' in line]
-        self.assertEqual(len(decisions), 1, "the answer to r2 reached Codex as the answer to r3")
+        return session, read
+
+    def test_an_answer_withdrawn_while_queued_never_answers_a_request_asked_again_under_its_id(self) -> None:
+        _, read = self.answer_withdrawn_while_queued({"decision": "allow"})
+        decisions = [line for line in read if '"result":{"decision"' in line]
+        self.assertEqual(decisions, [], "the answer to r2 reached Codex as the answer to r3")
+
+    def test_a_denial_reason_withdrawn_while_queued_never_steers_the_turn(self) -> None:
+        _, read = self.answer_withdrawn_while_queued({"decision": "deny", "message": "R" * 2_097_152})
+        steers = [line[:120] for line in read if '"method":"turn/steer"' in line]
+        self.assertEqual(steers, [], "the withdrawn denial's reason reached Codex")
 
     def test_a_cancel_never_answers_a_permission_the_replaced_process_asked(self) -> None:
         self.harness.close()
