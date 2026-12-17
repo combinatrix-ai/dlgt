@@ -7,7 +7,7 @@
 //! questions arrive as `can_use_tool` control requests on the same channel.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 use crate::messages::{Decider, Decision, MessageBody, one_line};
 use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::provider::CommandSpec;
+use crate::providers::{Written, write_line};
 use crate::reaper::{Reaper, Registration};
-use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
+use crate::requests::{DeliveryGate, ProviderRequest, RequestDraft, RequestKind};
 use crate::state::{ExecLease, GenLease, SessionKey, State};
 
 const STDERR_TAIL_LIMIT: usize = 4096;
@@ -48,9 +49,12 @@ pub struct ClaudeProcess {
     _reaper_registration: Registration,
 }
 
+/// A line, the gate it waits behind if any, and where to report what
+/// became of it.
 struct WriteCommand {
     line: Vec<u8>,
-    written: Sender<std::result::Result<(), String>>,
+    gate: Option<DeliveryGate>,
+    written: Sender<std::result::Result<Written, String>>,
 }
 
 impl ClaudeProcess {
@@ -97,9 +101,7 @@ impl ClaudeProcess {
             .name("dlgt-claude-stdin".to_owned())
             .spawn(move || {
                 for command in write_rx {
-                    let result = stdin
-                        .write_all(&command.line)
-                        .and_then(|()| stdin.flush())
+                    let result = write_line(&mut stdin, &command.line, command.gate.as_ref())
                         .map_err(|_| "failed to write to the Claude process".to_owned());
                     let failed = result.is_err();
                     let _ = command.written.send(result);
@@ -238,9 +240,13 @@ impl ClaudeProcess {
         }))?;
         line.push(b'\n');
         let (written, result) = mpsc::channel();
-        self.enqueue(WriteCommand { line, written })?;
+        self.enqueue(WriteCommand {
+            line,
+            gate: None,
+            written,
+        })?;
         match result.recv_timeout(window) {
-            Ok(Ok(())) => Ok(true),
+            Ok(Ok(_)) => Ok(true),
             Ok(Err(message)) => Err(anyhow!(message)),
             Err(_) => {
                 let process = Arc::downgrade(self);
@@ -248,7 +254,7 @@ impl ClaudeProcess {
                 std::thread::Builder::new()
                     .name("dlgt-claude-write-watch".to_owned())
                     .spawn(move || {
-                        if !matches!(result.recv_timeout(remaining), Ok(Ok(())))
+                        if !matches!(result.recv_timeout(remaining), Ok(Ok(_)))
                             && let Some(process) = process.upgrade()
                         {
                             process.force_stop();
@@ -317,15 +323,22 @@ impl ClaudeProcess {
     }
 
     /// Queue `line` for stdin without waiting for its write, which the
-    /// returned receiver reports. Refused, with nothing queued, while the
-    /// writer is full or closed; stopping the process is left to the caller,
-    /// since this runs inside the Hub.
+    /// returned receiver reports; the writer withholds it if `gate` closed
+    /// before it got to it. Refused, with nothing queued, while the writer
+    /// is full or closed; stopping the process is left to the caller, since
+    /// this runs inside the Hub.
     pub(crate) fn hand(
         &self,
         line: Vec<u8>,
-    ) -> std::result::Result<Receiver<std::result::Result<(), String>>, String> {
+        gate: DeliveryGate,
+    ) -> std::result::Result<Receiver<std::result::Result<Written, String>>, String> {
         let (written, result) = mpsc::channel();
-        match self.writer.try_send(WriteCommand { line, written }) {
+        let command = WriteCommand {
+            line,
+            gate: Some(gate),
+            written,
+        };
+        match self.writer.try_send(command) {
             Ok(()) => Ok(result),
             Err(TrySendError::Full(_)) => Err("Claude stdin writer queue is full".to_owned()),
             Err(TrySendError::Disconnected(_)) => Err("Claude process stdin is closed".to_owned()),
@@ -340,9 +353,13 @@ impl ClaudeProcess {
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         let (written, result) = mpsc::channel();
-        self.enqueue(WriteCommand { line, written })?;
+        self.enqueue(WriteCommand {
+            line,
+            gate: None,
+            written,
+        })?;
         match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(message)) => Err(anyhow!(message)),
             Err(_) => {
                 self.force_stop();
@@ -355,7 +372,11 @@ impl ClaudeProcess {
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         let (written, _result) = mpsc::channel();
-        self.enqueue(WriteCommand { line, written })
+        self.enqueue(WriteCommand {
+            line,
+            gate: None,
+            written,
+        })
     }
 
     fn enqueue(&self, command: WriteCommand) -> Result<()> {

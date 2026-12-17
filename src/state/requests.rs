@@ -4,8 +4,8 @@ use super::{ExecLease, GenLease, SessionKey, State, now_ms};
 use crate::lifecycle::{Event, Execution};
 use crate::protocol::SessionState;
 use crate::requests::{
-    Answer, AnswerClaim, ClosedRequest, Outcome, ProviderRequest, RequestDraft, RequestRecord,
-    Resolution,
+    Answer, AnswerClaim, ClosedRequest, DeliveryGate, Outcome, ProviderRequest, RequestDraft,
+    RequestRecord, Resolution,
 };
 
 impl State {
@@ -53,22 +53,32 @@ impl State {
             .collect()
     }
 
-    /// Whether answer attempt `attempt_id` of `request_id` may still be
-    /// handed to the process of the generation `runtime` names: the
-    /// Request is still answerable, and that generation's active execution,
-    /// which the Request blocks, still runs. Checked in the same critical
-    /// section that hands the answer over, so a withdrawal or a new
+    /// The gate of answer attempt `attempt_id` of `request_id`, while that
+    /// answer may still be handed to the process of the generation `runtime`
+    /// names: the Request is still answerable, and that generation's active
+    /// execution, which the Request blocks, still runs. Checked in the same
+    /// critical section that hands the answer over, so a withdrawal or a new
     /// execution either comes first and stops the answer, or finds it
-    /// already handed.
-    pub fn answer_deliverable(&self, runtime: GenLease, request_id: &str, attempt_id: u64) -> bool {
-        let Some(request) = self.request(runtime.key, request_id) else {
-            return false;
-        };
-        request.answerable()
+    /// handed; one that comes while the answer waits in the writer's queue
+    /// closes the gate, and the writer withholds the answer.
+    pub fn answer_deliverable(
+        &self,
+        runtime: GenLease,
+        request_id: &str,
+        attempt_id: u64,
+    ) -> Option<DeliveryGate> {
+        let request = self.request(runtime.key, request_id)?;
+        let deliverable = request.answerable()
             && request.execution().is_some_and(|execution| {
                 execution.gen_lease() == runtime
                     && self.answer_attempt_owns_execution(execution, request_id, attempt_id)
-            })
+            });
+        if !deliverable {
+            return None;
+        }
+        self.requests
+            .get(&self.ids.current(runtime.key))?
+            .answer_gate(request_id, attempt_id)
     }
 
     /// Record that answer attempt `attempt_id` of `request_id` went to the
@@ -298,24 +308,28 @@ impl State {
     /// Close, as canceled, the answerable Request of its own generation the
     /// provider of `lease` withdrew, and report how many it closed. One whose
     /// answer is being delivered is only marked withdrawn and settles with
-    /// that answer; either way it no longer blocks its execution. A replaced
-    /// provider's withdrawal closes nothing: its Requests closed when it lost
-    /// the Session, and the key may name a newer one's.
+    /// that answer; either way it no longer blocks its execution. An answer
+    /// still waiting in the writer's queue is withheld: the provider may ask
+    /// again under the same key, and that answer must not reach the new
+    /// request. A replaced provider's withdrawal closes nothing: its Requests
+    /// closed when it lost the Session, and the key may name a newer one's.
     pub fn cancel_requests(&mut self, lease: GenLease, provider_key: &str) -> usize {
         if !self.is_current(lease) {
             return 0;
         }
         let key = self.ids.current(lease.key);
+        let withdrawn = |record: &RequestRecord| {
+            record.draft.provider_key == provider_key
+                && record
+                    .execution()
+                    .is_some_and(|execution| execution.gen_lease() == lease)
+        };
         let closed = self
             .requests
             .get_mut(&key)
             .map(|table| {
-                table.cancel(|record| {
-                    record.draft.provider_key == provider_key
-                        && record
-                            .execution()
-                            .is_some_and(|execution| execution.gen_lease() == lease)
-                })
+                table.withhold_answers(withdrawn);
+                table.cancel(withdrawn)
             })
             .unwrap_or_default();
         self.settle_closed(key, &closed);

@@ -431,6 +431,15 @@ class RecheckRegressions(unittest.TestCase):
             time.sleep(0.005)
         raise AssertionError(f"the answer to {request} never started")
 
+    def wait_listed(self, session: str, request: str) -> None:
+        h = self.harness
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if any(listed["id"] == request for listed in h.state(session)["requests"]):
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"{request} was never listed")
+
     def test_an_answer_to_a_withdrawn_request_never_answers_a_later_one_under_its_id(self) -> None:
         self.harness.close()
         self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "2000"})
@@ -475,6 +484,49 @@ class RecheckRegressions(unittest.TestCase):
         self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
         replayed = h.rpc("session.answer", allow)
         self.assertTrue(replayed.get("result", {}).get("replayed"), replayed)
+
+    def test_an_answer_withdrawn_while_queued_never_answers_a_request_asked_again_under_its_id(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        withdraw = h.root / "withdraw"
+        resume = h.root / "resume"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+        }
+        session = h.create("codex", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        # Codex reads nothing while the large answer to the form r1 is
+        # written, so the answer to the approval r2 waits behind it.
+        form = {"session": session, "request": "r1", "decision": "json", "json": {"name": "A" * 1_000_000}}
+        large = h.pending("session.answer", form)
+        self.wait_answer_sending(session, "r1")
+        time.sleep(0.1)
+        queued = h.pending("session.answer", {"session": session, "request": "r2", "decision": "allow"})
+        self.wait_answer_sending(session, "r2")
+        time.sleep(0.1)
+        # Codex withdraws r2 and asks again under its request ID before it
+        # reads on.
+        withdraw.touch()
+        self.wait_listed(session, "r3")
+        resume.touch()
+
+        self.assertEqual(h.receive(large).get("result", {}).get("request", {}).get("id"), "r1")
+        answered = h.receive(queued)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r3"]),
+            state,
+        )
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        decisions = [line for line in log.read_text().splitlines() if '"result":{"decision"' in line]
+        self.assertEqual(len(decisions), 1, "the answer to r2 reached Codex as the answer to r3")
 
     def test_a_cancel_never_answers_a_permission_the_replaced_process_asked(self) -> None:
         self.harness.close()

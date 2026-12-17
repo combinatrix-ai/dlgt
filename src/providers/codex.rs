@@ -21,7 +21,9 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value, json};
 
 use crate::provider::codex_program;
+use crate::providers::{Written, write_line};
 use crate::reaper::{Reaper, Registration};
+use crate::requests::DeliveryGate;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 const RESUME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,7 +58,13 @@ type Pending = Arc<Mutex<HashMap<u64, PendingRequest>>>;
 
 #[derive(Debug)]
 enum WriteCommand {
-    Message(Vec<u8>, Option<Sender<Result<(), String>>>),
+    /// A line, the gate it waits behind if any, and where to report what
+    /// became of it.
+    Message {
+        line: Vec<u8>,
+        gate: Option<DeliveryGate>,
+        written: Option<Sender<Result<Written, String>>>,
+    },
     Close,
 }
 
@@ -335,12 +343,21 @@ impl CodexConnection {
     }
 
     /// Queue `line` for the app-server without waiting for its write, which
-    /// the returned receiver reports. Refused, with nothing queued, once the
+    /// the returned receiver reports; the writer withholds it if `gate`
+    /// closed before it got to it. Refused, with nothing queued, once the
     /// writer closed.
-    pub(crate) fn hand(&self, line: Vec<u8>) -> Result<Receiver<Result<(), String>>, String> {
+    pub(crate) fn hand(
+        &self,
+        line: Vec<u8>,
+        gate: DeliveryGate,
+    ) -> Result<Receiver<Result<Written, String>>, String> {
         let (sender, receiver) = mpsc::channel();
         self.writer
-            .send(WriteCommand::Message(line, Some(sender)))
+            .send(WriteCommand::Message {
+                line,
+                gate: Some(gate),
+                written: Some(sender),
+            })
             .map(|()| receiver)
             .map_err(|_| "Codex app-server writer is closed".to_owned())
     }
@@ -531,7 +548,11 @@ fn serialize_message(message: &Value) -> Result<Vec<u8>> {
 
 fn queue_message(writer: &Sender<WriteCommand>, message: &Value) -> Result<()> {
     writer
-        .send(WriteCommand::Message(serialize_message(message)?, None))
+        .send(WriteCommand::Message {
+            line: serialize_message(message)?,
+            gate: None,
+            written: None,
+        })
         .context("Codex app-server writer closed")
 }
 
@@ -539,11 +560,16 @@ fn write_message(writer: &Sender<WriteCommand>, message: &Value) -> Result<()> {
     let line = serialize_message(message)?;
     let (sender, receiver) = mpsc::channel();
     writer
-        .send(WriteCommand::Message(line, Some(sender)))
+        .send(WriteCommand::Message {
+            line,
+            gate: None,
+            written: Some(sender),
+        })
         .context("Codex app-server writer closed")?;
     receiver
         .recv_timeout(WRITE_TIMEOUT)
         .context("timed out writing to the Codex app-server")?
+        .map(|_| ())
         .map_err(|message| anyhow!(message))
 }
 
@@ -561,7 +587,7 @@ fn spawn_writer(
 }
 
 fn writer_loop(
-    mut stdin: ChildStdin,
+    mut stdin: impl Write,
     receiver: Receiver<WriteCommand>,
     closed: &AtomicBool,
     pid: u32,
@@ -569,15 +595,18 @@ fn writer_loop(
     for command in receiver {
         match command {
             WriteCommand::Close => break,
-            WriteCommand::Message(line, acknowledgment) => {
-                let result = stdin
-                    .write_all(&line)
-                    .and_then(|()| stdin.flush())
+            WriteCommand::Message {
+                line,
+                gate,
+                written,
+            } => {
+                let result = write_line(&mut stdin, &line, gate.as_ref())
                     .map_err(|error| format!("Codex app-server connection closed: {error}"));
-                if let Some(acknowledgment) = acknowledgment {
-                    let _ = acknowledgment.send(result.clone());
+                let failed = result.is_err();
+                if let Some(written) = written {
+                    let _ = written.send(result);
                 }
-                if result.is_err() {
+                if failed {
                     closed.store(true, Ordering::Release);
                     if let Ok(pid) = i32::try_from(pid) {
                         // SAFETY: kill has no memory-safety preconditions; the
@@ -820,15 +849,82 @@ fn transport_closed(message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use serde_json::json;
 
     use super::{
-        NotificationHandler, dispatch_notification, is_rollout_not_ready,
+        NotificationHandler, WriteCommand, dispatch_notification, is_rollout_not_ready,
         terminal_reconciliation_ready, terminal_turn, thread_name_set_params, transport_closed,
+        writer_loop,
     };
+    use crate::providers::Written;
+    use crate::requests::DeliveryGate;
+
+    /// An app-server stdin that takes nothing until it is released, then
+    /// keeps what it is given.
+    struct Stalled {
+        release: std::sync::mpsc::Receiver<()>,
+        taken: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for Stalled {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.release.recv();
+            if let Ok(mut taken) = self.taken.lock() {
+                taken.extend_from_slice(bytes);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_answer_withdrawn_while_it_waits_behind_a_stalled_write_is_never_written() {
+        let (release, released) = std::sync::mpsc::channel();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let stdin = Stalled {
+            release: released,
+            taken: Arc::clone(&taken),
+        };
+        let (writer, commands) = std::sync::mpsc::channel();
+        // No process has this ID, so nothing is signaled even if a write
+        // fails.
+        let thread = std::thread::spawn(move || {
+            writer_loop(stdin, commands, &AtomicBool::new(false), u32::MAX);
+        });
+        let message = |line: &[u8], gate: Option<DeliveryGate>| {
+            let (written, outcome) = std::sync::mpsc::channel();
+            let command = WriteCommand::Message {
+                line: line.to_vec(),
+                gate,
+                written: Some(written),
+            };
+            assert!(writer.send(command).is_ok());
+            outcome
+        };
+        let large = message(b"large\n", None);
+        let gate = DeliveryGate::open();
+        let answer = message(b"answer\n", Some(gate.clone()));
+
+        // The Request is withdrawn while its answer waits behind the large
+        // write, before the app-server reads any of it.
+        gate.close();
+        drop(release);
+
+        assert_eq!(large.recv(), Ok(Ok(Written::Sent)));
+        assert_eq!(answer.recv(), Ok(Ok(Written::Withheld)));
+        drop(writer);
+        assert!(thread.join().is_ok());
+        assert_eq!(
+            taken.lock().map(|taken| taken.clone()).ok(),
+            Some(b"large\n".to_vec())
+        );
+    }
 
     #[test]
     fn transport_failures_are_explicit_notifications() {

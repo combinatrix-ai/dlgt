@@ -7,6 +7,7 @@ pub(crate) mod codex_events;
 pub(crate) mod codex_runtime;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -22,6 +23,7 @@ use crate::provider::Agent;
 use crate::providers::acp::AcpConnection;
 use crate::providers::claude::{ClaudeProcess, ClaudeTurns};
 use crate::providers::codex::CodexConnection;
+use crate::requests::DeliveryGate;
 use crate::state::{ExecLease, GenLease, Hub, State};
 
 /// The provider process behind one Session generation and its structured
@@ -142,14 +144,40 @@ const ANSWER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An answer rendered for its provider's wire.
 pub(crate) struct AnswerLine(Vec<u8>);
 
+/// What a provider's writer did with a line it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The whole line went to the provider.
+    Sent,
+    /// The line's gate closed before the writer reached it: not a byte of
+    /// it went to the provider.
+    Withheld,
+}
+
+/// Write `line` to a provider's stdin, unless `gate` closed before the
+/// writer reached it.
+pub(crate) fn write_line(
+    stdin: &mut impl Write,
+    line: &[u8],
+    gate: Option<&DeliveryGate>,
+) -> std::io::Result<Written> {
+    if gate.is_some_and(|gate| !gate.is_open()) {
+        return Ok(Written::Withheld);
+    }
+    stdin.write_all(line)?;
+    stdin.flush()?;
+    Ok(Written::Sent)
+}
+
 /// An answer its provider's writer took. Its bytes belong to the transport
-/// now: the answer may reach the provider whatever happens to the Request.
-pub(crate) struct HandedAnswer(Receiver<Result<(), String>>);
+/// now: the answer reaches the provider unless the Request stops waiting
+/// for it before the writer gets to it.
+pub(crate) struct HandedAnswer(Receiver<Result<Written, String>>);
 
 impl HandedAnswer {
-    /// Wait for the writer to write the answer. An error says why the
-    /// provider may have read only part of it, or none.
-    pub(crate) fn written(self) -> Result<(), String> {
+    /// Wait for the writer to write or withhold the answer. An error says
+    /// why the provider may have read only part of it, or none.
+    pub(crate) fn written(self) -> Result<Written, String> {
         match self.0.recv_timeout(ANSWER_WRITE_TIMEOUT) {
             Ok(written) => written,
             Err(RecvTimeoutError::Timeout) => {
@@ -193,13 +221,17 @@ impl AgentRuntime {
 
     /// Give `line` to the provider's writer without waiting for the write:
     /// the step of the Hub's critical section that found the answer still
-    /// deliverable. Refused, with nothing given, while the writer cannot
-    /// take it.
-    pub(crate) fn hand_answer(&self, line: AnswerLine) -> Result<HandedAnswer, String> {
+    /// deliverable, and took the answer's `gate`. Refused, with nothing
+    /// given, while the writer cannot take it.
+    pub(crate) fn hand_answer(
+        &self,
+        line: AnswerLine,
+        gate: DeliveryGate,
+    ) -> Result<HandedAnswer, String> {
         match self {
-            Self::Codex { control, .. } => control.hand(line.0),
-            Self::Claude { process } => process.hand(line.0),
-            Self::Acp { control, .. } => control.hand(line.0),
+            Self::Codex { control, .. } => control.hand(line.0, gate),
+            Self::Claude { process } => process.hand(line.0, gate),
+            Self::Acp { control, .. } => control.hand(line.0, gate),
         }
         .map(HandedAnswer)
     }

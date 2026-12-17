@@ -2,6 +2,7 @@
 //! while the execution it runs has at least one pending Request.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 
@@ -212,6 +213,38 @@ struct AnswerAttempt {
     state: AnswerAttemptState,
     waiters: usize,
     resolution: Option<Resolution>,
+    gate: DeliveryGate,
+}
+
+impl AnswerAttempt {
+    /// Settle the attempt: its answer, written or not, is no longer on its
+    /// way.
+    fn settle(&mut self, state: AnswerAttemptState) {
+        self.state = state;
+        self.gate.close();
+    }
+}
+
+/// Whether the answer of one attempt may still go to its provider: open
+/// from the hand-off until the Request stops waiting for that answer. The
+/// provider's writer reads it without the Hub's lock, right before it
+/// writes the answer, so an answer that waited in its queue past that point
+/// is withheld rather than written.
+#[derive(Debug, Clone)]
+pub struct DeliveryGate(Arc<AtomicBool>);
+
+impl DeliveryGate {
+    pub fn open() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub fn close(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,7 +704,7 @@ impl RequestTable {
             .iter_mut()
             .find(|attempt| attempt.id == attempt_id)
         {
-            attempt.state = AnswerAttemptState::Delivered;
+            attempt.settle(AnswerAttemptState::Delivered);
             attempt.resolution = Some(resolution);
         }
         self.trim();
@@ -692,6 +725,7 @@ impl RequestTable {
                     state: AnswerAttemptState::Sending,
                     waiters: 0,
                     resolution: None,
+                    gate: DeliveryGate::open(),
                 });
                 AnswerClaim::Started(attempt_id)
             }
@@ -725,8 +759,10 @@ impl RequestTable {
             return false;
         };
         if let Some(attempt) = record.attempts.iter_mut().find(|a| a.id == attempt_id) {
-            attempt.state = AnswerAttemptState::Retryable;
+            attempt.settle(AnswerAttemptState::Retryable);
         }
+        // No byte of the answer reached the provider.
+        record.answer_handed = false;
         if record.provider_withdrawn {
             record.resolution = Some(Resolution {
                 outcome: Outcome::Canceled,
@@ -752,7 +788,7 @@ impl RequestTable {
         };
         record.answer_state = AnswerState::Failed;
         if let Some(attempt) = record.attempts.iter_mut().find(|a| a.id == attempt_id) {
-            attempt.state = AnswerAttemptState::Failed;
+            attempt.settle(AnswerAttemptState::Failed);
         }
         self.trim();
         true
@@ -778,7 +814,7 @@ impl RequestTable {
             .iter_mut()
             .find(|attempt| attempt.id == attempt_id)
         {
-            attempt.state = AnswerAttemptState::Failed;
+            attempt.settle(AnswerAttemptState::Failed);
         }
         self.trim();
         true
@@ -795,6 +831,30 @@ impl RequestTable {
             .iter()
             .find(|attempt| attempt.id == attempt_id)?;
         Some((attempt.state, attempt.resolution.clone()))
+    }
+
+    /// The gate of answer attempt `attempt_id` of `id`, while that attempt
+    /// is delivering.
+    pub fn answer_gate(&self, id: &str, attempt_id: u64) -> Option<DeliveryGate> {
+        self.get(id)?
+            .attempts
+            .iter()
+            .find(|attempt| {
+                attempt.id == attempt_id && attempt.state == AnswerAttemptState::Sending
+            })
+            .map(|attempt| attempt.gate.clone())
+    }
+
+    /// Withhold the answer on its way to each Request `selects` picks: a
+    /// writer that has not reached it yet drops it unwritten.
+    pub fn withhold_answers(&self, selects: impl Fn(&RequestRecord) -> bool) {
+        for record in self.records.iter().filter(|record| selects(record)) {
+            for attempt in &record.attempts {
+                if attempt.state == AnswerAttemptState::Sending {
+                    attempt.gate.close();
+                }
+            }
+        }
     }
 
     /// Returns whether retention dropped a Request that only its waiters

@@ -14,8 +14,8 @@ use crate::protocol::{ApprovalsMode, Auth, SessionState, TurnState};
 use crate::providers::ProviderProjection;
 use crate::providers::claude::ClaudeTurns;
 use crate::requests::{
-    Answer, AnswerClaim, Outcome, ProviderRequest, RESOLVED_RETENTION, RequestDraft, RequestKind,
-    RequestRecord,
+    Answer, AnswerClaim, DeliveryGate, Outcome, ProviderRequest, RESOLVED_RETENTION, RequestDraft,
+    RequestKind, RequestRecord,
 };
 
 fn ready_store() -> State {
@@ -2126,8 +2126,8 @@ fn a_withdrawn_request_keeps_its_receipt_but_is_never_offered_or_answered_again(
         .open_request(first, approval_draft("7"))
         .unwrap_or_else(|| panic!("r1 was not opened"));
     let attempt = start_answer(&mut store, key, &r1);
-    assert!(store.answer_deliverable(lease, &r1, attempt));
-    assert!(!store.answer_deliverable(lease, &r1, attempt + 1));
+    assert!(store.answer_deliverable(lease, &r1, attempt).is_some());
+    assert!(store.answer_deliverable(lease, &r1, attempt + 1).is_none());
 
     // Codex withdraws r1 before its answer reaches the transport, ends the
     // execution, and asks again under the same request ID in the next one.
@@ -2148,7 +2148,7 @@ fn a_withdrawn_request_keeps_its_receipt_but_is_never_offered_or_answered_again(
         .unwrap_or_else(|| panic!("r2 was not opened"));
 
     assert!(
-        !store.answer_deliverable(lease, &r1, attempt),
+        store.answer_deliverable(lease, &r1, attempt).is_none(),
         "r1's answer would answer r2"
     );
     assert_eq!(open_ids(&store, key), std::slice::from_ref(&r2));
@@ -2200,10 +2200,10 @@ fn an_answer_reaches_only_the_process_of_its_requests_generation() {
         .unwrap_or_else(|| panic!("r2 was not opened"));
     let new_attempt = start_answer(&mut store, key, &r2);
 
-    assert!(!store.answer_deliverable(new, &r1, old_attempt));
-    assert!(!store.answer_deliverable(old, &r1, old_attempt));
-    assert!(!store.answer_deliverable(old, &r2, new_attempt));
-    assert!(store.answer_deliverable(new, &r2, new_attempt));
+    assert!(store.answer_deliverable(new, &r1, old_attempt).is_none());
+    assert!(store.answer_deliverable(old, &r1, old_attempt).is_none());
+    assert!(store.answer_deliverable(old, &r2, new_attempt).is_none());
+    assert!(store.answer_deliverable(new, &r2, new_attempt).is_some());
     assert_eq!(
         store.acp_permissions_of(second),
         ["1"],
@@ -2255,7 +2255,11 @@ fn a_permission_whose_answer_was_handed_over_is_never_cancelled() {
     );
     assert!(store.acp_permissions_of(execution).is_empty());
     assert_eq!(open_ids(&store, key), [handed.clone(), "r4".to_owned()]);
-    assert!(!store.answer_deliverable(lease, &sending, sending_attempt));
+    assert!(
+        store
+            .answer_deliverable(lease, &sending, sending_attempt)
+            .is_none()
+    );
     assert!(store.finish_request_answer(
         key,
         &handed,
@@ -2264,6 +2268,117 @@ fn a_permission_whose_answer_was_handed_over_is_never_cancelled() {
         Outcome::Allowed,
         json!({}),
     ));
+}
+
+/// Open a Request on the running execution and hand an answer to it over,
+/// as delivery does. Returns the Request, the answer's attempt, and its
+/// gate.
+fn handed_answer(store: &mut State, draft: RequestDraft) -> (String, u64, DeliveryGate) {
+    let key = store.key("codex:thread-1");
+    let execution = running(store, key);
+    let id = store
+        .open_request(execution, draft)
+        .unwrap_or_else(|| panic!("the Request was not opened"));
+    let attempt = start_answer(store, key, &id);
+    let gate = store
+        .answer_deliverable(store.lease(key), &id, attempt)
+        .unwrap_or_else(|| panic!("the answer to {id} is not deliverable"));
+    store.mark_answer_handed(key, &id, attempt);
+    (id, attempt, gate)
+}
+
+#[test]
+fn an_answer_waiting_to_be_written_is_withheld_once_the_provider_withdraws_its_request() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let execution = running(&store, key);
+    let (_, _, withdrawn) = handed_answer(&mut store, approval_draft("7"));
+    let (_, _, canceled) = handed_answer(&mut store, approval_draft("8"));
+    let (_, _, other) = handed_answer(&mut store, approval_draft("9"));
+
+    assert_eq!(store.cancel_requests(store.lease(key), "7"), 1);
+    assert!(
+        !withdrawn.is_open(),
+        "the answer would reach a request asked again under 7"
+    );
+
+    // The provider withdraws a Request a cancel already closed.
+    assert!(store.cancel_execution(execution, 1));
+    assert!(canceled.is_open());
+    assert_eq!(store.cancel_requests(store.lease(key), "8"), 0);
+    assert!(!canceled.is_open());
+    assert!(
+        other.is_open(),
+        "only a withdrawn Request's answer is withheld"
+    );
+}
+
+#[test]
+fn a_cancel_leaves_an_answer_on_its_way_until_the_execution_ends() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let execution = running(&store, key);
+    let (_, _, gate) = handed_answer(&mut store, permission_draft("1"));
+
+    assert!(store.cancel_execution(execution, 1));
+    assert!(
+        gate.is_open(),
+        "the provider still waits for the answer it was handed, not for a cancel"
+    );
+
+    let _ = store
+        .finish_turn_if_matching(execution, None, TurnState::Interrupted, None, None)
+        .unwrap_or_else(|error| panic!("failed to finish turn_1: {error}"));
+    assert!(store.finish_cancel_control(execution));
+    assert!(
+        !gate.is_open(),
+        "the provider's request ended with its turn"
+    );
+}
+
+#[test]
+fn an_answer_on_its_way_is_withheld_once_its_execution_or_process_ends() {
+    type Ending = (&'static str, fn(&mut State));
+    let endings: [Ending; 5] = [
+        ("completed", |store| {
+            let execution = running(store, store.key("codex:thread-1"));
+            let completed = store.complete_turn_if_matching(execution, None, None, false);
+            assert!(matches!(completed, Ok(true)));
+        }),
+        ("failed", |store| {
+            let execution = running(store, store.key("codex:thread-1"));
+            assert!(store.fail_execution(execution, "provider_error", "gone"));
+        }),
+        ("exited", |store| {
+            store.exited(store.lease(store.key("codex:thread-1")), "exited");
+        }),
+        ("stopped", |store| {
+            let lease = store.lease(store.key("codex:thread-1"));
+            assert!(store.begin_stop(lease, false).is_ok());
+        }),
+        ("restarted", |store| {
+            let lease = store.lease(store.key("codex:thread-1"));
+            assert!(matches!(
+                store.begin_session_restart(lease, "codex:thread-1"),
+                Ok(true)
+            ));
+        }),
+    ];
+    for (ending, end) in endings {
+        let mut store = busy_store();
+        let (_, _, gate) = handed_answer(&mut store, approval_draft("7"));
+        end(&mut store);
+        assert!(!gate.is_open(), "{ending}");
+    }
+}
+
+#[test]
+fn an_answer_whose_attempt_settled_is_no_longer_on_its_way() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let (failed, attempt, gate) = handed_answer(&mut store, approval_draft("7"));
+    assert!(store.fail_request_answer(key, &failed, attempt, &Answer::Allow));
+    assert!(!gate.is_open());
 }
 
 #[test]

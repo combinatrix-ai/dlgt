@@ -8,7 +8,7 @@ use crate::error::{Code, WithCode, fail};
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::SessionRecord;
 use crate::provider::{DeliveryCertainty, DeliveryFailure};
-use crate::providers::{AgentRuntime, AnswerLine, HandedAnswer, sanitize_message};
+use crate::providers::{AgentRuntime, AnswerLine, HandedAnswer, Written, sanitize_message};
 use crate::requests::{
     Answer, AnswerAttemptState, AnswerClaim, Outcome, ProviderRequest, RequestKind, RequestRecord,
 };
@@ -225,10 +225,10 @@ impl Daemon {
             }
         }
         let hand_off = self.hub.with(|state| {
-            if !state.answer_deliverable(runtime.lease, &record.id, attempt_id) {
+            let Some(gate) = state.answer_deliverable(runtime.lease, &record.id, attempt_id) else {
                 return HandOff::Unwanted;
-            }
-            match runtime.handle.hand_answer(line) {
+            };
+            match runtime.handle.hand_answer(line, gate) {
                 Ok(handed) => {
                     state.mark_answer_handed(key, &record.id, attempt_id);
                     HandOff::Handed(handed)
@@ -246,11 +246,17 @@ impl Daemon {
                 return Err(DeliveryFailure::not_handed(error));
             }
         };
-        if let Err(error) = handed.written() {
-            // The provider may have read part of the answer: its process
-            // cannot be trusted with the execution any more.
-            runtime.handle.force_stop();
-            return Err(DeliveryFailure::ambiguous(error));
+        match handed.written() {
+            Ok(Written::Sent) => {}
+            // The Request stopped waiting while the answer waited in the
+            // writer's queue: not a byte of it went out.
+            Ok(Written::Withheld) => return Err(no_longer_waits(record)),
+            Err(error) => {
+                // The provider may have read part of the answer: its process
+                // cannot be trusted with the execution any more.
+                runtime.handle.force_stop();
+                return Err(DeliveryFailure::ambiguous(error));
+            }
         }
         if let ProviderRequest::AcpPermission { options } = &record.draft.provider {
             if matches!(answer, Answer::Deny { message: Some(_) }) {
@@ -312,7 +318,7 @@ impl Daemon {
         let provider_turn_id = self.hub.with(|state| {
             state
                 .answer_deliverable(runtime.lease, &record.id, attempt_id)
-                .then(|| {
+                .map(|_| {
                     record.execution().and_then(|execution| {
                         state
                             .execution_of(execution)?

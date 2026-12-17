@@ -481,6 +481,7 @@ impl State {
                 } => self.end_turn(key, &turn_id, outcome, reason, detail),
             }
         }
+        self.withhold_ended_answers(key);
         self.enforce_result_retention(key);
         for (kind, turn_id) in records {
             self.record_event(Some(key), turn_id.as_deref(), kind);
@@ -686,6 +687,24 @@ impl State {
     fn close_requests(&mut self, key: SessionKey) {
         if let Some(table) = self.requests.get_mut(&key) {
             table.cancel(|_| true);
+        }
+    }
+
+    /// Withhold each answer still on its way to an execution that no longer
+    /// runs: the provider's request ended with its turn or its process. A
+    /// cancel alone withholds nothing, since the provider still waits for
+    /// those answers until the canceled execution ends.
+    fn withhold_ended_answers(&self, key: SessionKey) {
+        let running = self.slots.get(&key).and_then(|slot| {
+            let execution = slot.lifecycle.active()?;
+            Some((slot.lifecycle.generation(), execution.seq))
+        });
+        if let Some(table) = self.requests.get(&key) {
+            table.withhold_answers(|record| {
+                record.execution().is_some_and(|execution| {
+                    running != Some((execution.owner.generation, execution.seq))
+                })
+            });
         }
     }
 

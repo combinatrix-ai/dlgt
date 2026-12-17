@@ -6,7 +6,7 @@
 //! ACP transport: one agent process per Session, driven by JSON-RPC over stdio.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
@@ -18,7 +18,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
+use crate::providers::{Written, write_line};
 use crate::reaper::{Reaper, Registration};
+use crate::requests::DeliveryGate;
 
 const STDERR_TAIL_LIMIT: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,7 +82,13 @@ impl std::error::Error for AcpAuthRequired {}
 
 #[derive(Debug)]
 enum WriteCommand {
-    Message(Vec<u8>, Option<Sender<std::result::Result<(), String>>>),
+    /// A line, the gate it waits behind if any, and where to report what
+    /// became of it.
+    Message {
+        line: Vec<u8>,
+        gate: Option<DeliveryGate>,
+        written: Option<Sender<std::result::Result<Written, String>>>,
+    },
     Close,
 }
 
@@ -392,15 +400,21 @@ impl AcpConnection {
     }
 
     /// Queue `line` for the agent without waiting for its write, which the
-    /// returned receiver reports. Refused, with nothing queued, once the
-    /// writer closed.
+    /// returned receiver reports; the writer withholds it if `gate` closed
+    /// before it got to it. Refused, with nothing queued, once the writer
+    /// closed.
     pub(crate) fn hand(
         &self,
         line: Vec<u8>,
-    ) -> std::result::Result<Receiver<std::result::Result<(), String>>, String> {
+        gate: DeliveryGate,
+    ) -> std::result::Result<Receiver<std::result::Result<Written, String>>, String> {
         let (sender, receiver) = mpsc::channel();
         self.writer
-            .send(WriteCommand::Message(line, Some(sender)))
+            .send(WriteCommand::Message {
+                line,
+                gate: Some(gate),
+                written: Some(sender),
+            })
             .map(|()| receiver)
             .map_err(|_| "ACP writer is closed".to_owned())
     }
@@ -408,10 +422,14 @@ impl AcpConnection {
     fn write(&self, line: Vec<u8>) -> Result<()> {
         let (sender, receiver) = mpsc::channel();
         self.writer
-            .send(WriteCommand::Message(line, Some(sender)))
+            .send(WriteCommand::Message {
+                line,
+                gate: None,
+                written: Some(sender),
+            })
             .map_err(|_| anyhow!("ACP writer is closed"))?;
         match receiver.recv_timeout(WRITE_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(message)) => bail!("{message}"),
             Err(_) => bail!("timed out writing to ACP Harness"),
         }
@@ -447,21 +465,22 @@ fn spawn_writer(
         .spawn(move || {
             while let Ok(command) = receiver.recv() {
                 match command {
-                    WriteCommand::Message(line, response) => {
+                    WriteCommand::Message {
+                        line,
+                        gate,
+                        written,
+                    } => {
                         let result =
-                            stdin
-                                .write_all(&line)
-                                .and_then(|()| stdin.flush())
-                                .map_err(|error| {
-                                    closed.store(true, Ordering::Release);
-                                    if let Ok(group) = i32::try_from(pid) {
-                                        // SAFETY: the provider is spawned as leader of its own process group.
-                                        unsafe { libc::kill(-group, libc::SIGKILL) };
-                                    }
-                                    error.to_string()
-                                });
-                        if let Some(response) = response {
-                            let _ = response.send(result);
+                            write_line(&mut stdin, &line, gate.as_ref()).map_err(|error| {
+                                closed.store(true, Ordering::Release);
+                                if let Ok(group) = i32::try_from(pid) {
+                                    // SAFETY: the provider is spawned as leader of its own process group.
+                                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                                }
+                                error.to_string()
+                            });
+                        if let Some(written) = written {
+                            let _ = written.send(result);
                         }
                     }
                     WriteCommand::Close => break,
@@ -511,7 +530,11 @@ fn dispatch_message(
                     "error":{"code":-32601,"message":"Method not found"},
                 });
                 if let Ok(line) = serialize_message(&line) {
-                    let _ = writer.send(WriteCommand::Message(line, None));
+                    let _ = writer.send(WriteCommand::Message {
+                        line,
+                        gate: None,
+                        written: None,
+                    });
                 }
             }
             return;

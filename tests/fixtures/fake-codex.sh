@@ -7,6 +7,10 @@
 #                  finish
 #   unsolicited*   finish, then start a turn nobody submitted and hold it
 #                  until interrupted
+#   queue*         ask a form, then an approval, and read nothing more until
+#                  DLGT_FAKE_QUEUE_RESUME exists; once
+#                  DLGT_FAKE_QUEUE_WITHDRAW exists, withdraw the approval and
+#                  ask again under its request ID
 # DLGT_FAKE_HOLD_INITIALIZE=<path> answers initialize only once <path> exists.
 # Before it acknowledges turn/start number N (counted per process):
 #   DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN=N   reports that another turn completed
@@ -75,6 +79,12 @@ finish() {
 server_request() {
   printf '%s' "${DLGT_FAKE_SERVER_REQUEST_ID:-srv-$turns}"
 }
+# Ask approval of the command the second argument names, as the item the
+# first argument names.
+ask_approval() {
+  printf '{"id":"%s","method":"item/commandExecution/requestApproval","params":{"threadId":"%s","turnId":"%s","itemId":"%s","startedAtMs":1,"command":"%s","cwd":"/work","reason":"writes outside the workspace"}}\n' \
+    "$(server_request)" "$thread" "$turn" "$1" "$2"
+}
 withdraw_when_asked() {
   [ -n "${DLGT_FAKE_WITHDRAW_FILE:-}" ] || return 0
   (
@@ -115,6 +125,7 @@ while IFS= read -r line; do
   fi
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
   case "$line" in
+    *'"id":"form-queue"'*) ;;
     *'"result":{"decision":'* | *'"result":{"action":"accept"'*)
       asking=0
       notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
@@ -255,9 +266,20 @@ while IFS= read -r line; do
         ask*)
           asking=1
           notify item/started "{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd-$turns\",\"command\":\"touch outside.txt\"}}"
-          printf '{"id":"%s","method":"item/commandExecution/requestApproval","params":{"threadId":"%s","turnId":"%s","itemId":"cmd-%s","startedAtMs":1,"command":"touch outside.txt","cwd":"/work","reason":"writes outside the workspace"}}\n' \
-            "$(server_request)" "$thread" "$turn" "$turns"
+          ask_approval "cmd-$turns" "touch outside.txt"
           withdraw_when_asked
+          ;;
+        queue*)
+          asking=1
+          printf '{"id":"form-queue","method":"mcpServer/elicitation/request","params":{"threadId":"%s","turnId":"%s","serverName":"profile","mode":"form","message":"Name the queue","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}\n' \
+            "$thread" "$turn"
+          ask_approval "cmd-$turns" "touch outside.txt"
+          (
+            while [ ! -e "$DLGT_FAKE_QUEUE_WITHDRAW" ]; do sleep 0.02; done
+            notify serverRequest/resolved "{\"threadId\":\"$thread\",\"requestId\":\"$(server_request)\"}"
+            ask_approval "cmd-again" "rm -rf outside"
+          ) &
+          while [ ! -e "$DLGT_FAKE_QUEUE_RESUME" ]; do sleep 0.02; done
           ;;
         *) finish "fake:$text" ;;
       esac
