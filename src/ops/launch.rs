@@ -657,20 +657,17 @@ impl Daemon {
                 }
             }
             runtime.handle.force_stop();
-            loop {
-                if !self.hub.with(|state| state.runtime_is_current(lease)) {
-                    break;
-                }
-                if Instant::now() >= startup_deadline {
-                    // Fail rather than stay `restarting`: a failed Session
-                    // can be resumed, a stuck one cannot.
-                    self.hub.with(|state| state.abandon_restart(lease));
-                    fail!(
-                        LaunchFailed,
-                        "restart launch timed out while stopping the previous process"
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            let stopped = self.hub.wait_until(startup_deadline, |state| {
+                (!state.runtime_is_current(lease)).then_some(())
+            });
+            if stopped.is_none() {
+                // Fail rather than stay `restarting`: a failed Session can be
+                // resumed, a stuck one cannot.
+                self.hub.with(|state| state.abandon_restart(lease));
+                fail!(
+                    LaunchFailed,
+                    "restart launch timed out while stopping the previous process"
+                );
             }
         } else {
             // No process of this generation is running.
