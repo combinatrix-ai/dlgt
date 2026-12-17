@@ -46,12 +46,12 @@ const CALLER_REQUESTS: [&str; 5] = [
 /// it came as, and says whether dlgt took it: a server request it refuses
 /// gets an error reply, and a turn's end it did not keep is not counted seen.
 type NotificationHandler = Arc<dyn Fn(Value, usize) -> bool + Send + Sync>;
-type OnResult = Box<dyn FnOnce(&Value) + Send>;
+type OnReply = Box<dyn FnOnce(Result<&Value, &str>) + Send>;
 
 struct PendingRequest {
     reply: Sender<Result<Value, String>>,
     /// Runs on the reader thread before it reads the next message.
-    on_result: Option<OnResult>,
+    on_reply: Option<OnReply>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, PendingRequest>>>;
@@ -293,8 +293,10 @@ impl CodexConnection {
             "turn/start",
             json!({"threadId": thread_id, "input": [text_input(prompt)]}),
             REQUEST_TIMEOUT,
-            Some(Box::new(move |result: &Value| {
-                if let Some(turn_id) = started_turn_id(result) {
+            Some(Box::new(move |reply: Result<&Value, &str>| {
+                if let Ok(result) = reply
+                    && let Some(turn_id) = started_turn_id(result)
+                {
                     on_started(turn_id);
                 }
             })),
@@ -416,10 +418,10 @@ impl CodexConnection {
                         connection.unconfirmed_ends.forget(&thread_id, &turn_id);
                         return;
                     }
-                    match connection.read_turn_record(&thread_id, &turn_id) {
-                        Ok(_) => {}
-                        Err(_) if connection.closed() => return,
-                        Err(_) => connection.unconfirmed_ends.forget(&thread_id, &turn_id),
+                    if connection.read_turn_record(&thread_id, &turn_id).is_err()
+                        && connection.closed()
+                    {
+                        return;
                     }
                     drop(connection);
                     std::thread::sleep(TURN_RECONCILE_INTERVAL);
@@ -442,11 +444,7 @@ impl CodexConnection {
             }
             match self.read_turn_record(thread_id, turn_id) {
                 Ok(response) if ended_turn(&response, turn_id).is_some() => {}
-                Ok(_) => break,
-                Err(_) => {
-                    self.unconfirmed_ends.forget(thread_id, turn_id);
-                    break;
-                }
+                _ => break,
             }
         }
         is_terminal(&self.terminal_turns, thread_id, turn_id)
@@ -519,9 +517,9 @@ impl CodexConnection {
         method: &'static str,
         params: Value,
         timeout: Duration,
-        on_result: Option<OnResult>,
+        on_reply: Option<OnReply>,
     ) -> Result<Value> {
-        let (line, awaited) = self.render(method, params, timeout, on_result)?;
+        let (line, awaited) = self.render(method, params, timeout, on_reply)?;
         let (sender, written) = mpsc::channel();
         let queued = self.writer.send(WriteCommand::Message {
             line,
@@ -543,7 +541,7 @@ impl CodexConnection {
         method: &'static str,
         params: Value,
         timeout: Duration,
-        on_result: Option<OnResult>,
+        on_reply: Option<OnReply>,
     ) -> Result<(Vec<u8>, AwaitedReply)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let line = serialize_message(&Value::Object(Map::from_iter([
@@ -555,7 +553,7 @@ impl CodexConnection {
         self.pending
             .lock()
             .map_err(|_| anyhow!("Codex request lock poisoned"))?
-            .insert(id, PendingRequest { reply, on_result });
+            .insert(id, PendingRequest { reply, on_reply });
         let awaited = AwaitedReply {
             id,
             method,
@@ -808,8 +806,8 @@ fn dispatch_message(
             } else {
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             };
-            if let (Ok(value), Some(on_result)) = (&result, request.on_result) {
-                on_result(value);
+            if let Some(on_reply) = request.on_reply {
+                on_reply(result.as_ref().map_err(String::as_str));
             }
             let _ = request.reply.send(result);
         }
@@ -952,12 +950,16 @@ fn settle_from_record(
     thread_id: String,
     turn_id: String,
     unconfirmed: UnconfirmedEnds,
-) -> OnResult {
-    Box::new(move |response: &Value| {
+) -> OnReply {
+    Box::new(move |reply: Result<&Value, &str>| {
         if is_terminal(&terminal_turns, &thread_id, &turn_id) {
             unconfirmed.forget(&thread_id, &turn_id);
             return;
         }
+        let Ok(response) = reply else {
+            unconfirmed.forget(&thread_id, &turn_id);
+            return;
+        };
         match ended_turn(response, &turn_id) {
             Some(record) if unconfirmed.confirms(&thread_id, &turn_id, record) => {
                 dispatch_reconciled(&handler, &terminal_turns, &thread_id, record.clone());
@@ -1092,7 +1094,7 @@ mod tests {
                 7,
                 PendingRequest {
                     reply,
-                    on_result: None,
+                    on_reply: None,
                 },
             );
         }
@@ -1210,7 +1212,7 @@ mod tests {
         let terminal_turns: TerminalTurns = Arc::new(Mutex::new(HashSet::new()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (reply, replied) = std::sync::mpsc::channel();
-        let on_result = settle_from_record(
+        let on_reply = settle_from_record(
             Arc::clone(&handler),
             Arc::clone(&terminal_turns),
             "thread".to_owned(),
@@ -1222,7 +1224,7 @@ mod tests {
                 7,
                 PendingRequest {
                     reply,
-                    on_result: Some(on_result),
+                    on_reply: Some(on_reply),
                 },
             );
         }
@@ -1274,7 +1276,7 @@ mod tests {
         let unconfirmed = UnconfirmedEnds::default();
         for (id, status) in (1_u64..).zip(statuses) {
             let (reply, _replied) = std::sync::mpsc::channel();
-            let on_result = settle_from_record(
+            let on_reply = settle_from_record(
                 Arc::clone(&handler),
                 Arc::clone(&terminal_turns),
                 "thread".to_owned(),
@@ -1286,7 +1288,7 @@ mod tests {
                     id,
                     PendingRequest {
                         reply,
-                        on_result: Some(on_result),
+                        on_reply: Some(on_reply),
                     },
                 );
             }
@@ -1347,7 +1349,7 @@ mod tests {
 
             let queue_read = |id: u64, turn_status: &str| {
                 let (reply, _replied) = std::sync::mpsc::channel();
-                let on_result = settle_from_record(
+                let on_reply = settle_from_record(
                     Arc::clone(&handler),
                     Arc::clone(&terminal_turns),
                     "thread".to_owned(),
@@ -1359,7 +1361,7 @@ mod tests {
                         id,
                         PendingRequest {
                             reply,
-                            on_result: Some(on_result),
+                            on_reply: Some(on_reply),
                         },
                     );
                 }
@@ -1395,6 +1397,114 @@ mod tests {
                 "params": {"threadId": "thread", "turn": {"id": "turn-c", "items": []}},
             });
             dispatch_message(&writer, &pending, &handler, &terminal_turns, r4, 0);
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, started, 0);
+
+            let ordered = |method: &str, turn: &str| (method.to_owned(), turn.to_owned());
+            assert_eq!(
+                seen.lock().map(|s| s.clone()).ok(),
+                Some(vec![
+                    ordered("turn/completed", "turn-a"),
+                    ordered("turn/started", "turn-c"),
+                ]),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_read_errors_reset_unconfirmed_end_synchronously_in_reply_order() {
+        for status in ["failed", "interrupted"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let handler_seen = Arc::clone(&seen);
+            let handler: NotificationHandler = Arc::new(move |message, _bytes| {
+                let field = |pointer: &str| {
+                    message
+                        .pointer(pointer)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                if let Ok(mut seen) = handler_seen.lock() {
+                    seen.push((field("/method"), field("/params/turn/id")));
+                }
+                true
+            });
+            let terminal_turns: TerminalTurns = Arc::new(Mutex::new(HashSet::new()));
+            let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+            let (writer, _commands) = std::sync::mpsc::channel();
+            let shared_unconfirmed = UnconfirmedEnds::default();
+
+            let register = |id: u64| {
+                let (reply, _replied) = std::sync::mpsc::channel();
+                let on_reply = settle_from_record(
+                    Arc::clone(&handler),
+                    Arc::clone(&terminal_turns),
+                    "thread".to_owned(),
+                    "turn-a".to_owned(),
+                    shared_unconfirmed.clone(),
+                );
+                if let Ok(mut pending) = pending.lock() {
+                    pending.insert(
+                        id,
+                        PendingRequest {
+                            reply,
+                            on_reply: Some(on_reply),
+                        },
+                    );
+                }
+            };
+            let ok_reply = |id: u64| {
+                json!({
+                    "id": id,
+                    "result": {"thread": {
+                        "status": {"type": "idle"},
+                        "turns": [{"id": "turn-a", "status": status, "items": []}],
+                    }},
+                })
+            };
+            let err_reply = |id: u64| {
+                json!({
+                    "id": id,
+                    "error": {"code": -32000, "message": "temporary read error"},
+                })
+            };
+
+            // X -> error -> X: error resets history synchronously on the reader
+            // thread before the second X arrives, so turn-a must not settle.
+            for id in 1..=3 {
+                register(id);
+            }
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, ok_reply(1), 0);
+            dispatch_message(
+                &writer,
+                &pending,
+                &handler,
+                &terminal_turns,
+                err_reply(2),
+                0,
+            );
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, ok_reply(3), 0);
+            assert_eq!(seen.lock().map(|s| s.clone()).ok(), Some(Vec::new()));
+
+            // Now error -> X -> X -> started(C): the error clears any earlier
+            // state cleanly and the two consecutive Xs settle turn-a before C.
+            for id in 4..=6 {
+                register(id);
+            }
+            let started = json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread", "turn": {"id": "turn-c", "items": []}},
+            });
+            dispatch_message(
+                &writer,
+                &pending,
+                &handler,
+                &terminal_turns,
+                err_reply(4),
+                0,
+            );
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, ok_reply(5), 0);
+            dispatch_message(&writer, &pending, &handler, &terminal_turns, ok_reply(6), 0);
             dispatch_message(&writer, &pending, &handler, &terminal_turns, started, 0);
 
             let ordered = |method: &str, turn: &str| (method.to_owned(), turn.to_owned());
