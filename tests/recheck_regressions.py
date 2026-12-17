@@ -1162,6 +1162,42 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", followup, followup)
         self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
 
+    def test_a_turn_codex_starts_right_after_the_read_that_ends_a_canceled_turn_is_its_own_execution(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        # The first read still shows the ended turn running, so the cancel
+        # interrupts it and Codex refuses. The next read shows it completed,
+        # and Codex starts its next turn right after that response.
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "1",
+            "DLGT_FAKE_START_AFTER_ENDED_READ": "1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (2, "canceled"),
+            canceled,
+        )
+        self.assertEqual(h.wait_state(session, "busy")["execution_seq"], 3)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (3, "canceled"),
+            canceled,
+        )
+        interrupted = [
+            json.loads(line)["params"]["turnId"]
+            for line in log.read_text().splitlines()
+            if '"method":"turn/interrupt"' in line
+        ]
+        self.assertEqual(interrupted, ["turn-2", "turn-3"])
+        h.wait_state(session, "idle")
+
     def test_a_turn_end_held_before_its_start_response_outlasts_the_ends_of_other_turns(self) -> None:
         for ends in ("1024x1", f"5x{900 * 1024}"):
             with self.subTest(ends=ends):

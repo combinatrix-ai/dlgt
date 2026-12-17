@@ -32,7 +32,9 @@
 # DLGT_FAKE_THREAD_READ_ENDED_AFTER=N makes thread/read, after its first N
 # reads since the last turn/start, report each turn that ended completed and,
 # while a turn runs, that turn in progress and the thread active; with no turn
-# running the thread is idle.
+# running the thread is idle. With DLGT_FAKE_START_AFTER_ENDED_READ=1 the
+# first such read with no turn running is followed, in the same write, by the
+# start of a turn nobody submitted, held until interrupted.
 # DLGT_FAKE_FOREIGN_ERROR_AT_TURN=N reports errors of another turn while turn
 # N runs.
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
@@ -168,7 +170,17 @@ while IFS= read -r line; do
           thread_status=active
           recorded="$recorded${recorded:+,}{\"id\":\"$turn\",\"status\":\"inProgress\",\"items\":[]}"
         fi
-        reply "{\"thread\":{\"status\":{\"type\":\"$thread_status\"},\"turns\":[$recorded]}}"
+        record="{\"thread\":{\"status\":{\"type\":\"$thread_status\"},\"turns\":[$recorded]}}"
+        if [ -n "${DLGT_FAKE_START_AFTER_ENDED_READ:-}" ] && [ "$holding" = 0 ]; then
+          unset DLGT_FAKE_START_AFTER_ENDED_READ
+          turns=$((turns + 1))
+          turn=turn-$turns
+          holding=1
+          printf '{"id":%s,"result":%s}\n{"method":"turn/started","params":{"threadId":"%s","turn":{"id":"%s","items":[]}}}\n' \
+            "$id" "$record" "$thread" "$turn"
+        else
+          reply "$record"
+        fi
       else
         reply '{"thread":{"status":{"type":"active"},"turns":[]}}'
       fi

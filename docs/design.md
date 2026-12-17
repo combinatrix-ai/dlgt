@@ -235,7 +235,9 @@ notifications cannot replace that result. After `turn/start`, dlgt also polls
 were missed. The record shows a turn over when it completed, even while the
 thread already runs the next turn, or when it failed or was interrupted and
 the thread is idle or has started a later turn. It requires two consecutive
-reads for a non-completed status.
+reads for a non-completed status. A read settles its turn before dlgt reads
+the app-server's next message, so a turn Codex starts right after the
+response becomes an execution of its own.
 
 ## Claude lifecycle observation
 
