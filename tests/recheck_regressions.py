@@ -577,6 +577,32 @@ class RecheckRegressions(unittest.TestCase):
         selected = [entry for entry in entries if "selected" in json.dumps(entry.get("result"))]
         self.assertEqual(selected, [], "the answer to r1 reached a process after its restart")
 
+    def test_an_invalid_restart_leaves_a_pending_acp_permission_answerable(self) -> None:
+        h = self.harness
+        log = h.root / "acp.log"
+        extra = {"DLGT_FAKE_ACP_LOG": str(log)}
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "ask-first", extra, harness_spec=agent)["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        refused = h.rpc("session.restart", {"session": session, "environment": {"BAD": 3}})
+        self.assertEqual(refused.get("error", {}).get("code"), "INVALID_ARGUMENT", refused)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r1"]),
+            state,
+        )
+
+        allow = {"session": session, "request": "r1", "decision": "allow"}
+        self.assertEqual(h.rpc("session.answer", allow).get("result", {}).get("request", {}).get("id"), "r1")
+        h.wait_state(session, "idle")
+        replies = [
+            (entry["replied"], entry["result"])
+            for entry in map(json.loads, log.read_text().splitlines())
+            if "replied" in entry
+        ]
+        self.assertEqual(replies, [("perm-1", {"outcome": {"outcome": "selected", "optionId": "allow"}})], replies)
+
     def test_cancel_returns_the_captured_execution_after_a_new_turn_starts(self) -> None:
         h = self.harness
         ready = h.root / "interrupt-result-ready"

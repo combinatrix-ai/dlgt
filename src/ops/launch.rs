@@ -571,9 +571,6 @@ impl Daemon {
                 "session is unavailable because it has no provider conversation to resume"
             );
         }
-        if let Some(runtime) = &previous_runtime {
-            self.cancel_acp_permissions(runtime)?;
-        }
         let provider_id = provider_id_from_session(&session)
             .context("session is unavailable because it has no provider conversation to resume")
             .code(Code::SessionUnavailable)?
@@ -626,17 +623,39 @@ impl Daemon {
         {
             std::thread::sleep(Duration::from_millis(milliseconds));
         }
-        if !self
-            .hub
-            .with(|state| state.begin_session_restart(lease, &session.id))?
-        {
+        // Claim the restart only once every argument checked out. The claim
+        // closes the ACP permissions the old process still waits on, so an
+        // answer arriving meanwhile finds them closed instead of racing the
+        // cancellation the old process gets for them.
+        let claimed = self.hub.with(|state| {
+            let permissions = state
+                .active_execution(lease)
+                .map(|execution| state.acp_permissions_of(execution))
+                .unwrap_or_default();
+            Ok::<_, anyhow::Error>(
+                state
+                    .begin_session_restart(lease, &session.id)?
+                    .then_some(permissions),
+            )
+        })?;
+        let Some(permissions) = claimed else {
             fail!(
                 SessionUnavailable,
                 "Session {} changed state or was restarted by another request; check it before retrying",
                 session.id
             );
-        }
+        };
         if let Some(runtime) = previous_runtime {
+            if let AgentRuntime::Acp { control, .. } = runtime.handle.as_ref() {
+                for provider_key in &permissions {
+                    // The old process is stopped next whether or not it
+                    // takes the cancellation.
+                    let _ = control.respond_server_request(
+                        provider_key,
+                        &json!({"outcome":{"outcome":"cancelled"}}),
+                    );
+                }
+            }
             runtime.handle.force_stop();
             loop {
                 if !self.hub.with(|state| state.runtime_is_current(lease)) {
