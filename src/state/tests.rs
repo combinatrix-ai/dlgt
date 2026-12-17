@@ -1175,6 +1175,30 @@ fn a_cancel_completes_only_once_its_control_and_the_provider_settle() {
 }
 
 #[test]
+fn a_repeated_start_of_a_canceled_execution_publishes_nothing() {
+    let mut store = busy_store();
+    let execution = store.exec("turn_1");
+    assert!(store.cancel_execution(execution, 1));
+    let version = store.version();
+    assert!(store.mark_turn_started(execution, Some("provider-turn")));
+    assert!(
+        store.version() > version,
+        "the provider turn the canceled execution ran as went unseen"
+    );
+
+    let version = store.version();
+    assert!(store.mark_turn_started(execution, Some("provider-turn")));
+    assert!(store.mark_turn_started(execution, None));
+    assert_eq!(store.version(), version, "a repeated start changed nothing");
+    assert_eq!(
+        store
+            .get_turn("turn_1")
+            .and_then(ExecView::provider_turn_id),
+        Some("provider-turn")
+    );
+}
+
+#[test]
 fn a_steer_settles_only_for_the_execution_it_was_written_to() {
     let mut store = busy_store();
     let key = store.key("codex:thread-1");

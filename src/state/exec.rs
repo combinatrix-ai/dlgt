@@ -346,7 +346,8 @@ impl State {
 
     /// The provider acknowledged the execution `lease` names, binding it to
     /// `provider_turn_id` when given. A canceled execution keeps its result
-    /// and only learns the provider turn it ran as.
+    /// and only learns the provider turn it ran as. A repeated report
+    /// changes nothing, so it publishes nothing.
     pub fn mark_turn_started(&mut self, lease: ExecLease, provider_turn_id: Option<&str>) -> bool {
         if !self.is_current(lease.owner) {
             return false;
@@ -354,18 +355,29 @@ impl State {
         let Some(entry) = self.execution_entry_mut(lease) else {
             return false;
         };
-        match &mut entry.execution {
+        let mut changed = match &mut entry.execution {
             Execution::Running(running) if running.started_at_ms.is_none() => {
                 running.started_at_ms = Some(now_ms());
+                true
             }
-            Execution::Done(result) if result.status() == TurnState::Canceled => {}
+            Execution::Done(result) if result.status() == TurnState::Canceled => false,
             _ => return false,
+        };
+        if entry.provider_turn_id.is_none()
+            && let Some(provider_turn_id) = provider_turn_id
+        {
+            entry.provider_turn_id = Some(provider_turn_id.to_owned());
+            changed = true;
         }
-        if entry.provider_turn_id.is_none() {
-            entry.provider_turn_id = provider_turn_id.map(str::to_owned);
+        if changed {
+            self.changed(lease.key());
         }
-        self.changed(lease.key());
-        let _ = self.transition(lease.owner, &Event::Started { seq: lease.seq }, None);
+        if self
+            .active(lease)
+            .is_some_and(|execution| !execution.acknowledged)
+        {
+            let _ = self.transition(lease.owner, &Event::Started { seq: lease.seq }, None);
+        }
         true
     }
 
