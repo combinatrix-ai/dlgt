@@ -42,7 +42,7 @@ const CALLER_REQUESTS: [&str; 5] = [
 
 /// Takes each message the app-server sent, with the bytes of the JSON line
 /// it came as, and says whether dlgt took it: a server request it refuses
-/// gets an error reply.
+/// gets an error reply, and a turn's end it did not keep is not counted seen.
 type NotificationHandler = Arc<dyn Fn(Value, usize) -> bool + Send + Sync>;
 type OnResult = Box<dyn FnOnce(&Value) + Send>;
 
@@ -376,21 +376,7 @@ impl CodexConnection {
                                     &mut pending_terminal_status,
                                     &turn,
                                 ) {
-                                    let completed = json!({
-                                        "method": "turn/completed",
-                                        "params": {
-                                            "threadId": thread_id,
-                                            "turn": turn,
-                                            "source": "thread/read",
-                                        },
-                                    });
-                                    let bytes = wire_len(&completed);
-                                    dispatch_notification(
-                                        &connection.handler,
-                                        &connection.terminal_turns,
-                                        completed,
-                                        bytes,
-                                    );
+                                    connection.dispatch_reconciled(&thread_id, turn);
                                     return;
                                 }
                             } else {
@@ -406,6 +392,36 @@ impl CodexConnection {
             })
             .context("failed to start Codex turn reconciliation thread")?;
         Ok(())
+    }
+
+    /// Settle a turn Codex refused to interrupt from its thread's record:
+    /// the turn may have ended on its own with an end dlgt did not keep. The
+    /// refusal already says the turn is not running, so one read finding it
+    /// over is enough, whatever its status. Returns whether dlgt counts the
+    /// turn ended.
+    pub fn reconcile_turn(&self, thread_id: &str, turn_id: &str) -> bool {
+        if !is_terminal(&self.terminal_turns, thread_id, turn_id)
+            && let Ok(response) = self.request_within(
+                "thread/read",
+                json!({"threadId": thread_id, "includeTurns": true}),
+                TURN_RECONCILE_READ_TIMEOUT,
+            )
+            && let Some(turn) = terminal_turn(&response, turn_id)
+        {
+            self.dispatch_reconciled(thread_id, turn);
+        }
+        is_terminal(&self.terminal_turns, thread_id, turn_id)
+    }
+
+    /// Dispatch the end of `turn`, which its thread's record shows over.
+    fn dispatch_reconciled(&self, thread_id: &str, turn: Value) {
+        let mut completed = json!({
+            "method": "turn/completed",
+            "params": {"threadId": thread_id, "source": "thread/read"},
+        });
+        completed["params"]["turn"] = turn;
+        let bytes = wire_len(&completed);
+        dispatch_notification(&self.handler, &self.terminal_turns, completed, bytes);
     }
 
     pub fn stop(&self) {
@@ -701,8 +717,19 @@ fn dispatch_notification(
     }
     if method == Some("turn/completed")
         && let Some(turn_id) = turn_id
-        && !mark_terminal_once(terminal_turns, thread_id, turn_id)
     {
+        // Claimed before the handler runs, so a reconciled copy racing this
+        // one is dropped, and released when dlgt did not keep it, so a later
+        // copy can still end the turn.
+        if !mark_terminal_once(terminal_turns, thread_id, turn_id) {
+            return;
+        }
+        let turn = (thread_id.to_owned(), turn_id.to_owned());
+        if !handler(message, wire_len)
+            && let Ok(mut turns) = terminal_turns.lock()
+        {
+            turns.remove(&turn);
+        }
         return;
     }
     handler(message, wire_len);
@@ -893,6 +920,41 @@ mod tests {
         dispatch_notification(&handler, &terminal_turns, notification.clone(), 0);
         dispatch_notification(&handler, &terminal_turns, notification, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_turn_end_dlgt_did_not_keep_lets_a_later_copy_through() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        // dlgt has no room for the first copy of the end.
+        let handler: NotificationHandler =
+            Arc::new(move |_message, _bytes| handler_calls.fetch_add(1, Ordering::Relaxed) > 0);
+        let terminal_turns = Arc::new(Mutex::new(HashSet::new()));
+        let completed = json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread",
+                "turn": {"id": "turn", "status": "completed", "items": []},
+            },
+        });
+        let started = json!({
+            "method": "turn/started",
+            "params": {"threadId": "thread", "turn": {"id": "turn", "items": []}},
+        });
+        dispatch_notification(&handler, &terminal_turns, completed.clone(), 0);
+        dispatch_notification(&handler, &terminal_turns, started, 0);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the turn is not counted ended"
+        );
+        dispatch_notification(&handler, &terminal_turns, completed.clone(), 0);
+        dispatch_notification(&handler, &terminal_turns, completed, 0);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "the kept copy ends the turn"
+        );
     }
 
     #[test]

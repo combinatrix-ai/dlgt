@@ -19,6 +19,15 @@
 #                                            acknowledgement starts a turn
 #                                            nobody submitted, held until
 #                                            interrupted
+#   DLGT_FAKE_LARGE_END_BEFORE_ACK=<bytes>   ending turn N with a final
+#                                            message of that many bytes
+#   DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK=<count>x<bytes>
+#                                            then reports the ends of that
+#                                            many other turns, each with a
+#                                            final message of that many bytes
+# DLGT_FAKE_THREAD_READ_ENDED_AFTER=N makes thread/read, after its first N
+# reads since the last turn/start, report the thread idle and each turn that
+# ended completed.
 # DLGT_FAKE_FOREIGN_ERROR_AT_TURN=N reports errors of another turn while turn
 # N runs.
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
@@ -45,6 +54,7 @@ turns=0
 finished=
 holding=0
 asking=0
+reads=0
 
 reply() {
   printf '{"id":%s,"result":%s}\n' "$id" "$1"
@@ -73,6 +83,18 @@ withdraw_when_asked() {
     finish withdrawn
   ) &
   unset DLGT_FAKE_WITHDRAW_FILE
+}
+# Report the ends of the turns named after the first argument, each with a
+# final message of that many bytes.
+large_ends() {
+  python3 -c '
+import json, sys
+thread, size = sys.argv[1], int(sys.argv[2])
+for turn in sys.argv[3:]:
+    item = {"type": "agentMessage", "id": "msg-" + turn, "text": "Z" * size}
+    end = {"threadId": thread, "turn": {"id": turn, "status": "completed", "items": [item]}}
+    print(json.dumps({"method": "turn/completed", "params": end}, separators=(",", ":")))
+' "$thread" "$@"
 }
 finish_empty() {
   notify turn/completed "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"items\":[]}}"
@@ -122,12 +144,23 @@ while IFS= read -r line; do
       ;;
     *'"method":"thread/read"'*)
       if [ -n "${DLGT_FAKE_THREAD_READ_LOG:-}" ]; then echo read >>"$DLGT_FAKE_THREAD_READ_LOG"; fi
-      reply '{"thread":{"status":{"type":"active"},"turns":[]}}'
+      reads=$((reads + 1))
+      if [ -n "${DLGT_FAKE_THREAD_READ_ENDED_AFTER:-}" ] \
+        && [ "$reads" -gt "$DLGT_FAKE_THREAD_READ_ENDED_AFTER" ] && [ "$holding" = 0 ]; then
+        ended=
+        for ended_turn in $finished; do
+          ended="$ended${ended:+,}{\"id\":\"$ended_turn\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"msg-read\",\"text\":\"recovered:$ended_turn\"}]}"
+        done
+        reply "{\"thread\":{\"status\":{\"type\":\"idle\"},\"turns\":[$ended]}}"
+      else
+        reply '{"thread":{"status":{"type":"active"},"turns":[]}}'
+      fi
       ;;
     *'"method":"model/list"'*) reply '{"data":[{"id":"fake-codex"}],"nextCursor":null}' ;;
     *'"method":"turn/start"'*)
       turns=$((turns + 1))
       turn=turn-$turns
+      reads=0
       text=$(text_of)
       if [ -n "${DLGT_FAKE_DELAY_TURN_START_ACK:-}" ]; then
         if [ -n "${DLGT_FAKE_TURN_START_SEEN:-}" ]; then
@@ -145,7 +178,18 @@ while IFS= read -r line; do
       fi
       if [ "$turns" = "${DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN:-}" ]; then
         notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[]}}"
-        finish "fake:$text"
+        if [ -n "${DLGT_FAKE_LARGE_END_BEFORE_ACK:-}" ]; then
+          large_ends "$DLGT_FAKE_LARGE_END_BEFORE_ACK" "$turn"
+          finished="$finished $turn"
+          holding=0
+        else
+          finish "fake:$text"
+        fi
+        if [ -n "${DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK:-}" ]; then
+          # One argument per foreign turn.
+          large_ends "${DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK#*x}" \
+            $(seq -f 'turn-foreign-%g' 1 "${DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK%x*}")
+        fi
         if [ "$turns" = "${DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN:-}" ]; then
           foreign_item='{"type":"agentMessage","id":"msg-foreign","text":"WRONG"}'
           notify turn/started "{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-foreign\",\"items\":[]}}"

@@ -101,9 +101,10 @@ pub struct CodexTurns {
 
 /// Notifications held while an execution waits for its `turn/start`
 /// response, within [`HELD_REPORT_LIMIT`] and [`HELD_REPORT_BYTES`]. Past
-/// either bound the oldest report that does not end a turn is dropped
-/// first, so the report that ends the execution's own turn is the last to
-/// go.
+/// either bound the oldest reports that do not end a turn make room for a
+/// newer one. A held turn's end is never dropped, since the transport counts
+/// a turn ended once dlgt keeps its end; one there is no room for is refused
+/// instead, and the transport lets a later copy of it through.
 #[derive(Debug, Default)]
 struct HeldReports {
     reports: VecDeque<Report>,
@@ -113,25 +114,49 @@ struct HeldReports {
     dropped: bool,
 }
 
+/// What holding one report did.
+struct Holding {
+    /// The report is held.
+    kept: bool,
+    /// The first report since the reports were last taken was dropped: this
+    /// one, or an older one to make room for it.
+    first_drop: bool,
+}
+
 impl HeldReports {
-    /// Hold `report`, dropping what the bounds require, and report whether
-    /// that dropped the first report since the reports were last taken.
-    fn hold(&mut self, report: Report) -> bool {
-        self.bytes += report.bytes;
-        self.reports.push_back(report);
+    /// Hold `report` if the bounds leave room for it once every older report
+    /// that does not end a turn is dropped, and drop what they then require.
+    fn hold(&mut self, report: Report) -> Holding {
         let dropped_before = self.dropped;
+        let (ends, ends_bytes) = self
+            .reports
+            .iter()
+            .filter(|held| held.ends_turn())
+            .fold((0, 0), |(count, bytes), held| {
+                (count + 1, bytes + held.bytes)
+            });
+        let kept = ends < HELD_REPORT_LIMIT && ends_bytes + report.bytes <= HELD_REPORT_BYTES;
+        if kept {
+            self.bytes += report.bytes;
+            self.reports.push_back(report);
+        } else {
+            self.dropped = true;
+        }
+        // The check above leaves room for the new report once every older
+        // report that does not end a turn is gone.
         while self.reports.len() > HELD_REPORT_LIMIT || self.bytes > HELD_REPORT_BYTES {
-            let oldest = self
-                .reports
-                .iter()
-                .position(|held| !held.ends_turn())
-                .unwrap_or(0);
+            let Some(oldest) = self.reports.iter().position(|held| !held.ends_turn()) else {
+                break;
+            };
             if let Some(dropped) = self.reports.remove(oldest) {
                 self.bytes -= dropped.bytes;
                 self.dropped = true;
             }
         }
-        self.dropped && !dropped_before
+        Holding {
+            kept,
+            first_drop: self.dropped && !dropped_before,
+        }
     }
 
     /// The held reports, oldest first, leaving none held.
@@ -397,25 +422,29 @@ fn notice(state: &mut State, key: SessionKey, execution: Option<i64>, text: Opti
 /// Apply one Codex app-server notification to the Session. One that names a
 /// turn this generation has not bound waits while the active execution waits
 /// for its `turn/start` response: it may be that execution's own turn.
+/// Returns whether dlgt kept the notification, which it does unless there
+/// was no room to hold it.
 pub fn apply_notification(
     state: &mut State,
     lease: GenLease,
     turns: &mut CodexTurns,
     report: Report,
-) -> Result<()> {
+) -> Result<bool> {
     let session = state
         .session(lease.key())
         .context("session disappeared while handling Codex notification")?;
     state.touch_provider(lease.key());
     if names_unbound_turn(&session, turns, &report.message)? && awaits_turn_start(state, lease) {
-        if turns.held.hold(report)
+        let holding = turns.held.hold(report);
+        if holding.first_drop
             && let Some(execution) = state.active_execution(lease)
         {
             state.record_execution_event(execution, "provider.held_reports_dropped");
         }
-        return Ok(());
+        return Ok(holding.kept);
     }
-    apply_to_bound(state, lease, turns, &session, report.message)
+    apply_to_bound(state, lease, turns, &session, report.message)?;
+    Ok(true)
 }
 
 /// Bind the turn Codex named in its `turn/start` response to `execution`,
@@ -437,7 +466,7 @@ pub fn bind_turn(
     let mut applied = Ok(());
     for report in turns.held.take() {
         if bound && turn_named(&report.message) == Some(provider_turn_id) {
-            applied = applied.and(apply_notification(state, lease, turns, report));
+            applied = applied.and(apply_notification(state, lease, turns, report).map(|_| ()));
         } else {
             record_unmatched(state, lease.key(), &report.message);
         }
@@ -897,7 +926,7 @@ mod tests {
         store: &mut State,
         selector: &str,
         message: &serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let lease = store.lease(store.key(selector));
         apply_notification(
             store,
@@ -911,7 +940,7 @@ mod tests {
         store: &mut State,
         turns: &mut CodexTurns,
         message: &serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let lease = store.lease(store.key("codex:thread-1"));
         apply_notification(store, lease, turns, Report::as_sent(message.clone()))
     }
@@ -1787,6 +1816,107 @@ mod tests {
         assert!(
             said(&store).is_empty(),
             "another turn's items stay unmatched"
+        );
+    }
+
+    /// Apply `message` and say whether dlgt kept it.
+    fn kept(store: &mut State, turns: &mut CodexTurns, message: &serde_json::Value) -> bool {
+        apply(store, turns, message)
+            .unwrap_or_else(|error| panic!("failed to apply {message}: {error}"))
+    }
+
+    #[test]
+    fn a_held_turns_end_outlasts_the_ends_of_other_turns_past_the_count_bound() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let own = [
+            started("provider-turn"),
+            completed("provider-turn", "final answer"),
+        ];
+        apply_all(&mut store, &mut turns, &own);
+        let others = (0..HELD_REPORT_LIMIT)
+            .map(|index| {
+                kept(
+                    &mut store,
+                    &mut turns,
+                    &completed(&format!("other-{index}"), "b"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(others[..HELD_REPORT_LIMIT - 1].iter().all(|&kept| kept));
+        assert!(
+            !others[HELD_REPORT_LIMIT - 1],
+            "no room is left for one more turn's end"
+        );
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("final answer"))
+        );
+    }
+
+    #[test]
+    fn a_held_turns_end_outlasts_the_ends_of_other_turns_past_the_byte_bound() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let own = [
+            started("provider-turn"),
+            completed("provider-turn", "final answer"),
+        ];
+        apply_all(&mut store, &mut turns, &own);
+        let large = "y".repeat(900 * 1024);
+        let others = (0..5)
+            .map(|index| {
+                kept(
+                    &mut store,
+                    &mut turns,
+                    &completed(&format!("other-{index}"), &large),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(others, [true, true, true, true, false]);
+        assert!(turns.held.bytes <= HELD_REPORT_BYTES);
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message()),
+            (TurnState::Completed, Some("final answer"))
+        );
+    }
+
+    #[test]
+    fn a_turns_end_too_large_to_hold_is_refused_and_a_later_copy_ends_the_turn() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let text = "x".repeat(HELD_REPORT_BYTES);
+        apply_all(&mut store, &mut turns, &[started("provider-turn")]);
+        assert!(
+            !kept(&mut store, &mut turns, &completed("provider-turn", &text)),
+            "the end alone passes the bound"
+        );
+        assert_eq!(dropped_reports(&store), 1);
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+        assert_eq!(
+            store.execution_of(execution).map(ExecView::state),
+            Some(TurnState::Running)
+        );
+
+        // The copy Codex sends again, or the one its thread's record yields.
+        assert!(kept(
+            &mut store,
+            &mut turns,
+            &completed("provider-turn", &text)
+        ));
+        let result = result_of(&store, "turn_1");
+        assert_eq!(
+            (result.status(), result.final_message().map(str::len)),
+            (TurnState::Completed, Some(text.len()))
         );
     }
 

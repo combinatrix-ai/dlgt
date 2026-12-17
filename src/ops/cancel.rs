@@ -157,9 +157,14 @@ impl Daemon {
                     if let Some(provider_turn_id) = provider_turn_id {
                         if let Err(error) = control.interrupt_turn(&thread_id, &provider_turn_id) {
                             // Codex refuses to interrupt a turn that ended on
-                            // its own while the interrupt was on its way:
-                            // only a refusal for a turn it still runs fails
-                            // the Session.
+                            // its own while the interrupt was on its way, and
+                            // dlgt may not have kept the end it reported. An
+                            // end dlgt keeps settles the cancel; only a
+                            // refusal for a turn Codex still runs fails the
+                            // Session.
+                            if control.reconcile_turn(&thread_id, &provider_turn_id) {
+                                return;
+                            }
                             let message = sanitize_message(&error.to_string());
                             let failed = hub.with(|state| {
                                 matches!(codex_interrupt(state, execution), CodexInterrupt::Turn(_))

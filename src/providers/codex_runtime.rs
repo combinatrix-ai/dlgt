@@ -46,8 +46,13 @@ impl Daemon {
                             },
                         )
                     });
-                    if let Some(Err(error)) = applied {
-                        eprintln!("dlgt failed to apply Codex notification: {error:#}");
+                    match applied {
+                        Some(Ok(kept)) => return kept,
+                        Some(Err(error)) => {
+                            eprintln!("dlgt failed to apply Codex notification: {error:#}");
+                            return false;
+                        }
+                        None => {}
                     }
                 }
             }
