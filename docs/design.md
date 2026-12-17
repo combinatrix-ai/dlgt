@@ -232,7 +232,10 @@ matching execution even when it carries no agent message. Dlgt records an
 empty `final_text` with `final_text_source: "missing"`; later completion
 notifications cannot replace that result. After `turn/start`, dlgt also polls
 `thread/read` every 250 ms to reconcile terminal turns whose notifications
-were missed. It requires two consecutive reads for a non-completed status.
+were missed. The record shows a turn over when it completed, even while the
+thread already runs the next turn, or when it failed or was interrupted and
+the thread is idle or has started a later turn. It requires two consecutive
+reads for a non-completed status.
 
 ## Claude lifecycle observation
 

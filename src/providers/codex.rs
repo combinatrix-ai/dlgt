@@ -422,12 +422,10 @@ impl CodexConnection {
                     );
                     match response {
                         Ok(response) => {
-                            if let Some(turn) = terminal_turn(&response, &turn_id) {
-                                if terminal_reconciliation_ready(
-                                    &mut pending_terminal_status,
-                                    &turn,
-                                ) {
-                                    connection.dispatch_reconciled(&thread_id, turn);
+                            if let Some(turn) = ended_turn(&response, &turn_id) {
+                                if terminal_reconciliation_ready(&mut pending_terminal_status, turn)
+                                {
+                                    connection.dispatch_reconciled(&thread_id, turn.clone());
                                     return;
                                 }
                             } else {
@@ -457,9 +455,9 @@ impl CodexConnection {
                 json!({"threadId": thread_id, "includeTurns": true}),
                 TURN_RECONCILE_READ_TIMEOUT,
             )
-            && let Some(turn) = terminal_turn(&response, turn_id)
+            && let Some(turn) = ended_turn(&response, turn_id)
         {
-            self.dispatch_reconciled(thread_id, turn);
+            self.dispatch_reconciled(thread_id, turn.clone());
         }
         is_terminal(&self.terminal_turns, thread_id, turn_id)
     }
@@ -887,29 +885,27 @@ fn is_terminal(terminal_turns: &TerminalTurns, thread_id: &str, turn_id: &str) -
         .is_ok_and(|turns| turns.contains(&(thread_id.to_owned(), turn_id.to_owned())))
 }
 
-fn terminal_turn(response: &Value, turn_id: &str) -> Option<Value> {
-    if !matches!(
+/// The record of `turn_id` in a `thread/read` response, when it shows the
+/// turn over: completed, or failed or interrupted with nothing left running
+/// it, because the thread is idle or a later turn has started. A completed
+/// turn is over even while the thread runs the next one.
+fn ended_turn<'a>(response: &'a Value, turn_id: &str) -> Option<&'a Value> {
+    let turns = response.pointer("/thread/turns")?.as_array()?;
+    let position = turns
+        .iter()
+        .rposition(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))?;
+    let turn = turns.get(position)?;
+    let thread_idle = matches!(
         response
             .pointer("/thread/status/type")
             .and_then(Value::as_str),
         Some("idle" | "systemError")
-    ) {
-        return None;
+    );
+    match turn.get("status").and_then(Value::as_str)? {
+        "completed" => Some(turn),
+        "failed" | "interrupted" if thread_idle || position + 1 < turns.len() => Some(turn),
+        _ => None,
     }
-    response
-        .pointer("/thread/turns")?
-        .as_array()?
-        .iter()
-        .find(|turn| {
-            if turn.get("id").and_then(Value::as_str) != Some(turn_id) {
-                return false;
-            }
-            matches!(
-                turn.get("status").and_then(Value::as_str),
-                Some("failed" | "interrupted" | "completed")
-            )
-        })
-        .cloned()
 }
 
 fn terminal_reconciliation_ready(pending_status: &mut Option<String>, turn: &Value) -> bool {
@@ -951,7 +947,7 @@ mod tests {
 
     use super::{
         AwaitedReply, NotificationHandler, Pending, PendingRequest, WriteCommand, await_reply,
-        dispatch_notification, is_rollout_not_ready, terminal_reconciliation_ready, terminal_turn,
+        dispatch_notification, ended_turn, is_rollout_not_ready, terminal_reconciliation_ready,
         thread_name_set_params, transport_closed, writer_loop,
     };
     use crate::providers::Written;
@@ -1090,49 +1086,58 @@ mod tests {
     }
 
     #[test]
-    fn thread_read_only_reconciles_terminal_turns() {
-        let response = json!({
+    fn a_thread_record_shows_a_turn_over_once_nothing_runs_it() {
+        let status = |response: &serde_json::Value, turn: &str| {
+            ended_turn(response, turn).and_then(|turn| turn.get("status").cloned())
+        };
+        let idle = json!({
             "thread": {
                 "status": {"type": "idle"},
                 "turns": [
                     {"id": "running", "status": "inProgress"},
                     {"id": "done", "status": "failed", "error": {"message": "bad"}},
+                    {"id": "empty", "status": "completed", "items": []},
                 ],
             },
         });
-        assert!(terminal_turn(&response, "running").is_none());
-        assert_eq!(
-            terminal_turn(&response, "done").and_then(|turn| turn.get("status").cloned()),
-            Some(json!("failed"))
-        );
-        let active = json!({
+        assert_eq!(status(&idle, "running"), None);
+        assert_eq!(status(&idle, "done"), Some(json!("failed")));
+        assert_eq!(status(&idle, "empty"), Some(json!("completed")));
+        assert_eq!(status(&idle, "missing"), None);
+
+        // The thread runs a later turn: every turn before it is over.
+        let running_next = json!({
             "thread": {
                 "status": {"type": "active", "activeFlags": []},
-                "turns": [{"id": "done", "status": "completed"}],
+                "turns": [
+                    {"id": "completed", "status": "completed"},
+                    {"id": "interrupted", "status": "interrupted"},
+                    {"id": "next", "status": "inProgress"},
+                ],
             },
         });
-        assert!(terminal_turn(&active, "done").is_none());
-        let empty_completion = json!({
-            "thread": {
-                "status": {"type": "idle"},
-                "turns": [{"id": "done", "status": "completed", "items": []}],
-            },
-        });
+        assert_eq!(status(&running_next, "completed"), Some(json!("completed")));
         assert_eq!(
-            terminal_turn(&empty_completion, "done").and_then(|turn| turn.get("status").cloned()),
-            Some(json!("completed"))
+            status(&running_next, "interrupted"),
+            Some(json!("interrupted"))
         );
-        let successful_completion = json!({
-            "thread": {
-                "status": {"type": "idle"},
-                "turns": [{
-                    "id": "done",
-                    "status": "completed",
-                    "items": [{"type": "agentMessage", "text": "ok"}],
-                }],
-            },
-        });
-        assert!(terminal_turn(&successful_completion, "done").is_some());
+        assert_eq!(status(&running_next, "next"), None);
+
+        // The thread still runs and this turn is its last: only a completion
+        // says it is over.
+        for (last, over) in [
+            ("completed", true),
+            ("interrupted", false),
+            ("failed", false),
+        ] {
+            let active = json!({
+                "thread": {
+                    "status": {"type": "active", "activeFlags": []},
+                    "turns": [{"id": "last", "status": last}],
+                },
+            });
+            assert_eq!(status(&active, "last").is_some(), over, "{last}");
+        }
     }
 
     #[test]

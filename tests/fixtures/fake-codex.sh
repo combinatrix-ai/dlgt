@@ -30,8 +30,9 @@
 #                                            many other turns, each with a
 #                                            final message of that many bytes
 # DLGT_FAKE_THREAD_READ_ENDED_AFTER=N makes thread/read, after its first N
-# reads since the last turn/start, report the thread idle and each turn that
-# ended completed.
+# reads since the last turn/start, report each turn that ended completed and,
+# while a turn runs, that turn in progress and the thread active; with no turn
+# running the thread is idle.
 # DLGT_FAKE_FOREIGN_ERROR_AT_TURN=N reports errors of another turn while turn
 # N runs.
 # DLGT_FAKE_REJECT_FINISHED_INTERRUPT=1 refuses turn/interrupt for a turn that
@@ -157,12 +158,17 @@ while IFS= read -r line; do
       if [ -n "${DLGT_FAKE_THREAD_READ_LOG:-}" ]; then echo read >>"$DLGT_FAKE_THREAD_READ_LOG"; fi
       reads=$((reads + 1))
       if [ -n "${DLGT_FAKE_THREAD_READ_ENDED_AFTER:-}" ] \
-        && [ "$reads" -gt "$DLGT_FAKE_THREAD_READ_ENDED_AFTER" ] && [ "$holding" = 0 ]; then
-        ended=
+        && [ "$reads" -gt "$DLGT_FAKE_THREAD_READ_ENDED_AFTER" ]; then
+        recorded=
         for ended_turn in $finished; do
-          ended="$ended${ended:+,}{\"id\":\"$ended_turn\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"msg-read\",\"text\":\"recovered:$ended_turn\"}]}"
+          recorded="$recorded${recorded:+,}{\"id\":\"$ended_turn\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"msg-read\",\"text\":\"recovered:$ended_turn\"}]}"
         done
-        reply "{\"thread\":{\"status\":{\"type\":\"idle\"},\"turns\":[$ended]}}"
+        thread_status=idle
+        if [ "$holding" = 1 ]; then
+          thread_status=active
+          recorded="$recorded${recorded:+,}{\"id\":\"$turn\",\"status\":\"inProgress\",\"items\":[]}"
+        fi
+        reply "{\"thread\":{\"status\":{\"type\":\"$thread_status\"},\"turns\":[$recorded]}}"
       else
         reply '{"thread":{"status":{"type":"active"},"turns":[]}}'
       fi

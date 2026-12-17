@@ -1139,6 +1139,29 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", followup, followup)
         self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
 
+    def test_a_cancel_settles_a_turn_the_thread_shows_completed_while_codex_runs_the_next(self) -> None:
+        h = self.harness
+        pid_file = h.root / "codex.pid"
+        # Codex starts its next turn as soon as it acknowledges this one, so
+        # every read shows the thread active, this turn completed, and the
+        # next one in progress.
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_START_AFTER_ACK": "1",
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "0",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_PID_FILE": str(pid_file),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["status"]), (2, "canceled"), latest)
+        # The process running the next turn was never stopped.
+        os.kill(int(pid_file.read_text().strip()), 0)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-active", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
     def test_a_turn_end_held_before_its_start_response_outlasts_the_ends_of_other_turns(self) -> None:
         for ends in ("1024x1", f"5x{900 * 1024}"):
             with self.subTest(ends=ends):
