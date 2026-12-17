@@ -57,6 +57,11 @@ enum WriteCommand {
     Close,
 }
 
+/// The provider turns a connection saw end, by thread and turn ID: an
+/// app-server can report the turns of other threads than the Session's, and
+/// a turn ID names a turn only within its thread.
+type TerminalTurns = Arc<Mutex<HashSet<(String, String)>>>;
+
 pub struct CodexConnection {
     pid: u32,
     writer: Sender<WriteCommand>,
@@ -64,7 +69,7 @@ pub struct CodexConnection {
     pending: Pending,
     next_id: AtomicU64,
     handler: NotificationHandler,
-    terminal_turns: Arc<Mutex<HashSet<String>>>,
+    terminal_turns: TerminalTurns,
     stderr_tail: Arc<Mutex<String>>,
     _reaper_registration: Registration,
 }
@@ -345,7 +350,7 @@ impl CodexConnection {
                     };
                     // The turn's own terminal notification already settled
                     // it; reconciling it again is only load.
-                    if is_terminal(&connection.terminal_turns, &turn_id) {
+                    if is_terminal(&connection.terminal_turns, &thread_id, &turn_id) {
                         return;
                     }
                     // Bounded so a worker notices its turn settled soon after,
@@ -590,7 +595,7 @@ fn dispatch_message(
     writer: &Sender<WriteCommand>,
     pending: &Pending,
     handler: &NotificationHandler,
-    terminal_turns: &Arc<Mutex<HashSet<String>>>,
+    terminal_turns: &TerminalTurns,
     message: Value,
 ) {
     if let Some(method) = message.get("method").and_then(Value::as_str)
@@ -658,36 +663,40 @@ fn dispatch_message(
 
 fn dispatch_notification(
     handler: &NotificationHandler,
-    terminal_turns: &Arc<Mutex<HashSet<String>>>,
+    terminal_turns: &TerminalTurns,
     message: Value,
 ) {
-    if message.get("method").and_then(Value::as_str) == Some("turn/started")
-        && let Some(turn_id) = message.pointer("/params/turn/id").and_then(Value::as_str)
-        && is_terminal(terminal_turns, turn_id)
+    let method = message.get("method").and_then(Value::as_str);
+    let thread_id = message
+        .pointer("/params/threadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let turn_id = message.pointer("/params/turn/id").and_then(Value::as_str);
+    if method == Some("turn/started")
+        && let Some(turn_id) = turn_id
+        && is_terminal(terminal_turns, thread_id, turn_id)
     {
         return;
     }
-    if message.get("method").and_then(Value::as_str) == Some("turn/completed") {
-        let turn = message.pointer("/params/turn");
-        if let Some(turn_id) = turn.and_then(|turn| turn.get("id")).and_then(Value::as_str)
-            && !mark_terminal_once(terminal_turns, turn_id)
-        {
-            return;
-        }
+    if method == Some("turn/completed")
+        && let Some(turn_id) = turn_id
+        && !mark_terminal_once(terminal_turns, thread_id, turn_id)
+    {
+        return;
     }
     handler(message);
 }
 
-fn mark_terminal_once(terminal_turns: &Arc<Mutex<HashSet<String>>>, turn_id: &str) -> bool {
-    terminal_turns
-        .lock()
-        .map_or(true, |mut turns| turns.insert(turn_id.to_owned()))
+fn mark_terminal_once(terminal_turns: &TerminalTurns, thread_id: &str, turn_id: &str) -> bool {
+    terminal_turns.lock().map_or(true, |mut turns| {
+        turns.insert((thread_id.to_owned(), turn_id.to_owned()))
+    })
 }
 
-fn is_terminal(terminal_turns: &Arc<Mutex<HashSet<String>>>, turn_id: &str) -> bool {
+fn is_terminal(terminal_turns: &TerminalTurns, thread_id: &str, turn_id: &str) -> bool {
     terminal_turns
         .lock()
-        .is_ok_and(|turns| turns.contains(turn_id))
+        .is_ok_and(|turns| turns.contains(&(thread_id.to_owned(), turn_id.to_owned())))
 }
 
 fn terminal_turn(response: &Value, turn_id: &str) -> Option<Value> {
@@ -846,6 +855,38 @@ mod tests {
         dispatch_notification(&handler, &terminal_turns, notification.clone());
         dispatch_notification(&handler, &terminal_turns, notification);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_turn_another_thread_ended_never_hides_a_turn_with_its_id() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: NotificationHandler = Arc::new(move |_message| {
+            handler_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let terminal_turns = Arc::new(Mutex::new(HashSet::new()));
+        let completed = |thread: &str| {
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": thread,
+                    "turn": {"id": "turn", "status": "completed", "items": []},
+                },
+            })
+        };
+        let started = json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread",
+                "turn": {"id": "turn", "status": "inProgress", "items": []},
+            },
+        });
+        dispatch_notification(&handler, &terminal_turns, completed("subagent"));
+        dispatch_notification(&handler, &terminal_turns, started);
+        dispatch_notification(&handler, &terminal_turns, completed("thread"));
+        dispatch_notification(&handler, &terminal_turns, completed("thread"));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[test]
