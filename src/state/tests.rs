@@ -2082,6 +2082,41 @@ fn open_ids(store: &State, key: SessionKey) -> Vec<String> {
 }
 
 #[test]
+fn reading_a_request_shares_its_answer_and_draft_instead_of_copying_them() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let execution = running(&store, key);
+    let mut draft = approval_draft("7");
+    draft.input = json!({"content": "c".repeat(2 * 1024 * 1024)});
+    let id = store
+        .open_request(execution, draft)
+        .unwrap_or_else(|| panic!("r1 was not opened"));
+    let reason: Arc<str> = Arc::from("a".repeat(2 * 1024 * 1024));
+    let answer = Answer::Deny {
+        message: Some(Arc::clone(&reason)),
+    };
+    assert!(matches!(
+        store.begin_request_answer(key, &id, &answer),
+        Some(AnswerClaim::Started(_))
+    ));
+    let reason_of = |record: &RequestRecord| match &record.answer_attempt {
+        Some(Answer::Deny {
+            message: Some(message),
+        }) => Arc::clone(message),
+        other => panic!("{id} has no denial in progress: {other:?}"),
+    };
+
+    let stored = store
+        .request(key, &id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is gone"));
+    let offered = store.open_requests(key);
+    assert!(Arc::ptr_eq(&reason_of(&stored), &reason));
+    assert!(Arc::ptr_eq(&reason_of(&offered[0]), &reason));
+    assert!(Arc::ptr_eq(&stored.draft, &offered[0].draft));
+}
+
+#[test]
 fn a_withdrawn_request_keeps_its_receipt_but_is_never_offered_or_answered_again() {
     let mut store = busy_store();
     let key = store.key("codex:thread-1");

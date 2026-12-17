@@ -1,6 +1,8 @@
 //! Requests: input that only the caller can give. A Session is `blocked`
 //! while the execution it runs has at least one pending Request.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 
 use crate::error::fail;
@@ -41,19 +43,21 @@ impl RequestKind {
     }
 }
 
-/// What the caller said.
+/// What the caller said. Its text and JSON are shared, not copied, by the
+/// Request that keeps it: an answer can be megabytes, and the Request is
+/// read and cloned inside the Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Allow,
-    Deny { message: Option<String> },
-    Text(String),
+    Deny { message: Option<Arc<str>> },
+    Text(Arc<str>),
     Choice(usize),
-    Json(Value),
+    Json(Arc<Value>),
 }
 
 impl Answer {
     pub fn parse(params: &Value) -> Result<Self> {
-        let text = |name: &str| params.get(name).and_then(Value::as_str).map(str::to_owned);
+        let text = |name: &str| params.get(name).and_then(Value::as_str).map(Arc::from);
         match params.get("decision").and_then(Value::as_str) {
             Some("allow") => Ok(Self::Allow),
             Some("deny") => Ok(Self::Deny {
@@ -81,7 +85,7 @@ impl Answer {
                 .get("json")
                 .filter(|value| value.is_object())
                 .cloned()
-                .map(Self::Json)
+                .map(|value| Self::Json(Arc::new(value)))
                 .ok_or_else(|| {
                     crate::error::coded(
                         crate::error::Code::InvalidArgument,
@@ -179,7 +183,9 @@ pub struct RequestRecord {
     /// The execution the Request blocks.
     execution: Option<ExecLease>,
     pub created_at_ms: i64,
-    pub draft: RequestDraft,
+    /// Never changes once opened, and shared by every copy of the record:
+    /// the provider's own input it carries for the reply can be large.
+    pub draft: Arc<RequestDraft>,
     pub resolution: Option<Resolution>,
     pub answer_state: AnswerState,
     pub answer_attempt: Option<Answer>,
@@ -399,7 +405,7 @@ impl RequestRecord {
                     return Ok((outcome, json!({"action": "accept"})));
                 }
                 let content = match answer {
-                    Answer::Json(value) => form_object(Some(value))?,
+                    Answer::Json(value) => form_object(Some(value.as_ref()))?,
                     Answer::Text(text) => form_object(serde_json::from_str(text).ok().as_ref())?,
                     _ => form_object(None)?,
                 };
@@ -417,7 +423,7 @@ impl RequestRecord {
             }
             ProviderRequest::AcpElicitation { schema } => {
                 let content = match answer {
-                    Answer::Json(value) => form_object(Some(value))?,
+                    Answer::Json(value) => form_object(Some(value.as_ref()))?,
                     _ => form_object(None)?,
                 };
                 validate_form_answer(schema, &content)?;
@@ -429,7 +435,7 @@ impl RequestRecord {
 
     fn answer_text(&self, answer: &Answer) -> Result<String> {
         match answer {
-            Answer::Text(text) => Ok(text.clone()),
+            Answer::Text(text) => Ok(text.to_string()),
             Answer::Choice(choice) => {
                 self.draft.choices.get(choice - 1).cloned().ok_or_else(|| {
                     crate::error::coded(
@@ -520,7 +526,7 @@ impl RequestDraft {
             id: "r999999999999".to_owned(),
             execution: None,
             created_at_ms: i64::MAX,
-            draft: self.clone(),
+            draft: Arc::new(self.clone()),
             resolution: None,
             answer_state: AnswerState::Pending,
             answer_attempt: None,
@@ -591,7 +597,7 @@ impl RequestTable {
             id: id.clone(),
             execution,
             created_at_ms: now_ms,
-            draft,
+            draft: Arc::new(draft),
             resolution: None,
             answer_state: AnswerState::Pending,
             answer_attempt: None,
@@ -994,7 +1000,7 @@ mod tests {
             None,
             1,
         );
-        assert!(approval.reply(&Answer::Text("x".to_owned())).is_err());
+        assert!(approval.reply(&Answer::Text("x".into())).is_err());
         assert!(question.reply(&Answer::Allow).is_err());
         assert!(question.reply(&Answer::Choice(3)).is_err());
     }
@@ -1017,7 +1023,7 @@ mod tests {
         assert_eq!(allow, json!({"behavior": "allow", "updatedInput": input}));
         let (_, deny) = record
             .reply(&Answer::Deny {
-                message: Some("no".to_owned()),
+                message: Some("no".into()),
             })
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(deny, json!({"behavior": "deny", "message": "no"}));
@@ -1079,7 +1085,7 @@ mod tests {
         );
         assert_eq!(
             asked
-                .reply(&Answer::Text("green".to_owned()))
+                .reply(&Answer::Text("green".into()))
                 .unwrap_or_else(|e| panic!("{e}"))
                 .1,
             json!({"answers": {"color": {"answers": ["green"]}}})
@@ -1129,18 +1135,18 @@ mod tests {
         answer.insert(long_name.clone(), json!("v"));
         assert!(
             record
-                .reply(&Answer::Json(Value::Object(answer.clone())))
+                .reply(&Answer::Json(Value::Object(answer.clone()).into()))
                 .is_err()
         );
         answer.insert("plan".to_owned(), Value::Null);
         let (_, reply) = record
-            .reply(&Answer::Json(Value::Object(answer.clone())))
+            .reply(&Answer::Json(Value::Object(answer.clone()).into()))
             .unwrap_or_else(|error| panic!("a present null value was rejected: {error}"));
         assert_eq!(reply["content"]["plan"], Value::Null);
         answer.insert("field_0".to_owned(), json!(true));
         answer.insert("plan".to_owned(), json!("opaque-b93"));
         let (outcome, reply) = record
-            .reply(&Answer::Json(Value::Object(answer.clone())))
+            .reply(&Answer::Json(Value::Object(answer.clone()).into()))
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(outcome, Outcome::Answered);
         assert_eq!(
@@ -1151,12 +1157,16 @@ mod tests {
         answer.remove("field_16");
         assert!(
             record
-                .reply(&Answer::Json(Value::Object(answer.clone())))
+                .reply(&Answer::Json(Value::Object(answer.clone()).into()))
                 .is_err()
         );
         answer.insert("field_16".to_owned(), json!("v"));
         answer.insert("not_in_form".to_owned(), json!("v"));
-        assert!(record.reply(&Answer::Json(Value::Object(answer))).is_err());
+        assert!(
+            record
+                .reply(&Answer::Json(Value::Object(answer).into()))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1319,7 +1329,7 @@ mod tests {
         assert_eq!(
             Answer::parse(&json!({"decision": "json", "json": {"x": 1}}))
                 .unwrap_or_else(|error| panic!("{error}")),
-            Answer::Json(json!({"x": 1}))
+            Answer::Json(json!({"x": 1}).into())
         );
         assert!(Answer::parse(&json!({"decision": "json", "json": []})).is_err());
     }
@@ -1327,7 +1337,7 @@ mod tests {
     #[test]
     fn an_answer_is_replayable_only_after_provider_delivery() {
         let answer = Answer::Deny {
-            message: Some("reason".to_owned()),
+            message: Some("reason".into()),
         };
         let mut table = RequestTable::default();
         table.open(approval(ProviderRequest::CodexCommand), None, 1);
