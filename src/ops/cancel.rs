@@ -13,7 +13,7 @@ use crate::providers::codex::CodexConnection;
 use crate::providers::{AgentRuntime, ProviderProjection, sanitize_message};
 use crate::server::rpc::params_string;
 use crate::server::{Daemon, test_pause};
-use crate::state::{ExecLease, ExecView, Hub, LiveRuntime, State};
+use crate::state::{ExecLease, ExecView, FrozenResult, Hub, LiveRuntime, State};
 
 /// How long a provider gets to acknowledge a control request it normally
 /// answers at once.
@@ -76,36 +76,13 @@ impl Daemon {
         {
             return Err(error);
         }
-        loop {
-            let settled = self.hub.with(|state| {
-                if !state.cancel_execution_complete(execution) {
-                    return Ok(None);
-                }
-                // The result is rendered once the lock is released.
-                let result = state
-                    .execution_of(execution)
-                    .and_then(ExecView::result)
-                    .cloned()
-                    .context("captured execution disappeared while cancellation was in progress")?;
-                Ok::<_, anyhow::Error>(Some(result))
-            })?;
-            if let Some(result) = settled {
-                let current = self.session(execution.key())?;
-                return Ok(json!({
-                    "session": self.public_session(execution.key(), &current),
-                    "canceled": result.status() == TurnState::Canceled,
-                    "result": public_result(&result),
-                }));
-            }
-            if Instant::now() >= deadline {
-                fail!(
-                    CancelTimeout,
-                    "cancellation continues for execution {}",
-                    execution.seq()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let result = await_cancel(&self.hub, execution, deadline)?;
+        let current = self.session(execution.key())?;
+        Ok(json!({
+            "session": self.public_session(execution.key(), &current),
+            "canceled": result.status() == TurnState::Canceled,
+            "result": public_result(&result),
+        }))
     }
 
     /// Record the cancel intent, close pending Requests, and ask the provider
@@ -313,6 +290,30 @@ impl Daemon {
     }
 }
 
+/// Wait until the cancel of `execution` settles: its result is final and the
+/// provider side has quiesced, so the execution no longer owns its Session.
+/// The result is shared rather than copied, for rendering once the lock is
+/// released.
+fn await_cancel(hub: &Hub, execution: ExecLease, deadline: Instant) -> Result<Arc<FrozenResult>> {
+    let settled = hub.wait_until(deadline, |state| {
+        let Some(view) = state.execution_of(execution) else {
+            // Gone: nothing will ever settle it.
+            return Some(None);
+        };
+        state
+            .cancel_execution_complete(execution)
+            .then(|| view.result().cloned())
+    });
+    let Some(result) = settled else {
+        fail!(
+            CancelTimeout,
+            "cancellation continues for execution {}",
+            execution.seq()
+        );
+    };
+    result.context("captured execution disappeared while cancellation was in progress")
+}
+
 /// Record the cancel of `execution` with the number of provider controls it
 /// still has to dispatch.
 fn claim_cancel(state: &mut State, execution: ExecLease, controls: usize) -> Result<()> {
@@ -407,12 +408,15 @@ pub(crate) fn spawn_claude_cancel_control(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use serde_json::{Value, json};
 
-    use super::{CodexInterrupt, claim_cancel, codex_interrupt};
+    use super::{CodexInterrupt, await_cancel, claim_cancel, codex_interrupt};
+    use crate::error::{Code, code_of};
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
     use crate::providers::codex_events::{CodexTurns, Report, apply_notification, bind_turn};
-    use crate::state::{ExecLease, ExecView, NewSession, State};
+    use crate::state::{ExecLease, ExecView, Hub, NewSession, State};
 
     /// A Codex Session whose first execution waits for the `turn/start`
     /// response that names its turn.
@@ -473,6 +477,85 @@ mod tests {
                 .read_events(Some(execution.key()), 0)
                 .iter()
                 .any(|event| event.kind == "provider.quiesced")
+        );
+    }
+
+    /// The Session's public state, as a caller reads it.
+    fn session_state(hub: &Hub) -> Option<SessionState> {
+        hub.with(|state| {
+            state
+                .get_session("codex:thread-1")
+                .map(|session| session.state)
+        })
+    }
+
+    #[test]
+    fn a_cancel_returns_its_frozen_result_once_the_provider_quiesces() {
+        let (mut store, _, execution) = awaiting_start();
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        let hub = Hub::new(store);
+
+        // The canceled result is final while the provider side still runs,
+        // and the cancel does not return on it alone.
+        assert_eq!(
+            hub.with(|state| state.execution_of(execution).map(ExecView::state)),
+            Some(TurnState::Canceled)
+        );
+        assert_eq!(session_state(&hub), Some(SessionState::Quiescing));
+        let early = await_cancel(&hub, execution, Instant::now() + Duration::from_millis(20))
+            .err()
+            .unwrap_or_else(|| panic!("the cancel returned before the provider quiesced"));
+        assert_eq!(code_of(&early), Some(Code::CancelTimeout));
+        assert_eq!(early.to_string(), "cancellation continues for execution 1");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (settled, quiesced) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                await_cancel(&hub, execution, deadline).map(|result| (result, Instant::now()))
+            });
+            hub.await_sleeper();
+            let quiesced = hub.with(|state| {
+                // The provider reports the interrupted turn, then the
+                // interrupt control settles.
+                state.settle_canceled_turn(execution, None);
+                state.finish_cancel_control(execution);
+                Instant::now()
+            });
+            let settled = waiter
+                .join()
+                .unwrap_or_else(|_| panic!("the cancel waiter panicked"));
+            (settled, quiesced)
+        });
+        let (result, returned) =
+            settled.unwrap_or_else(|error| panic!("the cancel failed: {error:#}"));
+        assert_eq!(result.status(), TurnState::Canceled);
+        assert!(
+            returned.duration_since(quiesced) < Duration::from_secs(5),
+            "the cancel slept until its deadline"
+        );
+        assert_eq!(session_state(&hub), Some(SessionState::Idle));
+    }
+
+    #[test]
+    fn a_cancel_whose_execution_is_gone_fails_at_once() {
+        let (mut store, _, execution) = awaiting_start();
+        claim_cancel(&mut store, execution, 1)
+            .unwrap_or_else(|error| panic!("failed to cancel: {error}"));
+        store.evict_turn_for_test("turn_1");
+        let hub = Hub::new(store);
+
+        let started = Instant::now();
+        let error = await_cancel(&hub, execution, started + Duration::from_secs(10))
+            .err()
+            .unwrap_or_else(|| panic!("a cancel settled an execution that is gone"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the cancel waited for an execution that is gone"
+        );
+        assert_eq!(
+            error.to_string(),
+            "captured execution disappeared while cancellation was in progress"
         );
     }
 
