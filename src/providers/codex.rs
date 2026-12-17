@@ -40,7 +40,10 @@ const CALLER_REQUESTS: [&str; 5] = [
     "mcpServer/elicitation/request",
 ];
 
-type NotificationHandler = Arc<dyn Fn(Value) -> bool + Send + Sync>;
+/// Takes each message the app-server sent, with the bytes of the JSON line
+/// it came as, and says whether dlgt took it: a server request it refuses
+/// gets an error reply.
+type NotificationHandler = Arc<dyn Fn(Value, usize) -> bool + Send + Sync>;
 type OnResult = Box<dyn FnOnce(&Value) + Send>;
 
 struct PendingRequest {
@@ -131,7 +134,9 @@ impl CodexConnection {
                 );
                 fail_pending(&exit_pending, &reason);
                 exit_closed.store(true, Ordering::Release);
-                exit_handler(transport_closed(&reason));
+                let closed = transport_closed(&reason);
+                let bytes = wire_len(&closed);
+                exit_handler(closed, bytes);
             })?;
 
         let tail = Arc::clone(&stderr_tail);
@@ -169,12 +174,16 @@ impl CodexConnection {
                             &io_handler,
                             &io_terminal_turns,
                             message,
+                            line.len(),
                         ),
                         Err(error) => {
-                            io_handler(json!({
-                                "method": "dlgt/protocol/error",
-                                "params": {"message": error.to_string()},
-                            }));
+                            io_handler(
+                                json!({
+                                    "method": "dlgt/protocol/error",
+                                    "params": {"message": error.to_string()},
+                                }),
+                                line.len(),
+                            );
                         }
                     }
                 }
@@ -367,17 +376,20 @@ impl CodexConnection {
                                     &mut pending_terminal_status,
                                     &turn,
                                 ) {
+                                    let completed = json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": thread_id,
+                                            "turn": turn,
+                                            "source": "thread/read",
+                                        },
+                                    });
+                                    let bytes = wire_len(&completed);
                                     dispatch_notification(
                                         &connection.handler,
                                         &connection.terminal_turns,
-                                        json!({
-                                            "method": "turn/completed",
-                                            "params": {
-                                                "threadId": thread_id,
-                                                "turn": turn,
-                                                "source": "thread/read",
-                                            },
-                                        }),
+                                        completed,
+                                        bytes,
                                     );
                                     return;
                                 }
@@ -591,25 +603,30 @@ fn is_rollout_not_ready(message: &str) -> bool {
         || message.contains("rollout") && message.contains("is empty")
 }
 
+/// Route one message the app-server sent as a line of `wire_len` bytes.
 fn dispatch_message(
     writer: &Sender<WriteCommand>,
     pending: &Pending,
     handler: &NotificationHandler,
     terminal_turns: &TerminalTurns,
     message: Value,
+    wire_len: usize,
 ) {
     if let Some(method) = message.get("method").and_then(Value::as_str)
         && let Some(id) = message.get("id").cloned()
     {
         if CALLER_REQUESTS.contains(&method) {
-            let accepted = handler(json!({
-                "method": "dlgt/server/request",
-                "params": {
-                    "method": method,
-                    "id": id.clone(),
-                    "params": message.get("params"),
-                },
-            }));
+            let accepted = handler(
+                json!({
+                    "method": "dlgt/server/request",
+                    "params": {
+                        "method": method,
+                        "id": id.clone(),
+                        "params": message.get("params"),
+                    },
+                }),
+                wire_len,
+            );
             if !accepted {
                 let _ = queue_message(
                     writer,
@@ -627,10 +644,13 @@ fn dispatch_message(
                     "error": {"code": -32601, "message": "dlgt does not handle this server request"},
                 }),
             );
-            handler(json!({
-                "method": "dlgt/server/unsupported",
-                "params": {"method": method},
-            }));
+            handler(
+                json!({
+                    "method": "dlgt/server/unsupported",
+                    "params": {"method": method},
+                }),
+                wire_len,
+            );
         }
         return;
     }
@@ -657,7 +677,7 @@ fn dispatch_message(
         return;
     }
     if message.get("method").is_some() {
-        dispatch_notification(handler, terminal_turns, message);
+        dispatch_notification(handler, terminal_turns, message, wire_len);
     }
 }
 
@@ -665,6 +685,7 @@ fn dispatch_notification(
     handler: &NotificationHandler,
     terminal_turns: &TerminalTurns,
     message: Value,
+    wire_len: usize,
 ) {
     let method = message.get("method").and_then(Value::as_str);
     let thread_id = message
@@ -684,7 +705,24 @@ fn dispatch_notification(
     {
         return;
     }
-    handler(message);
+    handler(message, wire_len);
+}
+
+/// The bytes `message` takes as one compact JSON line, for a message dlgt
+/// built itself rather than read off the wire.
+pub(crate) fn wire_len(message: &Value) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, message).map_or(0, |()| counter.0)
 }
 
 fn mark_terminal_once(terminal_turns: &TerminalTurns, thread_id: &str, turn_id: &str) -> bool {
@@ -836,7 +874,7 @@ mod tests {
     fn duplicate_terminal_notifications_are_suppressed() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
-        let handler: NotificationHandler = Arc::new(move |_message| {
+        let handler: NotificationHandler = Arc::new(move |_message, _bytes| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -852,8 +890,8 @@ mod tests {
                 },
             },
         });
-        dispatch_notification(&handler, &terminal_turns, notification.clone());
-        dispatch_notification(&handler, &terminal_turns, notification);
+        dispatch_notification(&handler, &terminal_turns, notification.clone(), 0);
+        dispatch_notification(&handler, &terminal_turns, notification, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -861,7 +899,7 @@ mod tests {
     fn a_turn_another_thread_ended_never_hides_a_turn_with_its_id() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
-        let handler: NotificationHandler = Arc::new(move |_message| {
+        let handler: NotificationHandler = Arc::new(move |_message, _bytes| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -882,10 +920,10 @@ mod tests {
                 "turn": {"id": "turn", "status": "inProgress", "items": []},
             },
         });
-        dispatch_notification(&handler, &terminal_turns, completed("subagent"));
-        dispatch_notification(&handler, &terminal_turns, started);
-        dispatch_notification(&handler, &terminal_turns, completed("thread"));
-        dispatch_notification(&handler, &terminal_turns, completed("thread"));
+        dispatch_notification(&handler, &terminal_turns, completed("subagent"), 0);
+        dispatch_notification(&handler, &terminal_turns, started, 0);
+        dispatch_notification(&handler, &terminal_turns, completed("thread"), 0);
+        dispatch_notification(&handler, &terminal_turns, completed("thread"), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
@@ -893,7 +931,7 @@ mod tests {
     fn late_start_after_terminal_notification_is_suppressed() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
-        let handler: NotificationHandler = Arc::new(move |_message| {
+        let handler: NotificationHandler = Arc::new(move |_message, _bytes| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -916,8 +954,8 @@ mod tests {
                 "turn": {"id": "turn", "status": "inProgress", "items": []},
             },
         });
-        dispatch_notification(&handler, &terminal_turns, completed);
-        dispatch_notification(&handler, &terminal_turns, late_started);
+        dispatch_notification(&handler, &terminal_turns, completed, 0);
+        dispatch_notification(&handler, &terminal_turns, late_started, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -925,7 +963,7 @@ mod tests {
     fn completed_empty_turn_is_terminal() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
-        let handler: NotificationHandler = Arc::new(move |_message| {
+        let handler: NotificationHandler = Arc::new(move |_message, _bytes| {
             handler_calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -937,7 +975,7 @@ mod tests {
                 "turn": {"id": "turn", "status": "completed", "items": []},
             },
         });
-        dispatch_notification(&handler, &terminal_turns, incomplete);
+        dispatch_notification(&handler, &terminal_turns, incomplete, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         let empty_message = json!({
@@ -951,7 +989,7 @@ mod tests {
                 },
             },
         });
-        dispatch_notification(&handler, &terminal_turns, empty_message);
+        dispatch_notification(&handler, &terminal_turns, empty_message, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         let unfinished_final_message = json!({
@@ -968,7 +1006,7 @@ mod tests {
                 },
             },
         });
-        dispatch_notification(&handler, &terminal_turns, unfinished_final_message);
+        dispatch_notification(&handler, &terminal_turns, unfinished_final_message, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         let reconciled = json!({
@@ -982,7 +1020,7 @@ mod tests {
                 },
             },
         });
-        dispatch_notification(&handler, &terminal_turns, reconciled);
+        dispatch_notification(&handler, &terminal_turns, reconciled, 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 

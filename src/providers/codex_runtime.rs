@@ -23,7 +23,7 @@ impl Daemon {
         startup_timeout: Duration,
     ) -> Result<Arc<AgentRuntime>, LaunchError> {
         let event_hub = Arc::clone(&self.hub);
-        let handler = Arc::new(move |message: Value| {
+        let handler = Arc::new(move |message: Value, line_len: usize| {
             match message.get("method").and_then(Value::as_str) {
                 Some("dlgt/server/request") => {
                     return codex_events::open_server_request(&event_hub, lease, &message);
@@ -36,12 +36,13 @@ impl Daemon {
                     record_session_exit(&event_hub, lease, reason, None);
                 }
                 _ => {
+                    let report = codex_events::Report::new(message, line_len);
                     let applied = event_hub.with(|state| {
                         state.with_projection(
                             lease,
                             ProviderProjection::as_codex_mut,
                             |state, turns| {
-                                codex_events::apply_notification(state, lease, turns, message)
+                                codex_events::apply_notification(state, lease, turns, report)
                             },
                         )
                     });

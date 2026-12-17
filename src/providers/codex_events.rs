@@ -4,21 +4,82 @@
 use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::messages::{Decider, Decision, MessageBody};
 use crate::protocol::{SessionRecord, SessionState, TurnState};
 use crate::providers::ProviderProjection;
 use crate::providers::claude::{brief, input_summary};
+use crate::providers::codex::wire_len;
 use crate::requests::{ProviderRequest, RequestDraft, RequestKind};
 use crate::state::{ExecLease, GenLease, Hub, SessionKey, State};
 
 /// At most this many notifications are held while an execution waits for
 /// its `turn/start` response.
 const HELD_REPORT_LIMIT: usize = 1024;
-/// Held notifications together take at most this many bytes of JSON.
+/// Held notifications together take at most this many bytes as JSON lines.
 const HELD_REPORT_BYTES: usize = 4 * 1024 * 1024;
+
+/// A Codex notification made ready for the Hub before its lock is taken: a
+/// report that ends a turn keeps only what applying it reads, and `bytes` is
+/// what the report takes as one JSON line, escapes included.
+#[derive(Debug)]
+pub struct Report {
+    message: Value,
+    bytes: usize,
+}
+
+impl Report {
+    /// `line_len` is the size of the JSON line `message` came as.
+    pub fn new(mut message: Value, line_len: usize) -> Self {
+        let bytes = if compact_turn_end(&mut message) {
+            wire_len(&message)
+        } else {
+            line_len
+        };
+        Self { message, bytes }
+    }
+
+    /// The report `message` is when Codex sends it as one compact JSON line.
+    #[cfg(test)]
+    pub fn as_sent(message: Value) -> Self {
+        let line_len = wire_len(&message);
+        Self::new(message, line_len)
+    }
+
+    fn ends_turn(&self) -> bool {
+        self.message.get("method").and_then(Value::as_str) == Some("turn/completed")
+    }
+}
+
+/// Reduce the items of a report that ends a turn to its final agent message,
+/// all that applying it reads, moving that text rather than copying it.
+/// Returns whether the report was one to reduce.
+fn compact_turn_end(message: &mut Value) -> bool {
+    if message.get("method").and_then(Value::as_str) != Some("turn/completed") {
+        return false;
+    }
+    let Some(turn) = message.pointer_mut("/params/turn") else {
+        return false;
+    };
+    if !turn.is_object() {
+        return false;
+    }
+    let items = take_final_message(turn).map(|text| {
+        Value::Object(Map::from_iter([
+            ("type".to_owned(), Value::from("agentMessage")),
+            ("text".to_owned(), Value::String(text)),
+        ]))
+    });
+    if let Some(turn) = turn.as_object_mut() {
+        turn.insert(
+            "items".to_owned(),
+            Value::Array(items.into_iter().collect()),
+        );
+    }
+    true
+}
 
 /// What dlgt carries from one notification of a Codex generation to the
 /// next.
@@ -42,54 +103,31 @@ pub struct CodexTurns {
 /// response, within [`HELD_REPORT_LIMIT`] and [`HELD_REPORT_BYTES`]. Past
 /// either bound the oldest report that does not end a turn is dropped
 /// first, so the report that ends the execution's own turn is the last to
-/// go; a report that ends a turn is held with only the final agent message
-/// of its items, all that applying it reads.
+/// go.
 #[derive(Debug, Default)]
 struct HeldReports {
-    reports: VecDeque<HeldReport>,
-    /// The size of `reports` as JSON.
+    reports: VecDeque<Report>,
+    /// The size of `reports` as JSON lines.
     bytes: usize,
     /// A report was dropped since the reports were last taken.
     dropped: bool,
 }
 
-#[derive(Debug)]
-struct HeldReport {
-    message: Value,
-    size: usize,
-    ends_turn: bool,
-}
-
 impl HeldReports {
-    /// Hold `message`, dropping what the bounds require, and report whether
+    /// Hold `report`, dropping what the bounds require, and report whether
     /// that dropped the first report since the reports were last taken.
-    fn hold(&mut self, mut message: Value) -> bool {
-        let ends_turn = message.get("method").and_then(Value::as_str) == Some("turn/completed");
-        if ends_turn && let Some(turn) = message.pointer_mut("/params/turn") {
-            let items = take_final_message(turn)
-                .map(|text| json!({"type": "agentMessage", "text": text}))
-                .into_iter()
-                .collect();
-            if let Some(turn) = turn.as_object_mut() {
-                turn.insert("items".to_owned(), Value::Array(items));
-            }
-        }
-        let size = json_size(&message);
-        self.bytes += size;
-        self.reports.push_back(HeldReport {
-            message,
-            size,
-            ends_turn,
-        });
+    fn hold(&mut self, report: Report) -> bool {
+        self.bytes += report.bytes;
+        self.reports.push_back(report);
         let dropped_before = self.dropped;
         while self.reports.len() > HELD_REPORT_LIMIT || self.bytes > HELD_REPORT_BYTES {
             let oldest = self
                 .reports
                 .iter()
-                .position(|held| !held.ends_turn)
+                .position(|held| !held.ends_turn())
                 .unwrap_or(0);
             if let Some(dropped) = self.reports.remove(oldest) {
-                self.bytes -= dropped.size;
+                self.bytes -= dropped.bytes;
                 self.dropped = true;
             }
         }
@@ -97,29 +135,8 @@ impl HeldReports {
     }
 
     /// The held reports, oldest first, leaving none held.
-    fn take(&mut self) -> impl Iterator<Item = Value> + use<> {
-        std::mem::take(self)
-            .reports
-            .into_iter()
-            .map(|held| held.message)
-    }
-}
-
-/// The size of `value` as compact JSON, near enough to budget by: escapes
-/// inside strings are not counted.
-fn json_size(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 5,
-        Value::Number(_) => 24,
-        Value::String(text) => text.len() + 2,
-        Value::Array(items) => items.iter().map(|item| json_size(item) + 1).sum::<usize>() + 2,
-        Value::Object(fields) => {
-            fields
-                .iter()
-                .map(|(name, field)| name.len() + 4 + json_size(field))
-                .sum::<usize>()
-                + 2
-        }
+    fn take(&mut self) -> impl Iterator<Item = Report> + use<> {
+        std::mem::take(self).reports.into_iter()
     }
 }
 
@@ -384,21 +401,21 @@ pub fn apply_notification(
     state: &mut State,
     lease: GenLease,
     turns: &mut CodexTurns,
-    message: Value,
+    report: Report,
 ) -> Result<()> {
     let session = state
         .session(lease.key())
         .context("session disappeared while handling Codex notification")?;
     state.touch_provider(lease.key());
-    if names_unbound_turn(&session, turns, &message)? && awaits_turn_start(state, lease) {
-        if turns.held.hold(message)
+    if names_unbound_turn(&session, turns, &report.message)? && awaits_turn_start(state, lease) {
+        if turns.held.hold(report)
             && let Some(execution) = state.active_execution(lease)
         {
             state.record_execution_event(execution, "provider.held_reports_dropped");
         }
         return Ok(());
     }
-    apply_to_bound(state, lease, turns, &session, message)
+    apply_to_bound(state, lease, turns, &session, report.message)
 }
 
 /// Bind the turn Codex named in its `turn/start` response to `execution`,
@@ -418,11 +435,11 @@ pub fn bind_turn(
     }
     let lease = execution.gen_lease();
     let mut applied = Ok(());
-    for message in turns.held.take() {
-        if bound && turn_named(&message) == Some(provider_turn_id) {
-            applied = applied.and(apply_notification(state, lease, turns, message));
+    for report in turns.held.take() {
+        if bound && turn_named(&report.message) == Some(provider_turn_id) {
+            applied = applied.and(apply_notification(state, lease, turns, report));
         } else {
-            record_unmatched(state, lease.key(), &message);
+            record_unmatched(state, lease.key(), &report.message);
         }
     }
     applied
@@ -842,7 +859,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CodexTurns, HELD_REPORT_BYTES, HELD_REPORT_LIMIT, apply_notification, bind_turn,
+        CodexTurns, HELD_REPORT_BYTES, HELD_REPORT_LIMIT, Report, apply_notification, bind_turn,
         open_measured_server_request, open_server_request,
     };
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
@@ -875,7 +892,12 @@ mod tests {
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let lease = store.lease(store.key(selector));
-        apply_notification(store, lease, &mut CodexTurns::default(), message.clone())
+        apply_notification(
+            store,
+            lease,
+            &mut CodexTurns::default(),
+            Report::as_sent(message.clone()),
+        )
     }
 
     fn apply(
@@ -884,7 +906,7 @@ mod tests {
         message: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let lease = store.lease(store.key("codex:thread-1"));
-        apply_notification(store, lease, turns, message.clone())
+        apply_notification(store, lease, turns, Report::as_sent(message.clone()))
     }
 
     /// The store behind a Hub, its Session holding `turns` as the projection
@@ -1132,7 +1154,9 @@ mod tests {
             store.with_projection(
                 generation,
                 ProviderProjection::as_codex_mut,
-                |store, turns| apply_notification(store, generation, turns, started),
+                |store, turns| {
+                    apply_notification(store, generation, turns, Report::as_sent(started))
+                },
             )
         })
         .transpose()
@@ -1760,11 +1784,55 @@ mod tests {
     }
 
     #[test]
+    fn a_report_is_budgeted_by_the_json_line_it_takes_escapes_included() {
+        // Each newline takes two bytes as JSON.
+        let text = "\n".repeat(HELD_REPORT_BYTES * 3 / 4);
+        let item = answered("provider-turn", &text);
+        let line_len = serde_json::to_vec(&item).map_or(0, |line| line.len());
+        assert!(line_len > HELD_REPORT_BYTES);
+        assert_eq!(Report::new(item.clone(), line_len).bytes, line_len);
+
+        let ended = Report::new(completed("provider-turn", &text), usize::MAX);
+        let compact_len = serde_json::to_vec(&ended.message).map_or(0, |line| line.len());
+        assert_eq!(ended.bytes, compact_len, "a turn's end is measured as held");
+        assert!(ended.bytes > 2 * text.len());
+
+        let (mut store, mut turns, _) = awaiting_start();
+        apply_all(&mut store, &mut turns, &[item]);
+        assert!(turns.held.reports.is_empty(), "the report passes the bound");
+        assert_eq!(turns.held.bytes, 0);
+        assert_eq!(dropped_reports(&store), 1);
+    }
+
+    #[test]
+    fn a_held_turns_final_message_reaches_its_result_without_a_copy() {
+        let (mut store, mut turns, execution) = awaiting_start();
+        let text = "final ".repeat(64 * 1024);
+        let mut ended = completed("provider-turn", "");
+        ended["params"]["turn"]["items"][0]["text"] = serde_json::Value::String(text);
+        let written = ended
+            .pointer("/params/turn/items/0/text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::as_ptr);
+        let lease = store.lease(store.key("codex:thread-1"));
+        let line_len = serde_json::to_vec(&ended).map_or(0, |line| line.len());
+        apply_notification(&mut store, lease, &mut turns, Report::new(ended, line_len))
+            .unwrap_or_else(|error| panic!("failed to hold the turn's end: {error}"));
+        assert_eq!(turns.held.reports.len(), 1);
+
+        bind_turn(&mut store, &mut turns, execution, "provider-turn")
+            .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));
+
+        let result = result_of(&store, "turn_1");
+        assert_eq!(result.final_message().map(str::as_ptr), written);
+    }
+
+    #[test]
     fn a_held_report_that_ends_a_malformed_turn_is_held_as_it_came() {
         let (mut store, mut turns, execution) = awaiting_start();
         let malformed = json!({"method": "turn/completed",
                                "params": {"threadId": "thread-1", "turn": "provider-turn"}});
-        turns.held.hold(malformed.clone());
+        turns.held.hold(Report::as_sent(malformed.clone()));
         assert_eq!(turns.held.reports[0].message, malformed);
         bind_turn(&mut store, &mut turns, execution, "provider-turn")
             .unwrap_or_else(|error| panic!("failed to bind turn_1: {error}"));

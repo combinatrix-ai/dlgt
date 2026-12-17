@@ -410,7 +410,7 @@ mod tests {
 
     use super::{CodexInterrupt, claim_cancel, codex_interrupt};
     use crate::protocol::{ApprovalsMode, SessionState, TurnState};
-    use crate::providers::codex_events::{CodexTurns, apply_notification, bind_turn};
+    use crate::providers::codex_events::{CodexTurns, Report, apply_notification, bind_turn};
     use crate::state::{ExecLease, ExecView, NewSession, State};
 
     /// A Codex Session whose first execution waits for the `turn/start`
@@ -441,7 +441,7 @@ mod tests {
 
     fn report(store: &mut State, turns: &mut CodexTurns, message: &Value) {
         let lease = store.lease(store.key("codex:thread-1"));
-        apply_notification(store, lease, turns, message.clone())
+        apply_notification(store, lease, turns, Report::as_sent(message.clone()))
             .unwrap_or_else(|error| panic!("failed to apply {message}: {error}"));
     }
 

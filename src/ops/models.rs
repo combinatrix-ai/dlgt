@@ -38,7 +38,7 @@ impl Daemon {
                     }
                 };
                 let connection = CodexConnection::connect(
-                    Arc::new(|_| true),
+                    Arc::new(|_, _| true),
                     environment.as_ref(),
                     None,
                     &codex_discovery_args(),
