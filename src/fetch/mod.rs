@@ -42,20 +42,62 @@ fn fetch(hub: &Hub, params: &Value) -> Result<Value> {
     let mut bound: Option<i64> = None;
     loop {
         let (cut, basis) = fetch_session_cut(hub, &options, &mut bound)?;
-        let after_cut = Instant::now();
+        let mut clock_checked_at = Instant::now();
         #[cfg(test)]
         tests::rendering();
         let rendered = cut.render(&options)?;
         if rendered.settled || basis.shutting_down || Instant::now() >= deadline {
             return publish(hub, &options, rendered);
         }
-        let wake_at = basis
-            .clock_rollover(after_cut, rendered.headroom)
-            .map_or(deadline, |rollover| rollover.min(deadline));
-        let outdated = hub.wait_until(wake_at, |state| basis.outdated(state).then_some(()));
+        let mut current_ages = basis.clocked_ages;
+        let outdated = loop {
+            if Instant::now() >= deadline {
+                break false;
+            }
+            let wake_at = current_ages
+                .and_then(|(busy_ms, quiet_ms)| {
+                    let remaining = deadline.saturating_duration_since(clock_checked_at);
+                    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                    let delta_ms = basis.ms_until_clock_overflow(
+                        busy_ms,
+                        quiet_ms,
+                        remaining_ms,
+                        rendered.headroom,
+                    )?;
+                    clock_checked_at.checked_add(Duration::from_millis(delta_ms.saturating_add(1)))
+                })
+                .map_or(deadline, |rollover| rollover.min(deadline));
+            if hub
+                .wait_until(wake_at, |state| basis.outdated(state).then_some(()))
+                .is_some()
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            // Only the tight-budget clock rollover timer fired before deadline.
+            // Re-check the live ages in O(1) without re-rendering: if
+            // touch_provider reset quiet_for_ms, digits did not grow past
+            // headroom and we keep waiting without wasting a render.
+            let recheck = hub.with(|state| {
+                if basis.outdated(state) {
+                    return None;
+                }
+                Some(crate::ops::busy_ages_locked(state, basis.scope))
+            });
+            clock_checked_at = Instant::now();
+            let Some(Some((cur_busy, cur_quiet))) = recheck else {
+                break true;
+            };
+            if basis.clock_overflowed(cur_busy, cur_quiet, rendered.headroom) {
+                break true;
+            }
+            current_ages = Some((cur_busy, cur_quiet));
+        };
         // Nothing the cut read changed, so the response already rendered is
         // still current, unless it reports ages the clock alone advances.
-        if outdated.is_none() && !basis.is_clocked() {
+        if !outdated && !basis.is_clocked() {
             return publish_idle(hub, &options, &basis, rendered);
         }
     }
@@ -443,21 +485,56 @@ impl Basis {
         self.clocked_ages.is_some()
     }
 
-    /// When a tight byte budget leaves less room than decimal-digit growth
-    /// of `busy_for_ms` / `quiet_for_ms` could consume, return the earliest
-    /// instant either field gains a digit so a resulting `page_full` fires
-    /// without waiting for the full deadline.
-    fn clock_rollover(&self, after_cut: Instant, headroom: usize) -> Option<Instant> {
-        const MAX_CLOCK_DIGIT_GROWTH: usize = 40;
-        if headroom >= MAX_CLOCK_DIGIT_GROWTH {
+    /// Minimum combined decimal digits of `(busy_for_ms, quiet_for_ms)` that
+    /// would strictly exceed the rendered document's remaining byte headroom.
+    fn clock_overflow_threshold(&self, headroom: usize) -> Option<usize> {
+        let (rendered_busy, rendered_quiet) = self.clocked_ages?;
+        let base_digits = decimal_digits(rendered_busy) + decimal_digits(rendered_quiet);
+        base_digits.checked_add(headroom)?.checked_add(1)
+    }
+
+    fn clock_overflowed(&self, cur_busy_ms: u64, cur_quiet_ms: u64, headroom: usize) -> bool {
+        let Some(threshold) = self.clock_overflow_threshold(headroom) else {
+            return false;
+        };
+        decimal_digits(cur_busy_ms) + decimal_digits(cur_quiet_ms) >= threshold
+    }
+
+    /// Earliest milliseconds within `remaining_ms` at which decimal-digit
+    /// growth of `(cur_busy_ms, cur_quiet_ms)` could strictly exceed the
+    /// rendered document's `headroom`. Returns `None` when even reaching
+    /// `remaining_ms` cannot overflow `headroom`.
+    fn ms_until_clock_overflow(
+        &self,
+        cur_busy_ms: u64,
+        cur_quiet_ms: u64,
+        remaining_ms: u64,
+        headroom: usize,
+    ) -> Option<u64> {
+        let threshold = self.clock_overflow_threshold(headroom)?;
+        let max_busy = cur_busy_ms.saturating_add(remaining_ms);
+        let max_quiet = cur_quiet_ms.saturating_add(remaining_ms);
+        if decimal_digits(max_busy) + decimal_digits(max_quiet) < threshold {
             return None;
         }
-        let (busy_ms, quiet_ms) = self.clocked_ages?;
-        let delta_ms = [ms_to_next_digit(busy_ms), ms_to_next_digit(quiet_ms)]
+        let mut delta = 0_u64;
+        while decimal_digits(cur_busy_ms.saturating_add(delta))
+            + decimal_digits(cur_quiet_ms.saturating_add(delta))
+            < threshold
+        {
+            let step = [
+                ms_to_next_digit(cur_busy_ms.saturating_add(delta)),
+                ms_to_next_digit(cur_quiet_ms.saturating_add(delta)),
+            ]
             .into_iter()
             .flatten()
             .min()?;
-        after_cut.checked_add(Duration::from_millis(delta_ms.saturating_add(1)))
+            delta = delta.checked_add(step)?;
+            if delta > remaining_ms {
+                return None;
+            }
+        }
+        Some(delta)
     }
 
     fn outdated(&self, state: &State) -> bool {
@@ -465,6 +542,15 @@ impl Basis {
             || state.changed_at(self.scope) != self.changed_at
             || state.evicted_event_seq() > self.event_floor
     }
+}
+
+const fn decimal_digits(mut value: u64) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn ms_to_next_digit(age_ms: u64) -> Option<u64> {

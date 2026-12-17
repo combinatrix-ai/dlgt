@@ -353,6 +353,13 @@ fn busy_metrics(state: &State, key: SessionKey, session: &SessionRecord) -> Opti
     ))
 }
 
+/// Current `(busy_for_ms, quiet_for_ms)` for a Busy Session inside an existing
+/// Hub critical section.
+pub(crate) fn busy_ages_locked(state: &State, key: SessionKey) -> Option<(u64, u64)> {
+    let session = state.session(key)?;
+    busy_metrics(state, key, &session).map(|metrics| (metrics.busy_for_ms, metrics.quiet_for_ms))
+}
+
 /// Build the public snapshot inside a critical section the caller already
 /// holds, so a composite reader takes one cut.
 pub(crate) fn public_session_locked(

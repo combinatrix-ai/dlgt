@@ -1443,3 +1443,53 @@ fn an_idle_deadline_advances_event_watermarks_without_rerendering() {
         .unwrap_or_else(|error| panic!("replay fetch failed: {error}"));
     assert_eq!(replay["cursor"], waited["cursor"]);
 }
+
+#[test]
+fn provider_activity_resetting_quiet_for_ms_never_causes_extra_renders_on_tight_budget() {
+    let (mut state, a, _) = two_sessions();
+    submit(&mut state, a, "turn_1");
+    let hub = Arc::new(Hub::new(state));
+    let cursor = position_of_a(&hub);
+    // Keep busy_for_ms comfortably in 3-digit range (120..450ms) across both
+    // iterations so busy_for_ms itself never crosses 1000ms during the 150ms wait.
+    std::thread::sleep(Duration::from_millis(120));
+    for extra_headroom in [30_usize, 0] {
+        hub.with(|state| state.touch_provider(a));
+        let fresh = super::fetch(&hub, &json!({"session": "@a", "cursor": cursor}))
+            .unwrap_or_else(|error| panic!("fresh fetch failed: {error}"));
+        let budget = serde_json::to_vec(&fresh)
+            .unwrap_or_else(|error| panic!("serialize failed: {error}"))
+            .len()
+            + 11
+            + extra_headroom;
+        let wait = Duration::from_millis(150);
+        let hub_bg = Arc::clone(&hub);
+        let (done_tx, done_rx) = mpsc::channel();
+        let params = json!({
+            "session": "@a",
+            "cursor": cursor,
+            "max_bytes": budget,
+            "wait_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        });
+        let waiting = std::thread::spawn(move || {
+            let value = super::fetch(&hub_bg, &params);
+            let _ = done_tx.send((value, RENDERS.get()));
+        });
+        hub.await_sleeper();
+        let stop_at = Instant::now() + wait;
+        while Instant::now() < stop_at {
+            hub.with(|state| state.touch_provider(a));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let (result, renders) = done_rx
+            .recv_timeout(wait + PROMPTLY)
+            .unwrap_or_else(|error| panic!("fetch did not return: {error}"));
+        assert!(waiting.join().is_ok());
+        let value = result.unwrap_or_else(|error| panic!("fetch failed: {error}"));
+        assert_eq!(value["reason"], "timeout");
+        assert_eq!(
+            renders, 2,
+            "extra_headroom={extra_headroom}: expected only initial + deadline render, got {renders}"
+        );
+    }
+}
