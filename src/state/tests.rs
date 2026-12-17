@@ -868,15 +868,19 @@ fn result_retention_keeps_the_newest_128_results_and_publishes_the_eviction() {
 fn result_retention_bounds_result_bodies_but_keeps_the_latest_result() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");
-    let six_mib = "x".repeat(6 * 1024 * 1024);
-    complete_with(&mut store, key, "turn_1", &six_mib);
-    complete_with(&mut store, key, "turn_2", &six_mib);
-    assert_eq!(retained_seqs(&store, key), [1, 2]);
-    complete_with(&mut store, key, "turn_3", &six_mib);
+    let eight_mib = "x".repeat(8 * 1024 * 1024);
+    complete_with(&mut store, key, "turn_1", &eight_mib);
+    complete_with(&mut store, key, "turn_2", &eight_mib);
+    assert_eq!(
+        retained_seqs(&store, key),
+        [1, 2],
+        "16 MiB of bodies is within the bound"
+    );
+    complete_with(&mut store, key, "turn_3", "x");
     assert_eq!(
         retained_seqs(&store, key),
         [2, 3],
-        "18 MiB of bodies exceeds the bound"
+        "one byte past 16 MiB of bodies exceeds the bound"
     );
     assert_eq!(store.evicted_result_seq(key), 1);
     complete_with(&mut store, key, "turn_4", &"x".repeat(17 * 1024 * 1024));
@@ -924,18 +928,211 @@ fn a_resumed_session_keeps_its_results_and_their_eviction_floor() {
 fn readers_share_the_stored_result_instead_of_copying_its_body() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");
-    complete_with(&mut store, key, "turn_1", &"x".repeat(1024 * 1024));
-    let stored = result_of(&store, "turn_1");
+    complete_with(&mut store, key, "turn_1", "first answer");
+    complete_with(&mut store, key, "turn_2", &"x".repeat(1024 * 1024));
+    let stored = result_of(&store, "turn_2");
 
-    let (page, _) = store.results_after(key, 0, 4);
-    let paged = page
-        .first()
-        .unwrap_or_else(|| panic!("results_after returned no result"));
+    let (page, more) = store.results_after(key, 1, 1);
+    let [paged] = page.as_slice() else {
+        panic!("results after turn_1 were {} results", page.len());
+    };
     assert!(Arc::ptr_eq(&stored, paged));
+    assert!(!more);
+    assert!(
+        store.results_after(key, 0, 1).1,
+        "a page that stops short does not say more results follow"
+    );
     let latest = store
         .latest_result(key)
         .unwrap_or_else(|| panic!("no latest result"));
     assert!(Arc::ptr_eq(&stored, &latest));
+}
+
+#[test]
+fn a_replaced_generation_reaches_nothing_its_successor_owns() {
+    let mut store = State::default();
+    let key = insert(&mut store, "claude:s1", "@s1");
+    mark_ready(&mut store, "claude:s1");
+    let old = store.lease(key);
+    store.attach_projection(old, ProviderProjection::Claude(ClaudeTurns::default()));
+    // The provider never acknowledged the execution the old generation
+    // canceled.
+    let canceled = store
+        .insert_turn("turn_1", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_1: {error}"));
+    assert!(store.cancel_execution(canceled, 0));
+    assert!(store.settle_canceled_turn(canceled, None));
+    assert!(
+        store
+            .begin_session_restart(old, "claude:s1")
+            .unwrap_or_else(|error| panic!("failed to begin restart: {error}"))
+    );
+    store.exited(old, "replaced");
+    let new = store
+        .start_restarted_session(old)
+        .unwrap_or_else(|| panic!("the replacement did not launch"));
+    store.attach_projection(new, ProviderProjection::Claude(ClaudeTurns::default()));
+    mark_ready(&mut store, "claude:s1");
+    let running = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    let version = store.version();
+
+    assert!(!store.mark_turn_started(canceled, Some("provider-late")));
+    store.set_launch_failure(old, json!({"error": "late"}));
+    store.attach_projection(old, ProviderProjection::Claude(ClaudeTurns::default()));
+    assert!(store.projection(old).is_none());
+    assert!(!store.fail_session(old, "late", "late failure"));
+    store.exited(old, "late exit");
+    let stale = ExecLease {
+        owner: old,
+        seq: running.seq(),
+    };
+    assert!(!store.execution_owns_session(stale));
+
+    assert_eq!(
+        store.version(),
+        version,
+        "the replaced generation changed the Session"
+    );
+    assert!(store.launch_failure(key).is_none());
+    assert!(
+        store.projection(new).is_some(),
+        "the replaced generation displaced the projection"
+    );
+    assert!(store.execution_owns_session(running));
+    assert_eq!(
+        store.get_turn("turn_2").map(ExecView::state),
+        Some(TurnState::Submitted)
+    );
+    assert_eq!(
+        store
+            .get_turn("turn_1")
+            .and_then(ExecView::provider_turn_id),
+        None
+    );
+}
+
+#[test]
+fn reports_for_a_finished_execution_never_reach_the_next_one() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    complete_with(&mut store, key, "turn_1", "first answer");
+    let first = store.exec("turn_1");
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    let version = store.version();
+
+    // A cancel that lost the race to the first execution's completion still
+    // sees that execution finished once the next one runs.
+    assert!(store.cancel_execution_complete(first));
+    assert!(!store.execution_owns_session(first));
+    store.set_turn_usage(first, json!({"output_tokens": 9}));
+    store.raise_denied_requests(first, 3);
+    assert!(!store.mark_turn_started(first, Some("provider-1")));
+    assert_eq!(
+        store.version(),
+        version,
+        "a late report for turn_1 changed the Session"
+    );
+    assert_eq!(
+        store.get_turn("turn_2").map(ExecView::state),
+        Some(TurnState::Submitted)
+    );
+
+    assert!(store.mark_turn_started(second, Some("provider-2")));
+    let started = store.get_turn("turn_2").and_then(ExecView::started_at_ms);
+    let version = store.version();
+    assert!(
+        !store.mark_turn_started(second, Some("provider-2")),
+        "an execution was acknowledged twice"
+    );
+    assert_eq!(store.version(), version);
+    assert_eq!(
+        store.get_turn("turn_2").and_then(ExecView::started_at_ms),
+        started
+    );
+    assert!(
+        store
+            .complete_turn_if_matching(second, Some("provider-2"), Some("second answer"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn_2: {error}"))
+    );
+    let result = result_of(&store, "turn_2");
+    assert_eq!(result.usage(), None);
+    assert_eq!(result.denied_requests(), 0);
+}
+
+#[test]
+fn a_cancel_completes_only_once_its_control_and_the_provider_settle() {
+    let mut store = busy_store();
+    let execution = store.exec("turn_1");
+    assert!(store.cancel_execution(execution, 1));
+    let version = store.version();
+    assert!(
+        !store.cancel_execution(execution, 1),
+        "an execution was canceled twice"
+    );
+    assert_eq!(store.version(), version);
+    assert!(store.cancel_controls_pending(execution));
+
+    assert!(
+        !store.settle_canceled_turn(execution, None),
+        "the cancel settled while its control was still out"
+    );
+    assert!(!store.cancel_execution_complete(execution));
+    assert!(store.finish_cancel_control(execution));
+    assert!(!store.cancel_controls_pending(execution));
+    assert!(store.cancel_execution_complete(execution));
+    assert_eq!(state(&store), SessionState::Idle);
+}
+
+#[test]
+fn a_steer_settles_only_for_the_execution_it_was_written_to() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let first = store.exec("turn_1");
+    assert!(store.begin_steer_attempt(first, "steer-1", "also check b"));
+    assert!(
+        store
+            .complete_turn_if_matching(first, None, Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
+    );
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+    let version = store.version();
+
+    // The provider reads the steer only once the next execution runs.
+    assert!(!store.finish_steer_attempt(second, "steer-1", "also check b", true));
+    assert_eq!(store.version(), version);
+}
+
+#[test]
+fn an_answer_attempt_belongs_to_the_execution_that_opened_its_request() {
+    let mut store = busy_store();
+    let key = store.key("codex:thread-1");
+    let first = store.exec("turn_1");
+    let request = store
+        .open_request(first, approval_draft("p1"))
+        .unwrap_or_else(|| panic!("request was not opened"));
+    let Some(AnswerClaim::Started(attempt)) =
+        store.begin_request_answer(key, &request, &Answer::Allow)
+    else {
+        panic!("answer was not started");
+    };
+    // The execution finishes while the answer is still being sent.
+    assert!(
+        store
+            .complete_turn_if_matching(first, None, Some("done"), false)
+            .unwrap_or_else(|error| panic!("failed to complete turn_1: {error}"))
+    );
+    let second = store
+        .insert_turn("turn_2", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_2: {error}"));
+
+    assert!(!store.answer_attempt_owns_execution(first, &request, attempt));
+    assert!(!store.answer_attempt_owns_execution(second, &request, attempt));
 }
 
 #[test]
@@ -993,6 +1190,14 @@ fn only_one_turn_can_claim_a_session() {
         store
             .insert_turn("turn_2", store.key("codex:thread-1"))
             .is_err()
+    );
+    assert!(
+        store.get_turn("turn_2").is_none(),
+        "a refused prompt left an execution behind"
+    );
+    assert_eq!(
+        store.latest_execution_seq(store.key("codex:thread-1")),
+        Some(1)
     );
 }
 
@@ -1750,6 +1955,13 @@ fn a_refused_approval_is_counted_on_the_running_execution() {
         store.get_turn("turn_1").map(ExecView::denied_requests),
         Some(2),
         "the provider's own count never lowers what dlgt observed"
+    );
+    store.raise_denied_requests(store.exec("turn_1"), 3);
+    store.raise_denied_requests(store.exec("turn_1"), 1);
+    assert_eq!(
+        store.get_turn("turn_1").map(ExecView::denied_requests),
+        Some(3),
+        "a lower count from the provider never lowers its own earlier count"
     );
 }
 
