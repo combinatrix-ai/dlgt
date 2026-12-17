@@ -865,6 +865,31 @@ fn result_retention_keeps_the_newest_128_results_and_publishes_the_eviction() {
 }
 
 #[test]
+fn a_cancel_applies_result_retention_as_it_freezes_the_result() {
+    let mut store = ready_store();
+    let key = store.key("codex:thread-1");
+    for seq in 1..=128 {
+        complete_with(&mut store, key, &format!("turn_{seq}"), "answer");
+    }
+    let canceled = store
+        .insert_turn("turn_129", key)
+        .unwrap_or_else(|error| panic!("failed to submit turn_129: {error}"));
+    let version = store.version();
+
+    assert!(store.cancel_execution(canceled, 1));
+
+    assert_eq!(
+        state(&store),
+        SessionState::Quiescing,
+        "the cancel is still settling"
+    );
+    assert_eq!(retained_seqs(&store, key), (2..=129).collect::<Vec<_>>());
+    assert_eq!(store.evicted_result_seq(key), 1);
+    assert_eq!(store.changed_at(key), Some(store.version()));
+    assert!(store.version() > version);
+}
+
+#[test]
 fn result_retention_bounds_result_bodies_but_keeps_the_latest_result() {
     let mut store = ready_store();
     let key = store.key("codex:thread-1");

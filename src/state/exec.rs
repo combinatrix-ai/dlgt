@@ -544,6 +544,8 @@ impl State {
         if let Some(entry) = self.execution_entry_mut(lease) {
             entry.freeze(lease.seq, Ending::bare(TurnState::Canceled));
         }
+        // The transition counted results before this one existed.
+        self.enforce_result_retention(lease.key());
         true
     }
 
