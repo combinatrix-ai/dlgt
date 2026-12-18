@@ -487,6 +487,7 @@ Choose `--cwd` deliberately and constrain the worker in the prompt. A
 was done: read the `approval` messages (`fetch --messages=N`, no cursor) to
 see what was denied. The Session
 snapshot's `approvals.effective` says which mode the provider really runs.
+dlgt sets `DLGT=1` in each Session process. Its children may inherit the flag.
 dlgt never refuses a launch because of how a Harness authenticates. The
 receipt and the Session snapshot list in `auth_env` the credential-related
 environment variables the Harness received, by name only. To run on the

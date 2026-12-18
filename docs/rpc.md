@@ -610,8 +610,11 @@ and `server.stop` are unavailable even if a caller names them directly.
 
 Provider turn IDs, provider request IDs, internal Session UIDs, and internal
 execution row IDs never appear in public responses or normalized events; a
-cursor is a bare position number and carries no identity data. Launch
-environment values travel in RPC memory but are not serialized into Session
+cursor is a bare position number and carries no identity data.
+
+The daemon sets `DLGT=1` after applying the supplied environment on every
+Session process launch. Launch environment values travel in RPC memory
+but are not serialized into Session
 metadata, errors, Profiles, or events. Results, messages, and Request inputs
 remain untrusted and potentially sensitive because a provider can echo its
 environment.

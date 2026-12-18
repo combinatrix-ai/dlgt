@@ -1652,6 +1652,8 @@ scalar Profile and default values.
 - `--pass-env KEY` copies one client value with `--clean-env`.
 - `--env KEY=VALUE` sets or overrides a value.
 - `--unset-env KEY` removes a value.
+- dlgt sets `DLGT=1` for every Session process after all environment options,
+  including on restart and resume. Descendants may inherit this flag.
 - `pass_env` has the same effect as repeated `--pass-env` and only applies
   with `clean_env`.
 - Environment options apply when creating or restarting a Session. Values are

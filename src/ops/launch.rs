@@ -119,6 +119,7 @@ impl Daemon {
             &mut environment,
             &cwd,
         )?;
+        environment.insert("DLGT".to_owned(), "1".to_owned());
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let startup_deadline = Instant::now() + startup_timeout(params);
         let mut id = generate_internal_id();
@@ -599,6 +600,7 @@ impl Daemon {
             &mut environment,
             &cwd,
         )?;
+        environment.insert("DLGT".to_owned(), "1".to_owned());
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let options = LaunchOptions {
             agent: agent.clone(),
