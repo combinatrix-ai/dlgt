@@ -5,6 +5,8 @@
   ask*    ask permission to edit a file, numbering its requests `perm-1`,
           `perm-2`, ... in each process, and end the turn once answered or
           canceled
+  collide* ask permission using the in-flight `session/prompt`'s own numeric
+          JSON-RPC request ID, then end the turn once answered or canceled
   queue*  ask a form as `form-queue`, then permission to edit a file as
           `perm-queue`, and read nothing more until DLGT_FAKE_QUEUE_RESUME
           exists; once DLGT_FAKE_QUEUE_WITHDRAW exists, end the turn.
@@ -48,7 +50,7 @@ def report_unread() -> None:
         os.remove(f"{path}.ask")
 
 
-def permission_request(session: str, request_id: str, call: str) -> dict:
+def permission_request(session: str, request_id: str | int, call: str) -> dict:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -104,6 +106,13 @@ for line in sys.stdin:
         if text.startswith("ask"):
             asked += 1
             permission = f"perm-{asked}"
+            holding[permission] = request
+            log({"asked": permission})
+            send(permission_request(params["sessionId"], permission, f"call-{asked}"))
+            continue
+        if text.startswith("collide"):
+            asked += 1
+            permission = request["id"]
             holding[permission] = request
             log({"asked": permission})
             send(permission_request(params["sessionId"], permission, f"call-{asked}"))

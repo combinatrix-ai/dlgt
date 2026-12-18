@@ -498,6 +498,30 @@ fn dispatch_message(
     handler: &NotificationHandler,
     message: Value,
 ) {
+    // JSON-RPC 2.0 requests and notifications carry a string `method`; client
+    // and agent ID spaces are independent, so an agent request whose `id`
+    // matches an in-flight client request must never consume its pending waiter.
+    if message.get("method").and_then(Value::as_str).is_some() {
+        if let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() {
+            if !handler(message) {
+                let line = json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "error":{"code":-32601,"message":"Method not found"},
+                });
+                if let Ok(line) = serialize_message(&line) {
+                    let _ = writer.send(WriteCommand::Message {
+                        line,
+                        gate: None,
+                        written: None,
+                    });
+                }
+            }
+        } else {
+            let _ = handler(message);
+        }
+        return;
+    }
     if let Some(id) = message.get("id") {
         let waiter = pending
             .lock()
@@ -521,28 +545,7 @@ fn dispatch_message(
                 Ok(message.get("result").cloned().unwrap_or(Value::Null))
             };
             waiter.deliver(result);
-            return;
         }
-        if message.get("method").is_some() {
-            if !handler(message.clone()) {
-                let line = json!({
-                    "jsonrpc":"2.0",
-                    "id":id,
-                    "error":{"code":-32601,"message":"Method not found"},
-                });
-                if let Ok(line) = serialize_message(&line) {
-                    let _ = writer.send(WriteCommand::Message {
-                        line,
-                        gate: None,
-                        written: None,
-                    });
-                }
-            }
-            return;
-        }
-    }
-    if message.get("method").is_some() {
-        let _ = handler(message);
     }
 }
 
@@ -689,10 +692,14 @@ pub fn session_models(session: &Value) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, mpsc};
+
     use serde_json::{Value, json};
 
     use super::{
-        AcpAuthRequired, AcpRpcError, auth_required, config_option, load_session_capability,
+        AcpAuthRequired, AcpRpcError, NotificationHandler, Pending, PendingWaiter, WriteCommand,
+        auth_required, config_option, dispatch_message, id_key, load_session_capability,
         session_capability, session_models, update_confirms_prompt,
     };
 
@@ -836,5 +843,86 @@ mod tests {
             session_models(&session)[0],
             json!({"id": "gemini-3.8-flash-high", "display_name": "Gemini 3.8 Flash (High)"})
         );
+    }
+
+    #[test]
+    fn agent_request_sharing_a_pending_client_id_never_consumes_its_waiter() {
+        let (writer, _commands) = mpsc::channel::<WriteCommand>();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        if let Ok(mut pending) = pending.lock() {
+            pending.insert(id_key(&json!(3)), PendingWaiter::Channel(prompt_tx));
+        }
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_in_cb = Arc::clone(&received);
+        let handler: NotificationHandler = Arc::new(move |message| {
+            if let Ok(mut received) = received_in_cb.lock() {
+                received.push(message);
+            }
+            true
+        });
+
+        // Agent sends a server-initiated permission request with numeric id 3
+        // while our client request with id 3 is still in flight.
+        let permission = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/request_permission",
+            "params": {"sessionId": "s1"},
+        });
+        dispatch_message(&writer, &pending, &handler, permission.clone());
+
+        assert!(
+            prompt_rx.try_recv().is_err(),
+            "agent request with colliding id must not resolve pending client request"
+        );
+        assert_eq!(
+            received.lock().map(|v| v.clone()).ok(),
+            Some(vec![permission])
+        );
+
+        // The real response for client request id 3 still resolves its waiter.
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"stopReason": "end_turn"},
+        });
+        dispatch_message(&writer, &pending, &handler, response);
+        let resolved = prompt_rx
+            .try_recv()
+            .unwrap_or_else(|error| panic!("client waiter was lost: {error}"));
+        assert_eq!(
+            resolved.ok(),
+            Some(json!({"stopReason": "end_turn"})),
+            "pending waiter must receive the actual response"
+        );
+    }
+
+    #[test]
+    fn refused_agent_request_with_colliding_id_sends_method_not_found_without_consuming_waiter() {
+        let (writer, commands) = mpsc::channel::<WriteCommand>();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        if let Ok(mut pending) = pending.lock() {
+            pending.insert(id_key(&json!(3)), PendingWaiter::Channel(prompt_tx));
+        }
+        let handler: NotificationHandler = Arc::new(|_| false);
+
+        dispatch_message(
+            &writer,
+            &pending,
+            &handler,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "unknown/method"}),
+        );
+
+        assert!(prompt_rx.try_recv().is_err());
+        let sent = commands.try_recv().ok();
+        let Some(WriteCommand::Message { line, .. }) = sent else {
+            panic!("expected Method not found reply for refused agent request");
+        };
+        let reply: Value = serde_json::from_slice(&line)
+            .unwrap_or_else(|error| panic!("invalid JSON reply: {error}"));
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], -32601);
     }
 }
