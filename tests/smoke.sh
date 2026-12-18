@@ -327,7 +327,7 @@ expect "$initial_json" '"reason":"result"'
 expect "$initial_json" '"final_text":"fake:smoke-initial"'
 expect "$initial_json" '"denied_requests":0'
 show_json=$("$binary" show "$session_id")
-expect "$show_json" '"marker":"dlgt:[0-9a-f]\{12\}"'
+expect "$show_json" '"claude_desktop_search_marker":"dlgt:[0-9a-f]\{12\}"'
 expect "$show_json" "\"resume_command\":\"claude --resume ${session_id#claude:}\""
 expect "$show_json" '"auth":"subscription"'
 expect "$show_json" '"resolved_model":"fake-model"'

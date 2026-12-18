@@ -1144,8 +1144,9 @@ dlgt restart <SESSION_ID> [environment options]
   the same `code`, `message`, `hint`, and `action` that the launch error
   returned. `show` also carries `resume_command`, the provider's own command
   for opening the conversation in its interactive UI.
-- A Claude Session also has a stable `marker` such as `dlgt:8bc7859c4c82` in
-  its snapshot and provider conversation name. Codex Sessions have no marker.
+- A Claude Session also has a `claude_desktop_search_marker` in its snapshot.
+  Search for its value (for example, `dlgt:8bc7859c4c82`) in Claude Desktop
+  to find the conversation by title.
 - `stop` requests graceful Session termination.
 - `stop --force` terminates the provider process group.
 

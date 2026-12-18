@@ -14,7 +14,7 @@ use crate::config;
 use crate::error::{Code, WithCode, fail};
 use crate::lifecycle::Lifecycle;
 use crate::protocol::{HarnessSpec, SessionRecord, SessionState};
-use crate::provider::{Agent, claude_session_marker};
+use crate::provider::{Agent, claude_desktop_search_marker};
 use crate::providers::AgentRuntime;
 use crate::requests::PUBLISHED_REQUEST_LIMIT;
 use crate::server::Daemon;
@@ -425,8 +425,8 @@ fn public_session_with_metrics(
         && let Some(provider_id) = provider_id_from_session(session)
     {
         object.insert(
-            "marker".to_owned(),
-            json!(claude_session_marker(provider_id)),
+            "claude_desktop_search_marker".to_owned(),
+            json!(claude_desktop_search_marker(provider_id)),
         );
     }
     value
@@ -506,13 +506,18 @@ mod tests {
             .get_session("claude:thread-1")
             .unwrap_or_else(|| panic!("session missing"));
         let value = public_session(&session);
-        assert_eq!(value["marker"], "dlgt:746872656164");
+        assert!(value.get("marker").is_none());
+        assert_eq!(value["claude_desktop_search_marker"], "dlgt:746872656164");
 
         let store = ready_store("codex");
         let session = store
             .get_session("codex:thread-1")
             .unwrap_or_else(|| panic!("session missing"));
-        assert!(public_session(&session).get("marker").is_none());
+        assert!(
+            public_session(&session)
+                .get("claude_desktop_search_marker")
+                .is_none()
+        );
     }
 
     #[test]
