@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,6 +16,27 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "target/debug/dlgt"
+# What a provider's stdin pipe holds before a write finds no room: macOS grows
+# a pipe up to this size, and Linux makes each pipe this large.
+PIPE_CAPACITY = 65_536
+
+
+def group_stopped(pgid: int, timeout: float = 5) -> bool:
+    """Wait until no process of the group `pgid` is still running."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            if sys.platform == "darwin":
+                # Darwin refuses to signal a group whose members have all exited
+                # but are not reaped yet.
+                return True
+            raise
+        time.sleep(0.05)
+    return False
 
 
 class Harness:
@@ -354,10 +376,421 @@ class RecheckRegressions(unittest.TestCase):
         self.assertIn("result", restarted, restarted)
         self.assertNotEqual(state["session"]["state"], "failed", state)
         self.assertNotEqual(answer_response.get("error", {}).get("code"), "LAUNCH_FAILED")
-        self.assertFalse(
-            any(request["answer_state"] == "sending" for request in state["requests"]),
-            "the withdrawn old-provider attempt must settle without affecting the replacement Session",
+        self.assertEqual(state["requests"], [], state)
+        # The withdrawn old-provider attempt settled without affecting the
+        # replacement Session: the same answer again is refused at once
+        # instead of waiting for an attempt nobody will finish.
+        again = h.rpc(
+            "session.answer",
+            {"session": session, "request": "r1", "decision": "deny", "message": "x" * 300_000},
+            timeout=10,
         )
+        self.assertEqual(again.get("error", {}).get("code"), "REQUEST_FAILED", again)
+
+    def test_an_old_answer_failure_never_strands_the_replacement_blocked(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "3000"})
+        h = self.harness
+        session = h.create("claude", "ask", approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        answer = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if h.state(session)["requests"][0]["answer_state"] == "sending":
+                break
+            time.sleep(0.005)
+        restarted = h.rpc(
+            "session.restart",
+            {"session": session, "environment": h.provider_env(), "startup_timeout_ms": 2_000},
+        )
+        self.assertIn("result", restarted, restarted)
+        # The replacement opens r2 and withdraws it while the answer to r1 is
+        # still on its way to the replaced process.
+        sent = h.rpc("session.send", {"session": session, "request_id": "withdraw", "prompt": "withdraw"})
+        self.assertIn("result", sent, sent)
+        h.wait_state(session, "busy")
+
+        answered = h.receive(answer)
+        state = h.state(session)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        self.assertEqual((state["session"]["state"], state["requests"]), ("busy", []), state)
+        steer = h.rpc(
+            "session.send",
+            {"session": session, "request_id": "steer", "prompt": "go on", "steer": True},
+        )
+        self.assertIn("result", steer, steer)
+        settled = h.wait_state(session, "idle")
+        self.assertEqual(settled["execution_seq"], 2, settled)
+
+    def wait_answer_sending(self, session: str, request: str) -> None:
+        h = self.harness
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if any(
+                listed["id"] == request and listed["answer_state"] == "sending"
+                for listed in h.state(session)["requests"]
+            ):
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"the answer to {request} never started")
+
+    def wait_listed(self, session: str, request: str) -> None:
+        h = self.harness
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if any(listed["id"] == request for listed in h.state(session)["requests"]):
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"{request} was never listed")
+
+    def test_an_answer_to_a_withdrawn_request_never_answers_a_later_one_under_its_id(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "2000"})
+        h = self.harness
+        log = h.root / "codex.log"
+        withdraw = h.root / "withdraw"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_WITHDRAW_FILE": str(withdraw),
+        }
+        session = h.create("codex", "ask-first", extra, approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        stale = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.wait_answer_sending(session, "r1")
+        # Codex withdraws r1 while its answer waits to be written, ends the
+        # turn, and asks again under the same request ID in the next one.
+        withdraw.touch()
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "ask-second"})
+        self.assertIn("result", sent, sent)
+        blocked = h.wait_state(session, "blocked")
+        self.assertEqual([listed["id"] for listed in blocked["requests"]], ["r2"], blocked)
+        refused = h.rpc("session.send", {"session": session, "request_id": "third", "prompt": "third"})
+        error = refused.get("error", {})
+        self.assertEqual((error.get("code"), error.get("request_ids")), ("SESSION_BLOCKED", ["r2"]), refused)
+        self.assertIn(" r2 ", error.get("action", ""), refused)
+
+        answered = h.receive(stale)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r2"]),
+            state,
+        )
+        decisions = [line for line in log.read_text().splitlines() if '"result":{"decision"' in line]
+        self.assertEqual(decisions, [], "the answer to r1 reached Codex as the answer to r2")
+
+        allow = {"session": session, "request": "r2", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        replayed = h.rpc("session.answer", allow)
+        self.assertTrue(replayed.get("result", {}).get("replayed"), replayed)
+
+    def answer_withdrawn_while_queued(self, answer: dict) -> tuple[str, list[str]]:
+        """Give r2 `answer` while Codex reads nothing of the large answer to
+        the form r1 before it; Codex then withdraws r2 and asks again under
+        its request ID as r3 before it reads on. Returns the Session and the
+        lines Codex read before r3 was answered."""
+        h = self.harness
+        log = h.root / "codex.log"
+        withdraw = h.root / "withdraw"
+        resume = h.root / "resume"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+        }
+        session = h.create("codex", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        form = {"session": session, "request": "r1", "decision": "json", "json": {"name": "A" * 1_000_000}}
+        large = h.pending("session.answer", form)
+        self.wait_answer_sending(session, "r1")
+        time.sleep(0.1)
+        queued = h.pending("session.answer", dict(answer, session=session, request="r2"))
+        self.wait_answer_sending(session, "r2")
+        time.sleep(0.3)
+        withdraw.touch()
+        self.wait_listed(session, "r3")
+        resume.touch()
+
+        self.assertEqual(h.receive(large).get("result", {}).get("request", {}).get("id"), "r1")
+        answered = h.receive(queued)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r3"]),
+            state,
+        )
+        read = log.read_text().splitlines()
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        return session, read
+
+    def test_an_answer_withdrawn_while_queued_never_answers_a_request_asked_again_under_its_id(self) -> None:
+        _, read = self.answer_withdrawn_while_queued({"decision": "allow"})
+        decisions = [line for line in read if '"result":{"decision"' in line]
+        self.assertEqual(decisions, [], "the answer to r2 reached Codex as the answer to r3")
+
+    def test_a_denial_reason_withdrawn_while_queued_never_steers_the_turn(self) -> None:
+        _, read = self.answer_withdrawn_while_queued({"decision": "deny", "message": "R" * 2_097_152})
+        steers = [line[:120] for line in read if '"method":"turn/steer"' in line]
+        self.assertEqual(steers, [], "the withdrawn denial's reason reached Codex")
+
+    def unread_input(self, probe: Path) -> int:
+        """Ask the fake provider how many bytes wait unread on its stdin."""
+        ask = Path(f"{probe}.ask")
+        ask.touch()
+        deadline = time.monotonic() + 2
+        while ask.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("the provider never reported its unread input")
+            time.sleep(0.005)
+        return int(probe.read_text())
+
+    def fill_the_pipe(self, session: str, probe: Path, request: str, answer, rendered) -> None:
+        """Answer `request` with `answer(text)`, which the provider reads as
+        the line `rendered(text)`, its `text` sized so the line ends at the
+        last byte the provider's stdin pipe holds: the next line finds no
+        room for its first byte."""
+        h = self.harness
+        framing = len(json.dumps(rendered(""), separators=(",", ":"))) + 1
+        text = "A" * (PIPE_CAPACITY - self.unread_input(probe) - framing)
+        filled = h.rpc("session.answer", dict(answer(text), session=session, request=request), timeout=5)
+        self.assertEqual(filled.get("result", {}).get("request", {}).get("id"), request, filled)
+        self.assertEqual(self.unread_input(probe), PIPE_CAPACITY, "the answer did not exactly fill the pipe")
+
+    def answer_withdrawn_from_a_full_pipe(self, session: str, request: str, answer: dict, withdraw: Path, withdrawn) -> None:
+        """Answer `request` with `answer` while the provider's stdin pipe is
+        full, then have the provider withdraw it through `withdraw` and wait
+        for `withdrawn()`: the answer is refused while the provider still
+        reads nothing."""
+        h = self.harness
+        queued = h.pending("session.answer", dict(answer, session=session, request=request), timeout=5)
+        self.wait_answer_sending(session, request)
+        # The writer has long found no room for the answer's first byte.
+        time.sleep(0.3)
+        withdraw.touch()
+        withdrawn()
+        try:
+            answered = h.receive(queued)
+        except TimeoutError:
+            self.fail(f"the answer to {request} still waits for room in the pipe after its withdrawal")
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+
+    def codex_answer_withdrawn_from_a_full_pipe(self, answer: dict) -> list[str]:
+        """Give r2 `answer` once the answer to the form r1 left Codex's stdin
+        pipe full; Codex then withdraws r2 and asks again under its request
+        ID as r3 before it reads on. Returns the lines Codex read by the time
+        the answer to r3 ended the turn."""
+        h = self.harness
+        log, probe = h.root / "codex.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_CODEX_LOG": str(log),
+            "DLGT_FAKE_SERVER_REQUEST_ID": "srv-shared",
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        session = h.create("codex", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        # The turn's first thread/read waits unread; the next comes only once
+        # it has gone five seconds unanswered.
+        deadline = time.monotonic() + 2
+        while self.unread_input(probe) == 0:
+            self.assertLess(time.monotonic(), deadline, "the turn's thread/read was never written")
+            time.sleep(0.01)
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "json", "json": {"name": text}},
+            lambda text: {"id": "form-queue", "result": {"action": "accept", "content": {"name": text}}},
+        )
+        self.answer_withdrawn_from_a_full_pipe(session, "r2", answer, withdraw, lambda: self.wait_listed(session, "r3"))
+        resume.touch()
+
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r3"]),
+            state,
+        )
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        return log.read_text().splitlines()
+
+    def test_an_answer_withdrawn_while_the_codex_pipe_is_full_never_answers_a_request_asked_again_under_its_id(
+        self,
+    ) -> None:
+        read = self.codex_answer_withdrawn_from_a_full_pipe({"decision": "allow"})
+        decisions = [line for line in read if '"result":{"decision"' in line]
+        self.assertEqual(len(decisions), 1, "the answer to r2 reached Codex as well as the answer to r3")
+
+    def test_a_denial_reason_withdrawn_while_the_codex_pipe_is_full_never_steers_the_turn(self) -> None:
+        read = self.codex_answer_withdrawn_from_a_full_pipe({"decision": "deny", "message": "R" * 2_097_152})
+        steers = [line[:120] for line in read if '"method":"turn/steer"' in line]
+        self.assertEqual(steers, [], "the withdrawn denial's reason reached Codex")
+
+    def test_an_answer_withdrawn_while_the_claude_pipe_is_full_never_answers_a_request_asked_again_under_its_id(
+        self,
+    ) -> None:
+        h = self.harness
+        log, probe = h.root / "responses.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_RESPONSE_LOG": str(log),
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        session = h.create("claude", "queue", extra, approvals="ask")["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "deny", "message": text},
+            lambda text: {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "ask-fill",
+                    "response": {"behavior": "deny", "message": text},
+                },
+            },
+        )
+        self.answer_withdrawn_from_a_full_pipe(
+            session, "r2", {"decision": "allow"}, withdraw, lambda: self.wait_listed(session, "r3")
+        )
+        resume.touch()
+
+        allow = {"session": session, "request": "r3", "decision": "allow"}
+        self.assertIn("result", h.rpc("session.answer", allow))
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "allowed")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["ask-fill", "ask-shared"],
+            "the answer to r2 reached Claude as well as the answer to r3",
+        )
+
+    def test_a_permission_answer_withdrawn_while_the_acp_pipe_is_full_never_reaches_the_agent_after_its_turn(
+        self,
+    ) -> None:
+        h = self.harness
+        log, probe = h.root / "acp.log", h.root / "unread"
+        withdraw, resume = h.root / "withdraw", h.root / "resume"
+        extra = {
+            "DLGT_FAKE_ACP_LOG": str(log),
+            "DLGT_FAKE_QUEUE_WITHDRAW": str(withdraw),
+            "DLGT_FAKE_QUEUE_RESUME": str(resume),
+            "DLGT_FAKE_UNREAD": str(probe),
+        }
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "queue", extra, harness_spec=agent)["result"]["session"]["id"]
+        self.wait_listed(session, "r2")
+        self.fill_the_pipe(
+            session,
+            probe,
+            "r1",
+            lambda text: {"decision": "json", "json": {"name": text}},
+            lambda text: {"jsonrpc": "2.0", "id": "form-queue", "result": {"action": "accept", "content": {"name": text}}},
+        )
+        # The agent ends the turn, which takes r2 with it, while it reads
+        # nothing.
+        self.answer_withdrawn_from_a_full_pipe(
+            session, "r2", {"decision": "allow"}, withdraw, lambda: h.wait_state(session, "idle")
+        )
+        resume.touch()
+
+        sent = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "after"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 5
+        while (settled := h.state(session))["execution_seq"] < 2 or settled["session"]["state"] != "idle":
+            self.assertLess(time.monotonic(), deadline, settled)
+            time.sleep(0.01)
+        self.assertEqual(settled["result"]["final_text"], "said:after", settled)
+        replies = [
+            (entry["replied"], (entry.get("result") or {}).get("outcome"))
+            for entry in map(json.loads, log.read_text().splitlines())
+            if "replied" in entry
+        ]
+        self.assertNotIn(
+            ("perm-queue", {"outcome": "selected", "optionId": "allow"}),
+            replies,
+            "the answer to r2 reached the agent after its turn ended",
+        )
+
+    def test_a_cancel_never_answers_a_permission_the_replaced_process_asked(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_ANSWER_DELIVERY_MS": "2000"})
+        h = self.harness
+        log = h.root / "acp.log"
+        extra = {"DLGT_FAKE_ACP_LOG": str(log)}
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "ask-first", extra, harness_spec=agent)["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        stale = h.pending("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.wait_answer_sending(session, "r1")
+        restarted = h.rpc(
+            "session.restart",
+            {"session": session, "environment": h.provider_env(extra), "startup_timeout_ms": 2_000},
+        )
+        self.assertIn("result", restarted, restarted)
+        # The replacement numbers its permissions afresh: r2 is its perm-1.
+        sent = h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "ask-second"})
+        self.assertIn("result", sent, sent)
+        blocked = h.wait_state(session, "blocked")
+        self.assertEqual([listed["id"] for listed in blocked["requests"]], ["r2"], blocked)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertIn("result", canceled, canceled)
+        h.wait_state(session, "idle")
+        answered = h.receive(stale)
+        self.assertEqual(answered.get("error", {}).get("code"), "REQUEST_DELIVERY_FAILED", answered)
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        askers = list(dict.fromkeys(entry["pid"] for entry in entries if "asked" in entry))
+        self.assertEqual(len(askers), 2, entries)
+        replacement = [
+            (entry["replied"], entry["result"])
+            for entry in entries
+            if entry["pid"] == askers[1] and "replied" in entry
+        ]
+        self.assertEqual(replacement, [("perm-1", {"outcome": {"outcome": "cancelled"}})], entries)
+        selected = [entry for entry in entries if "selected" in json.dumps(entry.get("result"))]
+        self.assertEqual(selected, [], "the answer to r1 reached a process after its restart")
+
+    def test_an_invalid_restart_leaves_a_pending_acp_permission_answerable(self) -> None:
+        h = self.harness
+        log = h.root / "acp.log"
+        extra = {"DLGT_FAKE_ACP_LOG": str(log)}
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        session = h.create("fake-acp", "ask-first", extra, harness_spec=agent)["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        refused = h.rpc("session.restart", {"session": session, "environment": {"BAD": 3}})
+        self.assertEqual(refused.get("error", {}).get("code"), "INVALID_ARGUMENT", refused)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [listed["id"] for listed in state["requests"]]),
+            ("blocked", ["r1"]),
+            state,
+        )
+
+        allow = {"session": session, "request": "r1", "decision": "allow"}
+        self.assertEqual(h.rpc("session.answer", allow).get("result", {}).get("request", {}).get("id"), "r1")
+        h.wait_state(session, "idle")
+        replies = [
+            (entry["replied"], entry["result"])
+            for entry in map(json.loads, log.read_text().splitlines())
+            if "replied" in entry
+        ]
+        self.assertEqual(replies, [("perm-1", {"outcome": {"outcome": "selected", "optionId": "allow"}})], replies)
 
     def test_cancel_returns_the_captured_execution_after_a_new_turn_starts(self) -> None:
         h = self.harness
@@ -436,6 +869,37 @@ class RecheckRegressions(unittest.TestCase):
             self.assertTrue(racing and racing[-1].get("expired"), history)
         else:
             self.assertEqual(steer["error"]["code"], "NO_ACTIVE_EXECUTION", steer)
+
+    def test_a_late_claude_cancel_never_releases_the_next_executions_cancel(self) -> None:
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_AFTER_CANCEL_SNAPSHOT_MS": "1500"})
+        h = self.harness
+        session = h.create("claude", "ask-first", approvals="ask")["result"]["session"]["id"]
+        h.wait_state(session, "blocked")
+        late = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.2)
+        # Execution 1 ends while its cancel sleeps on its snapshot, and the
+        # cancel of execution 2 takes its own snapshot before the first wakes.
+        h.rpc("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        h.wait_state(session, "idle")
+        h.rpc("session.send", {"session": session, "request_id": "second", "prompt": "hold-second"})
+        h.wait_state(session, "busy")
+        current = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.2)
+        late = h.receive(late)
+        # The second cancel is still asleep on its snapshot: a steer accepted
+        # now would never be withdrawn.
+        steer = h.rpc(
+            "session.send",
+            {"session": session, "request_id": "racing", "prompt": "queued-racing", "steer": True},
+        )
+        current = h.receive(current)
+
+        self.assertEqual(late.get("result", {}).get("result", {}).get("execution_seq"), 1, late)
+        self.assertEqual(steer.get("error", {}).get("code"), "NO_ACTIVE_EXECUTION", steer)
+        self.assertEqual(current.get("result", {}).get("result", {}).get("execution_seq"), 2, current)
+        self.assertEqual(current["result"]["result"]["status"], "canceled", current)
+        h.wait_state(session, "idle")
 
     def test_a_claude_prompt_canceled_at_submission_never_runs(self) -> None:
         self.harness.close()
@@ -640,6 +1104,400 @@ class RecheckRegressions(unittest.TestCase):
         followup = h.rpc("session.send", {"session": session, "request_id": "after-order", "prompt": "next"})
         self.assertIn("result", followup, followup)
 
+    def test_another_turns_completion_before_the_start_response_never_ends_the_execution(self) -> None:
+        h = self.harness
+        extra = {"DLGT_FAKE_FOREIGN_COMPLETION_AT_TURN": "2"}
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "foreign", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        history = self.history_of(session)
+        results = [
+            (result.get("execution_seq"), result.get("status"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(results, [(1, "completed"), (2, "completed")], history)
+        self.assertNotIn("WRONG-RESULT", json.dumps(history))
+
+    def test_a_turn_reported_before_its_start_response_settles_once_the_response_binds_it(self) -> None:
+        h = self.harness
+        extra = {"DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2"}
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        said = [
+            (message.get("execution_seq"), message.get("text"))
+            for bucket in self.history_of(session)["sessions"]
+            for message in bucket.get("messages", [])
+            if message.get("kind") == "assistant"
+        ]
+        self.assertEqual(said, [(1, "fake:first"), (2, "fake:second")])
+
+    def test_another_turn_reported_before_the_start_response_never_becomes_an_execution(self) -> None:
+        h = self.harness
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_FOREIGN_TURN_BEFORE_ACK_AT_TURN": "2",
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "foreign-turn", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "fake:second"),
+            latest,
+        )
+        history = self.history_of(session)
+        results = [
+            (result.get("execution_seq"), result.get("status"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(results, [(1, "completed"), (2, "completed")], history)
+        self.assertNotIn("WRONG", json.dumps(history))
+
+    def test_an_error_of_another_turn_never_reaches_the_running_execution(self) -> None:
+        h = self.harness
+        session = h.create("codex", "first", {"DLGT_FAKE_FOREIGN_ERROR_AT_TURN": "1"})["result"]["session"]["id"]
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["final_text"]), (1, "fake:first"), latest)
+        self.assertNotIn("FOREIGN", json.dumps(self.history_of(session)))
+        self.assertNotIn("provider.retrying", self.events_of(session))
+
+    def test_a_cancel_never_interrupts_a_turn_codex_ended_before_its_start_response(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        reported = h.root / "turn-reported"
+        release = h.root / "ack-release"
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_HOLD_ACK_AFTER_REPORT": str(release),
+            "DLGT_FAKE_TURN_START_SEEN": str(reported),
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 5
+        while not reported.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(reported.exists(), "fake Codex did not report the turn before its start response")
+        # The turn's start and completion reach dlgt before the cancel does.
+        time.sleep(0.2)
+        cancel = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        time.sleep(0.3)
+        release.touch()
+        canceled = h.receive(cancel)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        h.wait_state(session, "idle")
+        self.assertNotIn('"method":"turn/interrupt"', log.read_text())
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-early", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
+    def test_a_turn_codex_starts_right_after_a_canceled_turn_ended_is_its_own_execution(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        reported = h.root / "turn-reported"
+        release = h.root / "ack-release"
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_HOLD_ACK_AFTER_REPORT": str(release),
+            "DLGT_FAKE_TURN_START_SEEN": str(reported),
+            "DLGT_FAKE_START_AFTER_ACK": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 5
+        while not reported.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(reported.exists(), "fake Codex did not report the turn before its start response")
+        # The turn's start and completion reach dlgt before the cancel does,
+        # and Codex starts its next turn as soon as it acknowledges this one.
+        time.sleep(0.2)
+        cancel = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+        h.wait_state(session, "canceling")
+        release.touch()
+        canceled = h.receive(cancel)
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (2, "canceled"),
+            canceled,
+        )
+        self.assertEqual(h.wait_state(session, "busy")["execution_seq"], 3)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (3, "canceled"),
+            canceled,
+        )
+        interrupts = [line for line in log.read_text().splitlines() if '"method":"turn/interrupt"' in line]
+        self.assertEqual(len(interrupts), 1, interrupts)
+        self.assertIn('"turnId":"turn-3"', interrupts[0])
+        h.wait_state(session, "idle")
+
+    def report_turn_before_its_response(self, h: Harness, extra: dict, cancel: bool) -> tuple[str, dict]:
+        """Send turn 2 to a fake Codex that reports the whole turn before it
+        answers turn/start, and answers only once dlgt has read the report;
+        with `cancel`, the turn is canceled before the answer. Returns the
+        Session and the cancel's reply."""
+        reported = h.root / "turn-reported"
+        release = h.root / "ack-release"
+        extra = {
+            "DLGT_FAKE_NOTIFY_BEFORE_ACK_AT_TURN": "2",
+            "DLGT_FAKE_HOLD_ACK_AFTER_REPORT": str(release),
+            "DLGT_FAKE_TURN_START_SEEN": str(reported),
+            **extra,
+        }
+        session = h.create("codex", "first", extra)["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        sent = h.rpc("session.send", {"session": session, "request_id": "early", "prompt": "second"})
+        self.assertIn("result", sent, sent)
+        deadline = time.monotonic() + 10
+        while not reported.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(reported.exists(), "fake Codex did not report the turn before its start response")
+        time.sleep(0.3)
+        canceled = {}
+        if cancel:
+            pending = h.pending("session.cancel", {"session": session, "timeout_ms": 5_000})
+            h.wait_state(session, "canceling")
+            release.touch()
+            canceled = h.receive(pending)
+        else:
+            release.touch()
+        return session, canceled
+
+    def test_a_turn_end_too_large_to_hold_before_its_start_response_settles_from_the_thread(self) -> None:
+        h = self.harness
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "0",
+        }
+        session, _ = self.report_turn_before_its_response(h, extra, cancel=False)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (2, "completed", "recovered:turn-2"),
+            latest,
+        )
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-large", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
+    def test_a_cancel_never_fails_a_turn_whose_end_was_too_large_to_hold(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        # The thread's first read still shows the turn running, so the cancel
+        # interrupts the ended turn and Codex refuses.
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["status"]), (2, "canceled"), latest)
+        self.assertEqual(log.read_text().count('"method":"turn/interrupt"'), 1)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-refused", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
+    def test_a_cancel_settles_a_turn_the_thread_shows_completed_while_codex_runs_the_next(self) -> None:
+        h = self.harness
+        pid_file = h.root / "codex.pid"
+        # Codex starts its next turn as soon as it acknowledges this one, so
+        # every read shows the thread active, this turn completed, and the
+        # next one in progress.
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_START_AFTER_ACK": "1",
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "0",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_PID_FILE": str(pid_file),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["status"]), (2, "canceled"), latest)
+        # The process running the next turn was never stopped.
+        os.kill(int(pid_file.read_text().strip()), 0)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-active", "prompt": "third"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+
+    def test_a_turn_codex_starts_right_after_the_read_that_ends_a_canceled_turn_is_its_own_execution(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        # The first read still shows the ended turn running, so the cancel
+        # interrupts it and Codex refuses. The next read shows it completed,
+        # and Codex starts its next turn right after that response.
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_THREAD_READ_ENDED_AFTER": "1",
+            "DLGT_FAKE_START_AFTER_ENDED_READ": "1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (2, "canceled"),
+            canceled,
+        )
+        self.assertEqual(h.wait_state(session, "busy")["execution_seq"], 3)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (3, "canceled"),
+            canceled,
+        )
+        interrupted = [
+            json.loads(line)["params"]["turnId"]
+            for line in log.read_text().splitlines()
+            if '"method":"turn/interrupt"' in line
+        ]
+        self.assertEqual(interrupted, ["turn-2", "turn-3"])
+        h.wait_state(session, "idle")
+
+    def cancel_refused_for_a_turn_the_thread_shows(self, h: Harness, statuses: str) -> tuple[str, dict]:
+        """Cancel turn 2, whose end was too large to hold, while the thread's
+        record still shows nothing of it, so the cancel interrupts the ended
+        turn and Codex refuses; each read after the refusal shows the turn
+        with the next of `statuses`. Returns the Session and the cancel's
+        reply."""
+        extra = {
+            "DLGT_FAKE_LARGE_END_BEFORE_ACK": str(4 * 1024 * 1024),
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_THREAD_READ_AFTER_REFUSAL": statuses,
+        }
+        return self.report_turn_before_its_response(h, extra, cancel=True)
+
+    def test_a_refused_interrupt_never_settles_a_turn_one_read_shows_failed_or_interrupted(self) -> None:
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                h = Harness()
+                try:
+                    # The next read shows the turn running: Codex refused to
+                    # interrupt a turn it still runs, which fails the Session.
+                    session, _ = self.cancel_refused_for_a_turn_the_thread_shows(h, f"{status},inProgress")
+                    h.wait_state(session, "failed")
+                finally:
+                    h.close()
+
+    def test_a_refused_interrupt_settles_a_turn_two_reads_in_a_row_show_failed_or_interrupted(self) -> None:
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                h = Harness()
+                try:
+                    session, canceled = self.cancel_refused_for_a_turn_the_thread_shows(h, status)
+                    self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+                    self.assertEqual(h.wait_state(session, "idle")["execution_seq"], 2)
+                    followup = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "third"})
+                    self.assertIn("result", followup, followup)
+                    self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:third")
+                finally:
+                    h.close()
+
+    def test_a_turn_end_held_before_its_start_response_outlasts_the_ends_of_other_turns(self) -> None:
+        for ends in ("1024x1", f"5x{900 * 1024}"):
+            with self.subTest(ends=ends):
+                h = Harness()
+                try:
+                    extra = {"DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK": ends}
+                    session, _ = self.report_turn_before_its_response(h, extra, cancel=False)
+                    latest = h.wait_state(session, "idle")
+                    self.assertEqual(
+                        (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+                        (2, "completed", "fake:second"),
+                        latest,
+                    )
+                finally:
+                    h.close()
+
+    def test_a_cancel_settles_a_turn_whose_end_outlasted_the_ends_of_other_turns(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        extra = {
+            "DLGT_FAKE_FOREIGN_ENDS_BEFORE_ACK": "1024x1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session, canceled = self.report_turn_before_its_response(h, extra, cancel=True)
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual((latest["execution_seq"], latest["result"]["status"]), (2, "canceled"), latest)
+        self.assertNotIn('"method":"turn/interrupt"', log.read_text())
+
+    def test_a_turn_codex_ends_while_its_interrupt_is_on_the_way_settles_the_cancel(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        extra = {
+            "DLGT_FAKE_FINISH_BEFORE_INTERRUPT": "1",
+            "DLGT_FAKE_REJECT_FINISHED_INTERRUPT": "1",
+            "DLGT_FAKE_CODEX_LOG": str(log),
+        }
+        session = h.create("codex", "hold-race", extra)["result"]["session"]["id"]
+        h.wait_state(session, "busy")
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(canceled.get("result", {}).get("result", {}).get("status"), "canceled", canceled)
+        h.wait_state(session, "idle")
+        self.assertEqual(log.read_text().count('"method":"turn/interrupt"'), 1)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after-race", "prompt": "next"})
+        self.assertIn("result", followup, followup)
+        self.assertEqual(h.wait_state(session, "idle")["result"]["final_text"], "fake:next")
+
+    def test_a_turn_codex_starts_on_its_own_can_be_canceled(self) -> None:
+        h = self.harness
+        log = h.root / "codex.log"
+        session = h.create("codex", "unsolicited", {"DLGT_FAKE_CODEX_LOG": str(log)})["result"]["session"]["id"]
+        deadline = time.monotonic() + 5
+        latest = {}
+        while time.monotonic() < deadline:
+            latest = h.state(session)
+            if (latest["session"]["state"], latest["execution_seq"]) == ("busy", 2):
+                break
+            time.sleep(0.01)
+        self.assertEqual((latest["session"]["state"], latest["execution_seq"]), ("busy", 2), latest)
+        canceled = h.rpc("session.cancel", {"session": session, "timeout_ms": 3_000})
+        self.assertEqual(
+            (canceled.get("result", {}).get("result", {}).get("execution_seq"),
+             canceled.get("result", {}).get("result", {}).get("status")),
+            (2, "canceled"),
+            canceled,
+        )
+        interrupts = [line for line in log.read_text().splitlines() if '"method":"turn/interrupt"' in line]
+        self.assertEqual(len(interrupts), 1, interrupts)
+        self.assertIn('"turnId":"turn-2"', interrupts[0])
+        h.wait_state(session, "idle")
+
     def test_a_send_racing_restart_never_strands_the_replacement(self) -> None:
         for harness in ("claude", "codex"):
             self.harness.close()
@@ -756,6 +1614,43 @@ class RecheckRegressions(unittest.TestCase):
         h.wait_state(session, "idle")
         followup = h.rpc("session.send", {"session": session, "request_id": "after-restarts", "prompt": "after"})
         self.assertIn("result", followup, followup)
+
+    def test_a_restart_that_saw_the_id_before_a_rotation_never_resumes_it(self) -> None:
+        h = self.harness
+        session = h.create("claude", "hello")["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        # The replacement reports a new Claude session ID on its next prompt.
+        rotating = h.rpc(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_FAKE_ROTATE_AT_START": "1"}),
+                "startup_timeout_ms": 5_000,
+            },
+        )
+        self.assertIn("result", rotating, rotating)
+        stale = h.pending(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_TEST_PAUSE_BEFORE_RESTART_CLAIM_MS": "1500"}),
+                "startup_timeout_ms": 10_000,
+            },
+            timeout=20,
+        )
+        time.sleep(0.2)
+        h.rpc("session.send", {"session": session, "request_id": "rotate", "prompt": "rotate"})
+        rotated = f"{session}-rotated"
+        deadline = time.monotonic() + 5
+        current = h.state(session)["session"]
+        while (current["id"], current["state"]) != (rotated, "idle") and time.monotonic() < deadline:
+            time.sleep(0.01)
+            current = h.state(session)["session"]
+        self.assertEqual((current["id"], current["state"]), (rotated, "idle"), current)
+        stale_response = h.receive(stale)
+        self.assertEqual(stale_response.get("error", {}).get("code"), "SESSION_UNAVAILABLE", stale_response)
+        current = h.state(session)["session"]
+        self.assertEqual((current["id"], current["state"]), (rotated, "idle"), current)
 
     def test_a_provider_exit_is_seen_while_a_descendant_holds_its_output(self) -> None:
         h = self.harness
@@ -1043,6 +1938,39 @@ class RecheckRegressions(unittest.TestCase):
             failed = h.wait_state(session, "failed", timeout=8)
             self.assertIsNotNone(failed["result"], failed)
 
+    def test_what_an_acp_agent_said_before_it_crashed_is_kept(self) -> None:
+        h = self.harness
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        # The prompt worker and the exit race to record the text; every
+        # attempt must keep it, and keep it once.
+        for attempt in range(8):
+            prompt = f"crash-{attempt}"
+            session = h.create("fake-acp", prompt, title=f"acp {attempt}", harness_spec=agent)["result"]["session"]["id"]
+            failed = h.wait_state(session, "failed")
+            history = h.rpc("session.fetch", {"session": session, "from_start": True, "messages": 64})
+            said = [
+                message.get("text")
+                for bucket in history["result"]["sessions"]
+                for message in bucket.get("messages", [])
+                if message.get("kind") == "assistant"
+            ]
+            self.assertEqual(said, [f"said:{prompt}"], history)
+            self.assertEqual(failed["result"]["status"], "failed", failed)
+            self.assertEqual(failed["result"]["final_text"], f"said:{prompt}", failed)
+
+    def test_an_acp_agent_that_exits_after_end_turn_keeps_completed_result_and_usage(self) -> None:
+        h = self.harness
+        agent = {"command": [sys.executable, str(REPO / "tests/fixtures/fake-acp.py")]}
+        for attempt in range(15):
+            prompt = f"exit-{attempt}"
+            session = h.create("fake-acp", prompt, title=f"acp exit {attempt}", harness_spec=agent)["result"]["session"]["id"]
+            ended = h.wait_state(session, "failed")
+            result = ended.get("result")
+            self.assertIsNotNone(result, ended)
+            self.assertEqual(result["status"], "completed", ended)
+            self.assertEqual(result["final_text"], f"said:{prompt}", ended)
+            self.assertEqual(result["usage"], {"input_tokens": 3, "output_tokens": 5}, ended)
+
     def test_output_from_a_dead_process_never_reaches_its_resumed_session(self) -> None:
         h = self.harness
         holder = h.root / "old-holder.pid"
@@ -1072,6 +2000,221 @@ class RecheckRegressions(unittest.TestCase):
         state = h.state(current)
         self.assertEqual(state["session"]["state"], "busy", state)
         self.assertNotIn("OLD_PROCESS_RESULT", json.dumps(state), state)
+
+    def resume_stopped(self, harness: str, extra: dict, prompt: str = "again") -> tuple[str, dict]:
+        """Stop a Session after one execution, then resume it with `extra` set for the provider."""
+        h = self.harness
+        session = h.create(harness, "first")["result"]["session"]["id"]
+        h.wait_state(session, "idle")
+        h.rpc("session.stop", {"session": session})
+        self.assertEqual(h.wait_state(session, "stopped")["execution_seq"], 1)
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": session,
+                "resume": True,
+                "request_id": f"resume-{harness}",
+                "prompt": prompt,
+                "cwd": str(h.root),
+                "environment": h.provider_env(extra),
+            },
+        )
+        return session, resumed
+
+    def test_a_resume_that_fails_before_binding_leaves_the_retained_session_alone(self) -> None:
+        h = self.harness
+        session, resumed = self.resume_stopped("claude", {"DLGT_FAKE_NO_INIT": "1"})
+        error = resumed.get("error", {})
+        self.assertEqual(
+            (
+                error.get("code"),
+                error.get("launch_id", "").startswith("internal:"),
+                error.get("session_id"),
+                error.get("session_state"),
+            ),
+            ("LAUNCH_FAILED", True, session, "stopped"),
+            resumed,
+        )
+        retained = h.state(session)
+        self.assertEqual((retained["session"]["state"], retained["execution_seq"]), ("stopped", 1), retained)
+        launch = h.state(error["launch_id"])
+        self.assertEqual(launch["session"]["state"], "failed", launch)
+
+    def test_a_resume_that_fails_after_binding_fails_the_retained_session(self) -> None:
+        h = self.harness
+        session, resumed = self.resume_stopped("codex", {"DLGT_FAKE_REJECT_TURN_START": "1"})
+        error = resumed.get("error", {})
+        self.assertEqual(
+            (error.get("code"), error.get("session_id"), "launch_id" in error),
+            ("LAUNCH_FAILED", session, False),
+            resumed,
+        )
+        continued = h.state(session)
+        self.assertEqual((continued["session"]["state"], continued["execution_seq"]), ("failed", 2), continued)
+
+    def history_of(self, session: str) -> dict:
+        return self.harness.rpc("session.fetch", {"session": session, "from_start": True, "messages": 64})["result"]
+
+    def test_a_resumed_codex_reusing_a_turn_id_reports_to_its_own_execution(self) -> None:
+        h = self.harness
+        # The resumed process numbers its turns from turn-1 again.
+        session, resumed = self.resume_stopped("codex", {}, prompt="review-deny again")
+        self.assertIn("result", resumed, resumed)
+        final = h.wait_state(session, "idle")["result"]
+        self.assertEqual((final["execution_seq"], final["final_text"]), (2, "fake:review-deny again"), final)
+        history = self.history_of(session)
+        said = [
+            (message.get("kind"), message.get("execution_seq"))
+            for bucket in history["sessions"]
+            for message in bucket.get("messages", [])
+            if message.get("kind") in ("assistant", "approval")
+        ]
+        self.assertEqual(said, [("assistant", 1), ("approval", 2), ("assistant", 2)], history)
+        denied = [
+            (result.get("execution_seq"), result.get("denied_requests"))
+            for bucket in history["sessions"]
+            for result in bucket.get("results", [])
+        ]
+        self.assertEqual(denied, [(1, 0), (2, 1)], history)
+
+    def test_an_error_never_reports_a_launch_id_as_the_session_id(self) -> None:
+        h = self.harness
+        sent = h.rpc("session.send", {"session": "internal:ABCDEFGH", "request_id": "launch-id", "prompt": "hi"})
+        error = sent.get("error", {})
+        self.assertEqual(error.get("code"), "SESSION_NOT_RUNNING", sent)
+        self.assertNotIn("session_id", error, sent)
+
+    def test_a_conflicting_claude_rotation_fails_and_stops_the_process(self) -> None:
+        h = self.harness
+        target = h.create("claude", "first")["result"]["session"]["id"]
+        h.wait_state(target, "idle")
+        h.rpc("session.stop", {"session": target})
+        h.wait_state(target, "stopped")
+
+        pid_file = h.root / "conflict-claude.pid"
+        conflict = h.create(
+            "claude",
+            "clash",
+            {
+                "DLGT_FAKE_ROTATE_TO": target.removeprefix("claude:"),
+                "DLGT_FAKE_PID_FILE": str(pid_file),
+            },
+        )["result"]["session"]["id"]
+        h.wait_state(conflict, "failed", timeout=10)
+
+        pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"conflicting Claude process {pid} stayed alive after rotation conflict")
+
+        # The stopped target was never stolen and can now be resumed cleanly alone.
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": target,
+                "resume": True,
+                "request_id": "resume-after-conflict",
+                "prompt": "second",
+                "environment": h.provider_env(),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        h.wait_state(target, "idle", timeout=10)
+        self.assertEqual(h.state(conflict)["session"]["state"], "failed")
+
+    def test_a_conflicting_pre_publish_claude_init_fails_and_stops_the_process(self) -> None:
+        h = self.harness
+        target = h.create("claude", "first")["result"]["session"]["id"]
+        h.wait_state(target, "idle")
+        h.rpc("session.stop", {"session": target})
+        h.wait_state(target, "stopped")
+
+        pid_file = h.root / "conflict-init-claude.pid"
+        created = h.rpc(
+            "session.create",
+            {
+                "title": "pre-publish conflict",
+                "harness": "claude",
+                "cwd": str(h.root),
+                "environment": h.provider_env(
+                    {
+                        "DLGT_FAKE_INIT_ON_START": "1",
+                        "DLGT_FAKE_INIT_ONCE": "1",
+                        "DLGT_FAKE_ROTATE_TO": target.removeprefix("claude:"),
+                        "DLGT_FAKE_PID_FILE": str(pid_file),
+                    }
+                ),
+                "request_id": "pre-publish-conflict",
+                "prompt": "clash",
+            },
+        )
+        self.assertEqual(created.get("error", {}).get("code"), "LAUNCH_FAILED", created)
+
+        pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"conflicting pre-publish Claude process {pid} stayed alive")
+
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": target,
+                "resume": True,
+                "request_id": "resume-after-pre-publish-conflict",
+                "prompt": "second",
+                "environment": h.provider_env(),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        h.wait_state(target, "idle", timeout=10)
+
+    def test_a_resume_that_rotates_before_publishing_keeps_the_retained_history(self) -> None:
+        h = self.harness
+        created = h.create("claude", "first")["result"]
+        original = created["session"]["id"]
+        cursor = created["cursor"]
+        h.wait_state(original, "idle")
+        h.rpc("session.stop", {"session": original})
+        h.wait_state(original, "stopped")
+
+        resumed = h.rpc(
+            "session.send",
+            {
+                "session": original,
+                "resume": True,
+                "request_id": "resume-pre-publish-rotate",
+                "prompt": "second",
+                "environment": h.provider_env(
+                    {
+                        "DLGT_FAKE_INIT_ON_START": "1",
+                        "DLGT_FAKE_INIT_ONCE": "1",
+                        "DLGT_FAKE_ROTATE_AT_START": "1",
+                    }
+                ),
+            },
+        )
+        self.assertIn("result", resumed, resumed)
+        rotated = f"{original}-rotated"
+        h.wait_state(rotated, "idle", timeout=10)
+        by_old = h.state(original)
+        by_new = h.state(rotated)
+        self.assertEqual((by_old["session"]["state"], by_old["execution_seq"]), ("idle", 2), by_old)
+        self.assertEqual((by_new["session"]["state"], by_new["execution_seq"]), ("idle", 2), by_new)
+        fetched = h.rpc("session.fetch", {"session": rotated, "cursor": cursor})
+        seqs = [item["execution_seq"] for item in fetched["result"]["sessions"][0]["results"]]
+        self.assertEqual(seqs, [1, 2], fetched)
 
     def test_a_stalled_claude_write_still_returns_a_pending_receipt(self) -> None:
         h = self.harness
@@ -1118,6 +2261,62 @@ class RecheckRegressions(unittest.TestCase):
         time.sleep(1.5)
         self.assertLessEqual(threads(), baseline, "provider output readers outlived their exit")
 
+    def test_a_panic_inside_the_hub_aborts_the_daemon_and_the_reaper_stops_its_providers(self) -> None:
+        self.harness.close()
+        h = self.harness = Harness({"DLGT_TEST_PANIC_IN_HUB": "session.cancel"})
+        member_file = h.root / "group-member.pid"
+        session = h.create("claude", "hold", {"DLGT_FAKE_GROUP_MEMBER_PID_FILE": str(member_file)})["result"]["session"]["id"]
+        h.wait_state(session, "busy")
+        # The member ignores stdin, so once the daemon is gone only the
+        # Reaper's kill of the provider's whole process group stops it.
+        provider_group = os.getpgid(int(member_file.read_text()))
+
+        def cli(*args: str) -> dict:
+            done = subprocess.run([str(BIN), *args], env=h.environment, capture_output=True, text=True, timeout=30)
+            return json.loads(done.stdout)
+
+        in_flight = cli("cancel", session)
+        try:
+            status = h.server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the daemon kept serving after a panic inside the Hub: {in_flight}")
+        self.assertTrue(group_stopped(provider_group), f"the provider's process group {provider_group} outlived the daemon")
+        # `answer` never starts a daemon: it calls the socket the aborted one left.
+        later = cli("answer", session, "r1", "--allow")
+
+        self.assertEqual(status, -signal.SIGABRT, (h.root / "daemon.log").read_text())
+        self.assertEqual(in_flight.get("error", {}).get("code"), "RPC_UNAVAILABLE", in_flight)
+        self.assertEqual(later.get("error", {}).get("code"), "RPC_UNAVAILABLE", later)
+
+    def test_a_panic_inside_a_provider_projection_leaves_the_provider_to_the_reaper(self) -> None:
+        self.harness.close()
+        with tempfile.TemporaryDirectory(prefix="dlgt-reaper-") as scratch:
+            reaper_log = Path(scratch) / "commands"
+            h = self.harness = Harness(
+                {"DLGT_TEST_PANIC_IN_PROJECTION": "session.cancel", "DLGT_TEST_REAPER_LOG": str(reaper_log)}
+            )
+            member_file = h.root / "group-member.pid"
+            session = h.create("claude", "hold", {"DLGT_FAKE_GROUP_MEMBER_PID_FILE": str(member_file)})["result"]["session"]["id"]
+            h.wait_state(session, "busy")
+            provider_group = os.getpgid(int(member_file.read_text()))
+
+            in_flight = h.pending("session.cancel", {"session": session})
+            try:
+                status = h.server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fail("the daemon kept serving after a panic inside a provider projection")
+            finally:
+                in_flight.close()
+            self.assertTrue(group_stopped(provider_group), f"the provider's process group {provider_group} outlived the daemon")
+            commands = reaper_log.read_text().split()
+
+        self.assertEqual(status, -signal.SIGABRT, (h.root / "daemon.log").read_text())
+        self.assertIn(f"+{provider_group}", commands)
+        # Dropping the process handle while unwinding would deregister the
+        # group before the abort, leaving the provider to the daemon's own
+        # kill instead of the Reaper's.
+        self.assertNotIn(f"-{provider_group}", commands)
+
     def test_a_create_never_submits_to_the_restart_that_replaced_it(self) -> None:
         for harness in ("claude", "codex"):
             self.harness.close()
@@ -1149,6 +2348,110 @@ class RecheckRegressions(unittest.TestCase):
             self.assertIn("error", h.receive(create))
             followup = h.rpc("session.send", {"session": session, "request_id": "replacement", "prompt": "mine"})
             self.assertIn("result", followup, (harness, followup))
+
+    def create_paused_before_initial_submit(self, harness: str, request_id: str) -> tuple[socket.socket, str]:
+        """Start a create that pauses before its initial submit; return it and its idle Session."""
+        self.harness.close()
+        self.harness = Harness({"DLGT_TEST_PAUSE_BEFORE_INITIAL_SUBMIT_MS": "1500"})
+        h = self.harness
+        create = h.pending(
+            "session.create",
+            {
+                "title": "create pause",
+                "harness": harness,
+                "cwd": str(h.root),
+                "environment": h.provider_env(),
+                "request_id": request_id,
+                "prompt": "mine",
+            },
+        )
+        deadline = time.monotonic() + 5
+        session = None
+        while session is None and time.monotonic() < deadline:
+            listed = h.rpc("session.list", {}).get("result", [])
+            session = next((item["id"] for item in listed if item.get("state") == "idle"), None)
+            time.sleep(0.05)
+        self.assertIsNotNone(session, "the created Session never became idle")
+        return create, session
+
+    def test_a_create_never_stops_the_execution_another_request_started_first(self) -> None:
+        for harness in ("claude", "codex"):
+            create, session = self.create_paused_before_initial_submit(harness, f"create-busy-{harness}")
+            h = self.harness
+            other = h.rpc("session.send", {"session": session, "request_id": "other", "prompt": "hold-other"})
+            self.assertIn("result", other, (harness, other))
+            created = h.receive(create)
+            self.assert_refused_create(created, "SESSION_BUSY", session)
+            self.assertEqual(h.state(session)["session"]["state"], "busy", harness)
+            steered = h.rpc(
+                "session.send",
+                {"session": session, "request_id": "steer", "prompt": "done", "steer": True},
+            )
+            self.assertIn("result", steered, (harness, steered))
+            latest = h.wait_state(session, "idle")
+            self.assertEqual(
+                (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+                (1, "completed", "fake:done"),
+                (harness, latest),
+            )
+
+    def test_a_create_never_answers_for_the_request_another_prompt_opened_first(self) -> None:
+        create, session = self.create_paused_before_initial_submit("codex", "create-blocked")
+        h = self.harness
+        other = h.rpc("session.send", {"session": session, "request_id": "other", "prompt": "ask-other"})
+        self.assertIn("result", other, other)
+        h.wait_state(session, "blocked")
+        created = h.receive(create)
+        self.assert_refused_create(created, "SESSION_BLOCKED", session)
+        state = h.state(session)
+        self.assertEqual(
+            (state["session"]["state"], [request["id"] for request in state["requests"]]),
+            ("blocked", ["r1"]),
+            state,
+        )
+        answered = h.rpc("session.answer", {"session": session, "request": "r1", "decision": "allow"})
+        self.assertIn("result", answered, answered)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["status"], latest["result"]["final_text"]),
+            (1, "completed", "allowed"),
+            latest,
+        )
+
+    def assert_refused_create(self, created: dict, code: str, session: str) -> None:
+        """A create whose prompt lost its Session names it, and nothing else."""
+        error = created.get("error", {})
+        self.assertEqual((error.get("code"), error.get("session_id")), (code, session), created)
+        for absent in ("launch_id", "detail", "hint", "action"):
+            self.assertNotIn(absent, error, created)
+
+    def test_a_create_whose_restart_is_still_starting_is_a_launch_failure(self) -> None:
+        create, session = self.create_paused_before_initial_submit("codex", "create-starting")
+        h = self.harness
+        release = h.root / "initialize-release"
+        restart = h.pending(
+            "session.restart",
+            {
+                "session": session,
+                "environment": h.provider_env({"DLGT_FAKE_HOLD_INITIALIZE": str(release)}),
+                "startup_timeout_ms": 10_000,
+            },
+        )
+        h.wait_state(session, "starting")
+        created = h.receive(create)
+        self.assertEqual(created.get("error", {}).get("code"), "LAUNCH_FAILED", created)
+        self.assertEqual(h.state(session)["session"]["state"], "starting")
+        release.touch()
+        restarted = h.receive(restart)
+        self.assertIn("result", restarted, restarted)
+        followup = h.rpc("session.send", {"session": session, "request_id": "after", "prompt": "after"})
+        self.assertIn("result", followup, followup)
+        latest = h.wait_state(session, "idle")
+        self.assertEqual(
+            (latest["execution_seq"], latest["result"]["final_text"], latest.get("launch_failure")),
+            (1, "fake:after", None),
+            latest,
+        )
 
     def test_watch_prints_each_result_before_the_next_execution(self) -> None:
         h = self.harness

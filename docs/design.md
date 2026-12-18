@@ -193,8 +193,8 @@ resumes the thread itself.
 | --- | --- |
 | `thread/start` or `thread/resume` response | Bind the thread ID, publish `codex:<thread-id>` as the Session ID, record the resolved model, set the thread name with `thread/name/set`, and become `idle`. |
 | `thread/started` | Diagnostic only. The thread was already bound from the response. |
-| `turn/start` response | Bind the provider turn ID to the reserved execution and confirm the submission. |
-| `turn/started` | Match the thread and confirm `busy`. A turn that starts while no execution is active is recorded as a new execution so its result is retained. |
+| `turn/start` response | Bind the provider turn ID to the reserved execution, confirm the submission, and apply what Codex already reported about that turn. |
+| `turn/started` | Match the thread and confirm `busy`. A turn that starts while no execution is active is recorded as a new execution bound to that turn, so its result is retained and a cancel can interrupt it. |
 | `turn/completed`, `completed` | Store the final agent message, or an empty string with `final_text_source: "missing"`, terminalize the matching execution as completed, and become `idle`. |
 | `turn/completed`, `failed` | Store the sanitized error, terminalize as failed, and become `idle`. |
 | `turn/completed`, `interrupted` | Terminalize as interrupted, or settle a dlgt-initiated cancel as `canceled`, and become `idle`. |
@@ -212,12 +212,32 @@ mutation. A wrong thread, wrong turn, or duplicate terminal notification is
 retained as an unmatched diagnostic event and otherwise ignored. Each provider
 turn is terminalized at most once.
 
+A provider turn ID names an execution only within the generation whose
+process handed it out. A restarted or resumed process numbers its turns from
+the start again, so each generation keeps its own turn bindings, and messages,
+denials, and the items an approval names belong to the execution bound to
+their turn. Codex can report a turn before its `turn/start` response arrives.
+While the active execution waits for that response, a notification naming an
+unbound turn is held. The response applies the held notifications for its own
+turn. A held notification naming any other turn is an unmatched diagnostic.
+At most 1,024 notifications, together at most 4 MiB of JSON, are held. A held
+`turn/completed` keeps only the final agent message among its items, which is
+all dlgt reads from it. Past either bound the oldest held notification that
+ends no turn is dropped first, so the one that ends the execution's own turn
+goes last; the first drop records an unmatched diagnostic. Held notifications
+leave with the response or with the process.
+
 A `turn/completed` notification with status `completed` terminalizes the
 matching execution even when it carries no agent message. Dlgt records an
 empty `final_text` with `final_text_source: "missing"`; later completion
 notifications cannot replace that result. After `turn/start`, dlgt also polls
 `thread/read` every 250 ms to reconcile terminal turns whose notifications
-were missed. It requires two consecutive reads for a non-completed status.
+were missed. The record shows a turn over when it completed, even while the
+thread already runs the next turn, or when it failed or was interrupted and
+the thread is idle or has started a later turn. It requires two consecutive
+reads for a non-completed status. A read settles its turn before dlgt reads
+the app-server's next message, so a turn Codex starts right after the
+response becomes an execution of its own.
 
 ## Claude lifecycle observation
 
@@ -342,7 +362,11 @@ for that execution are dispatched and settled; an old interrupt cannot reach
 a later execution.
 
 Codex quiescence comes from the matching `turn/completed` with
-`interrupted`.
+`interrupted`. When Codex refuses the interrupt for a turn that already
+ended, dlgt settles the cancel from the thread's record by the same rule as
+the 250 ms reconcile: a completed turn on one read, a failed or interrupted
+one only on two consecutive reads. A refusal for a turn the record does not
+show over fails the Session and stops its process.
 
 If a Codex `turn/start` acknowledgement has not arrived, dlgt retains the
 cancel intent and waits for that execution's provider turn ID before sending
@@ -437,6 +461,18 @@ An ambiguous write stops the provider transport and fails the Session with
 `REQUEST_DELIVERY_FAILED`; dlgt does not permit a retry. Provider withdrawal
 closes only an undelivered Request. A successful delivery remains replayable
 if withdrawal or execution completion arrives before dlgt commits its receipt.
+A Request withdrawn while its answer is on the way is kept only for that
+answer's outcome: it is no longer listed and blocks nothing. An answer goes
+only to the process of the generation whose execution opened the Request. The
+last check that the Request still waits for the answer and the hand-off to
+that process's writer are one step. The writer withholds the answer if a
+withdrawal, cancel, or restart stops the Request from waiting before the
+answer's first byte enters the provider's stdin, even while a full pipe holds
+it back; once a byte is in, it writes the rest, so the provider never reads a
+torn line.
+Cancel, stop, and restart reply `cancelled` only to the ACP permissions of the
+execution or generation they end that have no answer handed over, so no
+permission is replied to twice.
 Every reviewer decision dlgt can observe is an `approval` message whose `by`
 is `provider_reviewer`,
 `caller`, or `provider_policy`. Denials and reviewer timeouts count toward the

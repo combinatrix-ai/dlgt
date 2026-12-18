@@ -3,13 +3,24 @@
 # A stand-in for `claude -p` speaking stream-json, driven by prompt keywords:
 #   hold*      stay busy until interrupted or steered
 #   ask*       request permission for a Bash call, then report the answer
+#   withdraw*  request permission for a Bash call, withdraw it, then hold
 #   question*  ask the user a question, then report the answer
 #   late*      acknowledge the prompt only after six seconds
 #   long*      answer with 12000 characters
 #   flood*     emit 12000 assistant messages before answering
 #   crash*     write to stderr and exit non-zero
+#   queue*     request permission for a Bash call as `ask-fill`, whose answer
+#              is ignored, then for another as `ask-shared`, and read nothing
+#              more until DLGT_FAKE_QUEUE_RESUME exists; once
+#              DLGT_FAKE_QUEUE_WITHDRAW exists, withdraw `ask-shared` and ask
+#              again under its request ID. Meanwhile, each time
+#              <DLGT_FAKE_UNREAD>.ask exists, write the number of bytes
+#              waiting unread on stdin to DLGT_FAKE_UNREAD and remove the
+#              .ask file
 # While holding, a steer starting with `queued` is left unread; any other
 # steer is read and ends the turn.
+# DLGT_FAKE_RESPONSE_LOG=<path> appends the request ID of each control
+# response read.
 
 if [ -n "${DLGT_FAKE_PID_LOG:-}" ]; then
   printf '%s\n' "$$" >>"$DLGT_FAKE_PID_LOG"
@@ -20,6 +31,12 @@ fi
 
 if [ -n "${DLGT_FAKE_PID_FILE:-}" ]; then
   printf '%s\n' "$$" >"$DLGT_FAKE_PID_FILE"
+fi
+# A member of the provider's process group that ignores stdin, so only a kill
+# of the whole group stops it.
+if [ -n "${DLGT_FAKE_GROUP_MEMBER_PID_FILE:-}" ]; then
+  sleep 300 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" >"$DLGT_FAKE_GROUP_MEMBER_PID_FILE"
 fi
 
 session=
@@ -41,6 +58,7 @@ if [ -n "${DLGT_FAKE_ROTATE_FILE:-}" ] && [ -f "$DLGT_FAKE_ROTATE_FILE" ] \
   session="$session-rotated"
 fi
 [ -n "${DLGT_FAKE_ROTATE_AT_START:-}" ] && session="$session-rotated"
+[ -n "${DLGT_FAKE_ROTATE_TO:-}" ] && session=$DLGT_FAKE_ROTATE_TO
 key_source=none
 [ -n "${ANTHROPIC_API_KEY:-}" ] && key_source=ANTHROPIC_API_KEY
 [ -n "${DLGT_FAKE_API_KEY_SOURCE:-}" ] && key_source=$DLGT_FAKE_API_KEY_SOURCE
@@ -84,6 +102,17 @@ say() {
 finish() {
   say "$1"
   printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[%s]}\n' "$1" "${2:-}"
+}
+report_unread() {
+  [ -n "${DLGT_FAKE_UNREAD:-}" ] && [ -e "$DLGT_FAKE_UNREAD.ask" ] || return 0
+  python3 -c 'import fcntl, struct, termios; print(struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))[0])' \
+    >"$DLGT_FAKE_UNREAD"
+  rm -f "$DLGT_FAKE_UNREAD.ask"
+}
+# Request permission to run the command the second argument names, as the
+# request the first argument names.
+ask_bash() {
+  printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"%s"},"description":"Run a command"}}\n' "$1" "$2"
 }
 control_ok() {
   printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$1" "$2"
@@ -131,6 +160,11 @@ while IFS= read -r line; do
       esac
       ;;
     *'"type":"control_response"'*)
+      responded=$(field request_id)
+      if [ -n "${DLGT_FAKE_RESPONSE_LOG:-}" ]; then
+        printf '%s\n' "$responded" >>"$DLGT_FAKE_RESPONSE_LOG"
+      fi
+      [ "$responded" = ask-fill ] && continue
       case "$asking" in
         approval)
           case "$line" in
@@ -169,6 +203,27 @@ while IFS= read -r line; do
           asking=approval
           ask_id=$((ask_id + 1))
           printf '{"type":"control_request","request_id":"ask-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch probe.txt"},"description":"Create a file"}}\n' "$ask_id"
+          ;;
+        queue*)
+          asking=approval
+          ask_bash ask-fill "touch fill.txt"
+          ask_bash ask-shared "touch probe.txt"
+          withdrawn=
+          while [ ! -e "$DLGT_FAKE_QUEUE_RESUME" ]; do
+            report_unread
+            if [ -z "$withdrawn" ] && [ -e "$DLGT_FAKE_QUEUE_WITHDRAW" ]; then
+              printf '{"type":"control_cancel_request","request_id":"ask-shared"}\n'
+              ask_bash ask-shared "rm -rf outside"
+              withdrawn=1
+            fi
+            sleep 0.02
+          done
+          ;;
+        withdraw*)
+          ask_id=$((ask_id + 1))
+          printf '{"type":"control_request","request_id":"ask-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch probe.txt"},"description":"Create a file"}}\n' "$ask_id"
+          printf '{"type":"control_cancel_request","request_id":"ask-%s"}\n' "$ask_id"
+          holding=1
           ;;
         question*)
           asking=question

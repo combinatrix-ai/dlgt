@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the update notice is daemon-wide, not Session state"
+)]
+
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;

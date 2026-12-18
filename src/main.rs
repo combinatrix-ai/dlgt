@@ -1,23 +1,22 @@
-mod acp;
-mod claude;
 mod claude_models;
 mod client;
-mod codex;
-mod codex_events;
 mod config;
 mod cursor;
-mod daemon;
 mod doctor;
 mod error;
+mod fetch;
 mod lifecycle;
 mod messages;
+mod ops;
 mod paths;
 mod protocol;
 mod provider;
+mod providers;
 mod reaper;
 mod requests;
+mod server;
 mod skill;
-mod store;
+mod state;
 mod update;
 mod watch;
 
@@ -148,7 +147,7 @@ fn command_server(args: &[String]) -> Result<()> {
     }
     let parsed = Args::parse("server", args, &["--foreground", "--daemon-child"], &[])?;
     parsed.no_positionals()?;
-    daemon::run()
+    server::run()
 }
 
 fn command_new(args: &[String]) -> Result<()> {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::fail;
+use crate::state::SessionKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -323,14 +324,32 @@ impl Response {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A Session as a caller reads it: its metadata, plus the state and active
+/// execution its lifecycle derives at the moment of the read.
+#[derive(Debug, Clone)]
 pub struct SessionRecord {
+    pub meta: SessionMeta,
+    pub state: SessionState,
+    pub active_turn_id: Option<String>,
+}
+
+impl std::ops::Deref for SessionRecord {
+    type Target = SessionMeta;
+
+    fn deref(&self) -> &SessionMeta {
+        &self.meta
+    }
+}
+
+/// What a Session was launched with and what its provider reported about
+/// itself. Nothing here is derived from the lifecycle.
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
     pub id: String,
     pub alias: String,
     pub title: String,
     pub agent: String,
     pub cwd: String,
-    pub state: SessionState,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub harness_options: Vec<String>,
@@ -340,7 +359,6 @@ pub struct SessionRecord {
     /// Credential-related environment variable names received at launch.
     pub auth_env: Vec<String>,
     /// Resolved provider home directory when configured via `home` / `--home`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
     /// How to run this Session's ACP Harness, retained for restart.
     pub harness_spec: Option<HarnessSpec>,
@@ -348,38 +366,8 @@ pub struct SessionRecord {
     pub agent_info: Option<Value>,
     /// Model the provider resolved the launch selection to.
     pub resolved_model: Option<String>,
-    pub active_turn_id: Option<String>,
-    pub pid: Option<u32>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TurnRecord {
-    pub id: String,
-    pub session_id: String,
-    pub execution_seq: i64,
-    pub prompt: String,
-    pub state: TurnState,
-    pub provider_turn_id: Option<String>,
-    pub final_message: Option<String>,
-    /// The provider's turn result carried no text and it was recovered from
-    /// the assistant messages streamed during this execution instead.
-    pub final_text_recovered: bool,
-    /// Approvals denied during this execution, by any reviewer.
-    pub denied_requests: u32,
-    /// Denials dlgt recorded as messages, and the provider's own total.
-    /// Claude's total includes the caller's denials, so the public count is
-    /// the larger of the two rather than their sum.
-    #[serde(skip)]
-    pub recorded_denials: u32,
-    #[serde(skip)]
-    pub provider_denials: u32,
-    pub error: Option<Value>,
-    pub created_at_ms: i64,
-    pub started_at_ms: Option<i64>,
-    pub completed_at_ms: Option<i64>,
-    pub usage: Option<Value>,
 }
 
 /// A lifecycle event. Every field a reader can observe is materialized when
@@ -388,8 +376,8 @@ pub struct TurnRecord {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EventRecord {
     pub seq: i64,
-    /// Immutable internal Session identity, used for scoping reads.
-    pub session_uid: Option<String>,
+    /// The Session the event belongs to, used for scoping reads.
+    pub session: Option<SessionKey>,
     /// Public Session ID as published when the event happened.
     pub session_id: Option<String>,
     pub turn_id: Option<String>,

@@ -294,6 +294,10 @@ pub fn prepare_workspace(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "serializes writes to Claude's own state file across launches"
+)]
 fn trust_claude_workspace(home: &Path, cwd: &Path) -> Result<()> {
     let _guard = CLAUDE_STATE_LOCK
         .lock()
@@ -379,6 +383,10 @@ fn trust_claude_workspace(home: &Path, cwd: &Path) -> Result<()> {
     write_config_atomic(&state_path, &contents)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "serializes writes to Codex's own config file across launches"
+)]
 fn trust_codex_workspace(codex_home: &Path, cwd: &Path) -> Result<()> {
     let _guard = CODEX_CONFIG_LOCK
         .lock()

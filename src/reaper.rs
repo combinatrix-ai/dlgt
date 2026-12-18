@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the Reaper's control pipe is shared by every provider registration"
+)]
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt as _;
@@ -93,8 +98,12 @@ pub fn run() -> Result<()> {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     let mut process_groups = HashSet::new();
+    let mut log = command_log();
     for line in BufReader::new(std::io::stdin().lock()).lines() {
         let line = line.context("failed to read provider process reaper command")?;
+        if let Some(log) = log.as_mut() {
+            let _ = writeln!(log, "{line}");
+        }
         let (operation, value) = line.split_at_checked(1).context("empty reaper command")?;
         let process_group = value
             .parse::<i32>()
@@ -121,6 +130,20 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where the integration regressions read the commands the Reaper got.
+/// Release builds never log.
+fn command_log() -> Option<std::fs::File> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let path = std::env::var_os("DLGT_TEST_REAPER_LOG")?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
 /// How long exit reporting waits for the provider's output to drain, so the

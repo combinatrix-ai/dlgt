@@ -1,0 +1,122 @@
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::{AgentRuntime, LaunchError, ProviderProjection, record_session_exit};
+use crate::ops::cancel::spawn_claude_cancel_control;
+use crate::ops::canonical_session_id;
+use crate::provider::{LaunchOptions, claude_command};
+use crate::providers::claude::{self, ClaudeProcess};
+use crate::server::{Daemon, test_pause};
+use crate::state::{BindError, GenLease};
+
+impl Daemon {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn spawn_claude_runtime(
+        &self,
+        lease: GenLease,
+        options: &LaunchOptions<'_>,
+        startup_timeout: Duration,
+    ) -> Result<Arc<AgentRuntime>, LaunchError> {
+        let spec = claude_command(options)?;
+        let process_slot: Arc<OnceLock<Weak<ClaudeProcess>>> = Arc::new(OnceLock::new());
+
+        let event_hub = Arc::clone(&self.hub);
+        let event_process = Arc::clone(&process_slot);
+        let on_event = Arc::new(move |event: Value| {
+            let mut event = claude::Event::new(event);
+            let actions = event_hub.with(|state| {
+                state.with_projection(lease, ProviderProjection::as_claude_mut, |state, turns| {
+                    claude::apply_event(state, lease, turns, &mut event)
+                })
+            });
+            let Some(actions) = actions else {
+                return;
+            };
+            let actions = match actions {
+                Ok(actions) => actions,
+                Err(error) => {
+                    eprintln!("dlgt failed to apply Claude event: {error:#}");
+                    return;
+                }
+            };
+            for action in actions {
+                match action {
+                    claude::Action::Interrupt { execution } => {
+                        if let Some(process) = event_process.get().and_then(Weak::upgrade) {
+                            spawn_claude_cancel_control(Arc::clone(&event_hub), process, execution);
+                        }
+                    }
+                    claude::Action::Refuse { request_id, reason } => {
+                        if let Some(process) = event_process.get().and_then(Weak::upgrade) {
+                            let _ = process.refuse(&request_id, reason);
+                        }
+                    }
+                    claude::Action::Rekey(provider_id) => {
+                        test_pause("DLGT_TEST_PAUSE_BEFORE_CLAUDE_REKEY_MS");
+                        let canonical = canonical_session_id("claude", &provider_id);
+                        match event_hub.with(|state| state.bind_session_id(lease, &canonical)) {
+                            Ok(_) => {}
+                            Err(BindError::Conflict(reason)) => {
+                                eprintln!(
+                                    "dlgt rejected conflicting Claude session rotation: {reason}"
+                                );
+                                event_hub.with(|state| {
+                                    state.fail_session(lease, "provider_id_conflict", &reason)
+                                });
+                                // Stop the conflicting process outside all
+                                // locks so two Claude processes can never
+                                // run the same conversation concurrently.
+                                if let Some(process) = event_process.get().and_then(Weak::upgrade) {
+                                    process.force_stop();
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "dlgt failed to rekey a rotated Claude session: {error:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let exit_hub = Arc::clone(&self.hub);
+        let exit_process = Arc::clone(&process_slot);
+        let on_exit = Arc::new(move |code: Option<i32>| {
+            let reason = code.map_or_else(
+                || "Claude process was terminated by a signal".to_owned(),
+                |code| format!("Claude process exited with code {code}"),
+            );
+            let detail = exit_process
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|process| process.final_stderr_tail());
+            record_session_exit(&exit_hub, lease, &reason, detail.as_deref());
+        });
+
+        let process = ClaudeProcess::spawn(&spec, on_event, on_exit, &self.reaper)?;
+        let _ = process_slot.set(Arc::downgrade(&process));
+        // Claude answers `initialize` before any prompt, which proves the
+        // stream-json control channel works and reports the mode it runs in.
+        let ready = match process.control(&json!({"subtype": "initialize"}), startup_timeout) {
+            Ok(ready) => ready,
+            Err(error) => {
+                return Err(LaunchError {
+                    error: error.context(
+                        "launch failed: Claude did not answer the stream-json initialize request",
+                    ),
+                    detail: Some(process.final_stderr_tail()),
+                });
+            }
+        };
+        if let Some(mode) = ready.get("current_permission_mode").and_then(Value::as_str) {
+            self.hub
+                .with(|state| claude::apply_permission_mode(state, lease, Some(mode)));
+        }
+        Ok(Arc::new(AgentRuntime::Claude { process }))
+    }
+}

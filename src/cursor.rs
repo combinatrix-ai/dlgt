@@ -18,17 +18,18 @@
 //! Callers must therefore discard remembered numbers after a restart and
 //! re-enter through a resume acceptance cursor or a cursorless baseline.
 //!
-//! Scope binds to the immutable internal Session UID, never to the public
+//! Scope binds to the immutable internal Session key, never to the public
 //! Session ID, because Claude rotates that ID on rekey.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 
 use anyhow::Result;
 
 use crate::error::fail;
 
 /// Vectors retained per single-Session scope.
-const MAX_SESSION_CURSORS: usize = 64;
+pub(crate) const MAX_SESSION_CURSORS: usize = 64;
 /// Vectors retained across every scope.
 const MAX_TOTAL_CURSORS: usize = 4096;
 
@@ -82,48 +83,63 @@ impl Cursor {
 /// position. Using one scope's number against another is therefore not an
 /// error: it names a genuine position in the scope addressed. The cursor is a
 /// position, not a capability; `request_id` carries idempotency.
-#[derive(Default)]
-pub struct CursorTable {
-    entries: HashMap<(String, u64), Cursor>,
-    next: HashMap<String, u64>,
+pub struct CursorTable<S> {
+    entries: HashMap<(S, u64), Cursor>,
+    next: HashMap<S, u64>,
     /// Issue order per scope, so one busy Session cannot evict another's.
-    order: HashMap<String, VecDeque<u64>>,
+    order: HashMap<S, VecDeque<u64>>,
     /// Issue order across all scopes, for the total bound.
-    issued: VecDeque<(String, u64)>,
+    issued: VecDeque<(S, u64)>,
 }
 
-impl CursorTable {
+impl<S> Default for CursorTable<S> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next: HashMap::new(),
+            order: HashMap::new(),
+            issued: VecDeque::new(),
+        }
+    }
+}
+
+impl<S: Copy + Eq + Hash> CursorTable<S> {
     /// Take the scope's next position. The vector is stored afterwards, so a
     /// response can carry its own number while it is still being measured.
-    pub fn reserve(&mut self, scope: &str) -> u64 {
-        let next = self.next.entry(scope.to_owned()).or_insert(0);
+    pub fn reserve(&mut self, scope: S) -> u64 {
+        let next = self.next.entry(scope).or_insert(0);
         *next += 1;
         *next
     }
 
     /// Bind a reserved position to the watermarks it stands for. The vector
     /// behind a position is never mutated, which is what makes replaying a
-    /// number return an identical window.
-    pub fn store(&mut self, scope: &str, number: u64, cursor: Cursor) {
-        self.entries.insert((scope.to_owned(), number), cursor);
-        self.issued.push_back((scope.to_owned(), number));
+    /// number return an identical window. Returns each scope that lost a
+    /// position to retention, which a caller resolving it can observe.
+    pub fn store(&mut self, scope: S, number: u64, cursor: Cursor) -> Vec<S> {
+        self.entries.insert((scope, number), cursor);
+        self.issued.push_back((scope, number));
         let limit = MAX_SESSION_CURSORS;
-        let order = self.order.entry(scope.to_owned()).or_default();
+        let order = self.order.entry(scope).or_default();
         order.push_back(number);
         let mut retired = Vec::new();
         while order.len() > limit {
             if let Some(expired) = order.pop_front() {
-                retired.push(expired);
+                retired.push((scope, expired));
             }
-        }
-        for expired in retired {
-            self.entries.remove(&(scope.to_owned(), expired));
         }
         while self.issued.len() > MAX_TOTAL_CURSORS {
-            if let Some(expired) = self.issued.pop_front() {
-                self.entries.remove(&expired);
+            retired.extend(self.issued.pop_front());
+        }
+        let mut evicted = Vec::new();
+        for expired in retired {
+            // The total bound also reaches positions that their own scope's
+            // bound, or `forget`, already dropped.
+            if self.entries.remove(&expired).is_some() && !evicted.contains(&expired.0) {
+                evicted.push(expired.0);
             }
         }
+        evicted
     }
 
     /// Resolve a caller-supplied position within one scope.
@@ -137,11 +153,11 @@ impl CursorTable {
     ///
     /// Every failure is structured and non-zero, and the recovery for both is
     /// one cursorless baseline fetch.
-    pub fn resolve(&self, scope: &str, value: &str) -> Result<Cursor> {
+    pub fn resolve(&self, scope: S, value: &str) -> Result<Cursor> {
         let Ok(number) = value.parse::<u64>() else {
             fail!(CursorInvalid, "{value:?} is not a cursor position");
         };
-        let Some(cursor) = self.entries.get(&(scope.to_owned(), number)) else {
+        let Some(cursor) = self.entries.get(&(scope, number)) else {
             fail!(
                 CursorExpired,
                 "this daemon no longer holds position {number}; fetch without --cursor to recover"
@@ -151,16 +167,16 @@ impl CursorTable {
     }
 
     /// Forget everything a Session ever positioned, when it is replaced.
-    pub fn forget(&mut self, scope: &str) {
-        self.entries.retain(|(entry, _), _| entry != scope);
-        self.order.remove(scope);
-        self.next.remove(scope);
+    pub fn forget(&mut self, scope: S) {
+        self.entries.retain(|(entry, _), _| *entry != scope);
+        self.order.remove(&scope);
+        self.next.remove(&scope);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursor, CursorTable, MAX_SESSION_CURSORS, SessionCursor};
+    use super::{Cursor, CursorTable, MAX_SESSION_CURSORS, MAX_TOTAL_CURSORS, SessionCursor};
 
     fn sample(_scope: &str, row: u64) -> Cursor {
         let mut cursor = Cursor::new();
@@ -174,7 +190,7 @@ mod tests {
         cursor
     }
 
-    fn mint(table: &mut CursorTable, scope: &str, row: u64) -> u64 {
+    fn mint(table: &mut CursorTable<&'static str>, scope: &'static str, row: u64) -> u64 {
         let number = table.reserve(scope);
         table.store(scope, number, sample(scope, row));
         number
@@ -287,6 +303,31 @@ mod tests {
             mint(&mut table, "su_abc", u64::try_from(row).unwrap_or(0));
         }
         assert!(table.resolve("su_other", &other.to_string()).is_ok());
+    }
+
+    #[test]
+    fn retention_reports_each_scope_that_lost_a_position() {
+        fn store(table: &mut CursorTable<usize>, scope: usize) -> Vec<usize> {
+            let number = table.reserve(scope);
+            table.store(scope, number, Cursor::new())
+        }
+
+        let mut table = CursorTable::default();
+        for _ in 0..MAX_SESSION_CURSORS {
+            assert_eq!(store(&mut table, 0), Vec::<usize>::new());
+        }
+        assert_eq!(store(&mut table, 0), vec![0], "a scope's own bound");
+
+        // Fill every scope's bound up to the total bound, then go past it: the
+        // oldest position held anywhere goes, in a scope that minted nothing.
+        let mut table = CursorTable::default();
+        let scopes = MAX_TOTAL_CURSORS / MAX_SESSION_CURSORS;
+        for scope in 0..scopes {
+            for _ in 0..MAX_SESSION_CURSORS {
+                assert_eq!(store(&mut table, scope), Vec::<usize>::new());
+            }
+        }
+        assert_eq!(store(&mut table, scopes), vec![0], "the total bound");
     }
 
     #[test]

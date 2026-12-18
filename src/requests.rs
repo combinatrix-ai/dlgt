@@ -1,15 +1,18 @@
 //! Requests: input that only the caller can give. A Session is `blocked`
-//! while it has at least one pending Request.
+//! while the execution it runs has at least one pending Request.
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 
 use crate::error::fail;
+use crate::state::ExecLease;
 use serde_json::{Map, Value, json};
 
 /// Pending Requests published per Session in one response.
 pub const PUBLISHED_REQUEST_LIMIT: usize = 16;
 /// Resolved Requests kept per Session so a repeated answer can be replayed.
-const RESOLVED_RETENTION: usize = 256;
+pub(crate) const RESOLVED_RETENTION: usize = 256;
 /// Leave room for the rest of a `fetch` response when publishing the minimum
 /// answerable Request.
 pub const MINIMUM_REQUEST_LIMIT: usize = 200 * 1024;
@@ -40,19 +43,21 @@ impl RequestKind {
     }
 }
 
-/// What the caller said.
+/// What the caller said. Its text and JSON are shared, not copied, by the
+/// Request that keeps it: an answer can be megabytes, and the Request is
+/// read and cloned inside the Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Allow,
-    Deny { message: Option<String> },
-    Text(String),
+    Deny { message: Option<Arc<str>> },
+    Text(Arc<str>),
     Choice(usize),
-    Json(Value),
+    Json(Arc<Value>),
 }
 
 impl Answer {
     pub fn parse(params: &Value) -> Result<Self> {
-        let text = |name: &str| params.get(name).and_then(Value::as_str).map(str::to_owned);
+        let text = |name: &str| params.get(name).and_then(Value::as_str).map(Arc::from);
         match params.get("decision").and_then(Value::as_str) {
             Some("allow") => Ok(Self::Allow),
             Some("deny") => Ok(Self::Deny {
@@ -80,7 +85,7 @@ impl Answer {
                 .get("json")
                 .filter(|value| value.is_object())
                 .cloned()
-                .map(Self::Json)
+                .map(|value| Self::Json(Arc::new(value)))
                 .ok_or_else(|| {
                     crate::error::coded(
                         crate::error::Code::InvalidArgument,
@@ -124,13 +129,12 @@ pub struct Resolution {
 /// How a Request is answered on its provider's own channel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderRequest {
-    /// Claude `can_use_tool` for an ordinary tool.
-    ClaudeTool {
-        input: Value,
-    },
-    /// Claude `can_use_tool` for `AskUserQuestion`.
+    /// Claude `can_use_tool` for an ordinary tool. The draft's input is the
+    /// tool input, which an allow returns as `updatedInput`.
+    ClaudeTool,
+    /// Claude `can_use_tool` for `AskUserQuestion`. The draft's input is the
+    /// tool input, which the answer returns with its answers added.
     ClaudeQuestion {
-        input: Value,
         questions: Vec<String>,
     },
     CodexCommand,
@@ -175,15 +179,21 @@ pub struct RequestDraft {
 pub struct RequestRecord {
     /// Short per-Session ordinal: `r1`, `r2`, ...
     pub id: String,
-    pub execution_seq: Option<i64>,
+    /// The execution the Request blocks.
+    execution: Option<ExecLease>,
     pub created_at_ms: i64,
-    pub draft: RequestDraft,
+    /// Never changes once opened, and shared by every copy of the record:
+    /// the provider's own input it carries for the reply can be large.
+    pub draft: Arc<RequestDraft>,
     pub resolution: Option<Resolution>,
     pub answer_state: AnswerState,
     pub answer_attempt: Option<Answer>,
     pub answer_attempt_id: Option<u64>,
     attempts: Vec<AnswerAttempt>,
     provider_withdrawn: bool,
+    /// An answer's bytes went to the provider's transport: the answer, not
+    /// a cancel, is what the provider gets for this Request.
+    answer_handed: bool,
     pub answer_receipt: Option<Value>,
 }
 
@@ -201,6 +211,64 @@ struct AnswerAttempt {
     state: AnswerAttemptState,
     waiters: usize,
     resolution: Option<Resolution>,
+    gate: DeliveryGate,
+}
+
+impl AnswerAttempt {
+    /// Settle the attempt: its answer, written or not, is no longer on its
+    /// way.
+    fn settle(&mut self, state: AnswerAttemptState) {
+        self.state = state;
+        self.gate.close();
+    }
+}
+
+/// Whether the answer of one attempt may still go to its provider: open
+/// from the hand-off until the Request stops waiting for that answer. The
+/// provider's writer runs its first non-blocking write under this gate's
+/// lock so `close` and the first byte entering the pipe are mutually
+/// exclusive; the writer never takes the Hub lock, so the lock order is
+/// strictly `Hub -> DeliveryGate`.
+#[derive(Debug, Clone)]
+pub struct DeliveryGate(Arc<Mutex<bool>>);
+
+impl DeliveryGate {
+    pub fn open() -> Self {
+        Self(Arc::new(Mutex::new(true)))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
+    pub fn close(&self) {
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *open = false;
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
+    pub fn is_open(&self) -> bool {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `action` only while the gate stays open, holding the gate lock
+    /// across `action` so `close` cannot complete before a non-blocking
+    /// first write finishes. `action` must not block or acquire the Hub lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "leaf transport lock serializing gate closure against the first non-blocking write"
+    )]
+    pub fn try_while_open<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*open {
+            return None;
+        }
+        Some(action())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,13 +307,39 @@ impl RequestRecord {
         )
     }
 
+    /// The caller can still answer it: it is pending, and its provider has
+    /// not withdrawn it while an answer was on its way.
+    pub const fn answerable(&self) -> bool {
+        self.pending() && !self.provider_withdrawn
+    }
+
+    /// An answer to it was handed to the provider's transport.
+    pub const fn answer_handed(&self) -> bool {
+        self.answer_handed
+    }
+
+    /// The execution the Request blocks.
+    pub const fn execution(&self) -> Option<ExecLease> {
+        self.execution
+    }
+
+    pub fn execution_seq(&self) -> Option<i64> {
+        self.execution.map(ExecLease::seq)
+    }
+
     pub fn public(&self) -> Value {
+        self.public_as(self.execution_seq())
+    }
+
+    /// The public form of the Request, as the execution `execution_seq`
+    /// would publish it.
+    fn public_as(&self, execution_seq: Option<i64>) -> Value {
         let draft = &self.draft;
         let mut value = Map::new();
         value.insert("id".to_owned(), json!(self.id));
         value.insert("kind".to_owned(), json!(draft.kind.as_str()));
         value.insert("answer_state".to_owned(), json!(self.answer_state.as_str()));
-        if let Some(execution_seq) = self.execution_seq {
+        if let Some(execution_seq) = execution_seq {
             value.insert("execution_seq".to_owned(), json!(execution_seq));
         }
         match draft.kind {
@@ -329,20 +423,20 @@ impl RequestRecord {
             Answer::Text(_) | Answer::Choice(_) | Answer::Json(_) => Outcome::Answered,
         };
         let payload = match &draft.provider {
-            ProviderRequest::ClaudeTool { input } => match answer {
+            ProviderRequest::ClaudeTool => match answer {
                 Answer::Deny { message } => json!({
                     "behavior": "deny",
                     "message": message.as_deref().unwrap_or("Denied by the caller."),
                 }),
-                _ => json!({"behavior": "allow", "updatedInput": input}),
+                _ => json!({"behavior": "allow", "updatedInput": draft.input}),
             },
-            ProviderRequest::ClaudeQuestion { input, questions } => {
+            ProviderRequest::ClaudeQuestion { questions } => {
                 let reply = self.answer_text(answer)?;
                 let answers = questions
                     .iter()
                     .map(|question| (question.clone(), json!(reply)))
                     .collect::<Map<_, _>>();
-                let mut updated = input.clone();
+                let mut updated = draft.input.clone();
                 if let Some(object) = updated.as_object_mut() {
                     object.insert("answers".to_owned(), Value::Object(answers));
                 }
@@ -368,7 +462,7 @@ impl RequestRecord {
                     return Ok((outcome, json!({"action": "accept"})));
                 }
                 let content = match answer {
-                    Answer::Json(value) => form_object(Some(value))?,
+                    Answer::Json(value) => form_object(Some(value.as_ref()))?,
                     Answer::Text(text) => form_object(serde_json::from_str(text).ok().as_ref())?,
                     _ => form_object(None)?,
                 };
@@ -386,7 +480,7 @@ impl RequestRecord {
             }
             ProviderRequest::AcpElicitation { schema } => {
                 let content = match answer {
-                    Answer::Json(value) => form_object(Some(value))?,
+                    Answer::Json(value) => form_object(Some(value.as_ref()))?,
                     _ => form_object(None)?,
                 };
                 validate_form_answer(schema, &content)?;
@@ -398,7 +492,7 @@ impl RequestRecord {
 
     fn answer_text(&self, answer: &Answer) -> Result<String> {
         match answer {
-            Answer::Text(text) => Ok(text.clone()),
+            Answer::Text(text) => Ok(text.to_string()),
             Answer::Choice(choice) => {
                 self.draft.choices.get(choice - 1).cloned().ok_or_else(|| {
                     crate::error::coded(
@@ -487,18 +581,19 @@ impl RequestDraft {
     pub fn fits_minimum_request_budget(&self) -> bool {
         let record = RequestRecord {
             id: "r999999999999".to_owned(),
-            execution_seq: Some(i64::MAX),
+            execution: None,
             created_at_ms: i64::MAX,
-            draft: self.clone(),
+            draft: Arc::new(self.clone()),
             resolution: None,
             answer_state: AnswerState::Pending,
             answer_attempt: None,
             answer_attempt_id: None,
             attempts: Vec::new(),
             provider_withdrawn: false,
+            answer_handed: false,
             answer_receipt: None,
         };
-        serde_json::to_vec(&record.public()).is_ok_and(|encoded| {
+        serde_json::to_vec(&record.public_as(Some(i64::MAX))).is_ok_and(|encoded| {
             encoded.len() <= MINIMUM_REQUEST_LIMIT && encoded.len() <= REQUEST_HARD_LIMIT
         })
     }
@@ -529,6 +624,15 @@ fn resolved_retention() -> usize {
     RESOLVED_RETENTION
 }
 
+/// A Request a cancel closed or withdrew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedRequest {
+    pub id: String,
+    /// The execution it blocked.
+    pub execution: Option<ExecLease>,
+    pub provider_key: String,
+}
+
 #[derive(Debug, Default)]
 pub struct RequestTable {
     records: Vec<RequestRecord>,
@@ -537,44 +641,68 @@ pub struct RequestTable {
 }
 
 impl RequestTable {
-    pub fn open(
+    /// Store a newly opened Request without cloning it and return its ID.
+    pub fn open_id(
         &mut self,
         draft: RequestDraft,
-        execution_seq: Option<i64>,
+        execution: Option<ExecLease>,
         now_ms: i64,
-    ) -> RequestRecord {
+    ) -> String {
         self.issued += 1;
-        let record = RequestRecord {
-            id: format!("r{}", self.issued),
-            execution_seq,
+        let id = format!("r{}", self.issued);
+        self.records.push(RequestRecord {
+            id: id.clone(),
+            execution,
             created_at_ms: now_ms,
-            draft,
+            draft: Arc::new(draft),
             resolution: None,
             answer_state: AnswerState::Pending,
             answer_attempt: None,
             answer_attempt_id: None,
             attempts: Vec::new(),
             provider_withdrawn: false,
+            answer_handed: false,
             answer_receipt: None,
-        };
-        self.records.push(record.clone());
-        record
+        });
+        id
+    }
+
+    #[cfg(test)]
+    pub fn open(
+        &mut self,
+        draft: RequestDraft,
+        execution: Option<ExecLease>,
+        now_ms: i64,
+    ) -> RequestRecord {
+        let id = self.open_id(draft, execution, now_ms);
+        self.get(&id).cloned().unwrap_or_else(|| unreachable!())
     }
 
     pub fn get(&self, id: &str) -> Option<&RequestRecord> {
         self.records.iter().find(|record| record.id == id)
     }
 
-    pub fn pending(&self) -> Vec<RequestRecord> {
-        self.records
-            .iter()
-            .filter(|record| record.pending())
-            .cloned()
-            .collect()
+    /// The Requests the caller can still answer, oldest first.
+    pub fn answerable(&self) -> impl Iterator<Item = &RequestRecord> {
+        self.records.iter().filter(|record| record.answerable())
     }
 
-    pub fn has_pending(&self) -> bool {
-        self.records.iter().any(RequestRecord::pending)
+    /// Whether a Request that blocks `execution` can still be answered.
+    pub fn blocks(&self, execution: ExecLease) -> bool {
+        self.answerable()
+            .any(|record| record.execution == Some(execution))
+    }
+
+    /// Record that the bytes of answer attempt `attempt_id` went to the
+    /// provider's transport.
+    pub fn hand_answer(&mut self, id: &str, attempt_id: u64) {
+        if let Some(record) = self.records.iter_mut().find(|record| {
+            record.id == id
+                && record.answer_state == AnswerState::Sending
+                && record.answer_attempt_id == Some(attempt_id)
+        }) {
+            record.answer_handed = true;
+        }
     }
 
     pub fn deliver_with_receipt(
@@ -600,7 +728,7 @@ impl RequestTable {
             .iter_mut()
             .find(|attempt| attempt.id == attempt_id)
         {
-            attempt.state = AnswerAttemptState::Delivered;
+            attempt.settle(AnswerAttemptState::Delivered);
             attempt.resolution = Some(resolution);
         }
         self.trim();
@@ -621,6 +749,7 @@ impl RequestTable {
                     state: AnswerAttemptState::Sending,
                     waiters: 0,
                     resolution: None,
+                    gate: DeliveryGate::open(),
                 });
                 AnswerClaim::Started(attempt_id)
             }
@@ -654,8 +783,10 @@ impl RequestTable {
             return false;
         };
         if let Some(attempt) = record.attempts.iter_mut().find(|a| a.id == attempt_id) {
-            attempt.state = AnswerAttemptState::Retryable;
+            attempt.settle(AnswerAttemptState::Retryable);
         }
+        // No byte of the answer reached the provider.
+        record.answer_handed = false;
         if record.provider_withdrawn {
             record.resolution = Some(Resolution {
                 outcome: Outcome::Canceled,
@@ -666,6 +797,7 @@ impl RequestTable {
         } else {
             record.answer_state = AnswerState::Pending;
         }
+        self.trim();
         true
     }
 
@@ -680,8 +812,9 @@ impl RequestTable {
         };
         record.answer_state = AnswerState::Failed;
         if let Some(attempt) = record.attempts.iter_mut().find(|a| a.id == attempt_id) {
-            attempt.state = AnswerAttemptState::Failed;
+            attempt.settle(AnswerAttemptState::Failed);
         }
+        self.trim();
         true
     }
 
@@ -705,8 +838,9 @@ impl RequestTable {
             .iter_mut()
             .find(|attempt| attempt.id == attempt_id)
         {
-            attempt.state = AnswerAttemptState::Failed;
+            attempt.settle(AnswerAttemptState::Failed);
         }
+        self.trim();
         true
     }
 
@@ -723,7 +857,33 @@ impl RequestTable {
         Some((attempt.state, attempt.resolution.clone()))
     }
 
-    pub fn release_answer_waiter(&mut self, id: &str, attempt_id: u64) {
+    /// The gate of answer attempt `attempt_id` of `id`, while that attempt
+    /// is delivering.
+    pub fn answer_gate(&self, id: &str, attempt_id: u64) -> Option<DeliveryGate> {
+        self.get(id)?
+            .attempts
+            .iter()
+            .find(|attempt| {
+                attempt.id == attempt_id && attempt.state == AnswerAttemptState::Sending
+            })
+            .map(|attempt| attempt.gate.clone())
+    }
+
+    /// Withhold the answer on its way to each Request `selects` picks: a
+    /// writer that has not reached it yet drops it unwritten.
+    pub fn withhold_answers(&self, selects: impl Fn(&RequestRecord) -> bool) {
+        for record in self.records.iter().filter(|record| selects(record)) {
+            for attempt in &record.attempts {
+                if attempt.state == AnswerAttemptState::Sending {
+                    attempt.gate.close();
+                }
+            }
+        }
+    }
+
+    /// Returns whether retention dropped a Request that only its waiters
+    /// had been keeping.
+    pub fn release_answer_waiter(&mut self, id: &str, attempt_id: u64) -> bool {
         if let Some(record) = self.records.iter_mut().find(|record| record.id == id)
             && let Some(attempt) = record
                 .attempts
@@ -732,22 +892,27 @@ impl RequestTable {
         {
             attempt.waiters = attempt.waiters.saturating_sub(1);
         }
-        self.trim();
+        self.trim()
     }
 
-    /// Close pending Requests as canceled: every one, or only the one the
-    /// provider named.
-    pub fn cancel(&mut self, provider_key: Option<&str>) -> Vec<RequestRecord> {
+    /// Close as canceled each answerable Request `selects` picks. One whose
+    /// answer is on its way is only marked withdrawn: that answer's outcome
+    /// settles it, and it is no longer answerable meanwhile. Returns what it
+    /// closed or withdrew.
+    pub fn cancel(&mut self, selects: impl Fn(&RequestRecord) -> bool) -> Vec<ClosedRequest> {
         let mut closed = Vec::new();
         for record in &mut self.records {
-            if !record.pending() || provider_key.is_some_and(|key| record.draft.provider_key != key)
-            {
+            if !record.answerable() || !selects(record) {
                 continue;
             }
+            closed.push(ClosedRequest {
+                id: record.id.clone(),
+                execution: record.execution,
+                provider_key: record.draft.provider_key.clone(),
+            });
             if record.answer_state == AnswerState::Sending {
                 record.provider_withdrawn = true;
             } else {
-                closed.push(record.clone());
                 record.resolution = Some(Resolution {
                     outcome: Outcome::Canceled,
                     answer: None,
@@ -760,13 +925,18 @@ impl RequestTable {
         closed
     }
 
-    fn trim(&mut self) {
+    /// Drop the oldest resolved Requests beyond retention. Returns whether
+    /// it dropped any. It runs wherever a Request resolves or loses its last
+    /// waiter, so a drop always lands in a change the caller reports; one
+    /// left for a later call could land in a cancel that closes nothing.
+    fn trim(&mut self) -> bool {
         let resolved = self
             .records
             .iter()
             .filter(|record| !record.pending())
             .count();
         let mut excess = resolved.saturating_sub(resolved_retention());
+        let before = self.records.len();
         self.records.retain(|record| {
             // A duplicate still waiting on an attempt reads its outcome here.
             let awaited = record.attempts.iter().any(|attempt| attempt.waiters > 0);
@@ -776,6 +946,7 @@ impl RequestTable {
             }
             true
         });
+        self.records.len() < before
     }
 }
 
@@ -828,6 +999,7 @@ mod tests {
         Answer, AnswerAttemptState, AnswerClaim, AnswerState, Outcome, ProviderRequest,
         RequestDraft, RequestKind, RequestRecord, RequestTable, Resolution,
     };
+    use crate::server::tests::running_execution;
 
     fn approval(provider: ProviderRequest) -> RequestDraft {
         RequestDraft {
@@ -862,12 +1034,13 @@ mod tests {
     #[test]
     fn requests_get_short_ordinals_and_publish_their_kind() {
         let mut table = RequestTable::default();
-        let first = table.open(approval(ProviderRequest::CodexCommand), Some(7), 1);
+        let execution = running_execution();
+        let first = table.open(approval(ProviderRequest::CodexCommand), Some(execution), 1);
         let second = table.open(
             question(ProviderRequest::CodexUserInput {
                 question_ids: vec!["q".to_owned()],
             }),
-            Some(7),
+            Some(execution),
             2,
         );
         assert_eq!((first.id.as_str(), second.id.as_str()), ("r1", "r2"));
@@ -875,7 +1048,7 @@ mod tests {
         assert_eq!(public["kind"], "approval");
         assert_eq!(public["tool"], "Bash");
         assert_eq!(public["input"]["command"], "git push --force origin main");
-        assert_eq!(public["execution_seq"], 7);
+        assert_eq!(public["execution_seq"], 1);
         let public = second.public();
         assert_eq!(public["summary"], "Which color?");
         assert_eq!(public["tool"], "AskUserQuestion");
@@ -895,7 +1068,7 @@ mod tests {
             form: true,
         });
         draft.text = Some(String::new());
-        let record = RequestTable::default().open(draft, Some(1), 1);
+        let record = RequestTable::default().open(draft, None, 1);
         assert_eq!(record.public()["summary"], "AskUserQuestion");
         assert_eq!(record.public()["text"], "");
     }
@@ -911,7 +1084,7 @@ mod tests {
             None,
             1,
         );
-        assert!(approval.reply(&Answer::Text("x".to_owned())).is_err());
+        assert!(approval.reply(&Answer::Text("x".into())).is_err());
         assert!(question.reply(&Answer::Allow).is_err());
         assert!(question.reply(&Answer::Choice(3)).is_err());
     }
@@ -921,9 +1094,10 @@ mod tests {
         let mut table = RequestTable::default();
         let input = json!({"command": "touch a"});
         let record = table.open(
-            approval(ProviderRequest::ClaudeTool {
+            RequestDraft {
                 input: input.clone(),
-            }),
+                ..approval(ProviderRequest::ClaudeTool)
+            },
             None,
             1,
         );
@@ -934,17 +1108,19 @@ mod tests {
         assert_eq!(allow, json!({"behavior": "allow", "updatedInput": input}));
         let (_, deny) = record
             .reply(&Answer::Deny {
-                message: Some("no".to_owned()),
+                message: Some("no".into()),
             })
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(deny, json!({"behavior": "deny", "message": "no"}));
 
         let asked = json!({"questions": [{"question": "Which color?"}]});
         let record = table.open(
-            question(ProviderRequest::ClaudeQuestion {
+            RequestDraft {
                 input: asked,
-                questions: vec!["Which color?".to_owned()],
-            }),
+                ..question(ProviderRequest::ClaudeQuestion {
+                    questions: vec!["Which color?".to_owned()],
+                })
+            },
             None,
             1,
         );
@@ -996,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             asked
-                .reply(&Answer::Text("green".to_owned()))
+                .reply(&Answer::Text("green".into()))
                 .unwrap_or_else(|e| panic!("{e}"))
                 .1,
             json!({"answers": {"color": {"answers": ["green"]}}})
@@ -1036,7 +1212,7 @@ mod tests {
             form: true,
         });
         draft.choices.clear();
-        let record = RequestTable::default().open(draft, Some(4), 1);
+        let record = RequestTable::default().open(draft, None, 1);
 
         assert_eq!(record.public()["schema"], schema);
 
@@ -1046,18 +1222,18 @@ mod tests {
         answer.insert(long_name.clone(), json!("v"));
         assert!(
             record
-                .reply(&Answer::Json(Value::Object(answer.clone())))
+                .reply(&Answer::Json(Value::Object(answer.clone()).into()))
                 .is_err()
         );
         answer.insert("plan".to_owned(), Value::Null);
         let (_, reply) = record
-            .reply(&Answer::Json(Value::Object(answer.clone())))
+            .reply(&Answer::Json(Value::Object(answer.clone()).into()))
             .unwrap_or_else(|error| panic!("a present null value was rejected: {error}"));
         assert_eq!(reply["content"]["plan"], Value::Null);
         answer.insert("field_0".to_owned(), json!(true));
         answer.insert("plan".to_owned(), json!("opaque-b93"));
         let (outcome, reply) = record
-            .reply(&Answer::Json(Value::Object(answer.clone())))
+            .reply(&Answer::Json(Value::Object(answer.clone()).into()))
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(outcome, Outcome::Answered);
         assert_eq!(
@@ -1068,12 +1244,16 @@ mod tests {
         answer.remove("field_16");
         assert!(
             record
-                .reply(&Answer::Json(Value::Object(answer.clone())))
+                .reply(&Answer::Json(Value::Object(answer.clone()).into()))
                 .is_err()
         );
         answer.insert("field_16".to_owned(), json!("v"));
         answer.insert("not_in_form".to_owned(), json!("v"));
-        assert!(record.reply(&Answer::Json(Value::Object(answer))).is_err());
+        assert!(
+            record
+                .reply(&Answer::Json(Value::Object(answer).into()))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1081,7 +1261,7 @@ mod tests {
         let mut table = RequestTable::default();
         let mut awaited = Vec::new();
         for index in 0..300 {
-            let record = table.open(approval(ProviderRequest::CodexCommand), Some(1), 1);
+            let record = table.open(approval(ProviderRequest::CodexCommand), None, 1);
             let Some(AnswerClaim::Started(attempt)) =
                 table.begin_answer(&record.id, &Answer::Allow)
             else {
@@ -1129,7 +1309,7 @@ mod tests {
         draft.summary = "S".repeat(300_000);
         draft.reason = Some("R".repeat(300_000));
         draft.input = json!({"command": "C".repeat(300_000)});
-        let record = RequestTable::default().open(draft, Some(1), 1);
+        let record = RequestTable::default().open(draft, Some(running_execution()), 1);
         let public = record.public();
         let encoded = serde_json::to_vec(&public).unwrap_or_default();
 
@@ -1176,7 +1356,13 @@ mod tests {
             panic!("answer attempt did not start");
         };
 
-        assert!(table.cancel(None).is_empty());
+        assert_eq!(table.cancel(|_| true).len(), 1);
+        assert!(
+            table
+                .get("r1")
+                .is_some_and(|record| record.pending() && !record.answerable()),
+            "the answer on its way settles r1"
+        );
         assert!(table.fail_withdrawn_answer("r1", attempt_id, &answer));
         assert_eq!(
             table.get("r1").map(|record| record.answer_state),
@@ -1198,7 +1384,12 @@ mod tests {
             panic!("answer attempt did not start");
         };
 
-        assert!(table.cancel(Some("p1")).is_empty());
+        assert_eq!(
+            table
+                .cancel(|record| record.draft.provider_key == "p1")
+                .len(),
+            1
+        );
         assert!(
             table
                 .deliver_with_receipt(
@@ -1225,7 +1416,7 @@ mod tests {
         assert_eq!(
             Answer::parse(&json!({"decision": "json", "json": {"x": 1}}))
                 .unwrap_or_else(|error| panic!("{error}")),
-            Answer::Json(json!({"x": 1}))
+            Answer::Json(json!({"x": 1}).into())
         );
         assert!(Answer::parse(&json!({"decision": "json", "json": []})).is_err());
     }
@@ -1233,7 +1424,7 @@ mod tests {
     #[test]
     fn an_answer_is_replayable_only_after_provider_delivery() {
         let answer = Answer::Deny {
-            message: Some("reason".to_owned()),
+            message: Some("reason".into()),
         };
         let mut table = RequestTable::default();
         table.open(approval(ProviderRequest::CodexCommand), None, 1);
@@ -1312,9 +1503,14 @@ mod tests {
         let mut other = approval(ProviderRequest::CodexCommand);
         other.provider_key = "p9".to_owned();
         table.open(other, None, 1);
-        assert!(table.cancel(Some("p1")).is_empty(), "already resolved");
-        assert_eq!(table.cancel(None).len(), 1);
-        assert!(!table.has_pending());
+        assert!(
+            table
+                .cancel(|record| record.draft.provider_key == "p1")
+                .is_empty(),
+            "already resolved"
+        );
+        assert_eq!(table.cancel(|_| true).len(), 1);
+        assert!(table.answerable().next().is_none());
         assert_eq!(
             table
                 .get("r2")
