@@ -1039,6 +1039,34 @@ mod tests {
     }
 
     #[test]
+    fn agy_home_scopes_launch_and_login_without_changing_the_stored_command() {
+        let spec = agy_spec();
+        let path = "/tmp/work profile";
+        let mut env = std::collections::HashMap::new();
+        let launch = crate::ops::acp_launch_spec("agy", &spec, Some(path), &mut env);
+        assert_eq!(launch.command, ["agy", "acp", "--gemini-dir", path]);
+        assert_eq!(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
+        assert_eq!(
+            crate::ops::login_hint("agy", &spec, Some(path)).as_deref(),
+            Some(
+                "GEMINI_HOME='/tmp/work profile' AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy acp --gemini-dir '/tmp/work profile' --login"
+            )
+        );
+        let mut env = std::collections::HashMap::new();
+        let reset = crate::ops::acp_launch_spec("agy", &spec, None, &mut env);
+        assert_eq!(reset.command, ["agy", "acp"]);
+        assert!(env.is_empty());
+        let mut store = ready_store("agy");
+        let lease = store.lease(store.key(AGY_SESSION));
+        store.set_harness_spec(lease, Some(spec));
+        store.set_home(lease, Some(path.to_owned()));
+        let session = store
+            .get_session(AGY_SESSION)
+            .unwrap_or_else(|| panic!("session missing"));
+        assert_eq!(resume_command(&session), None);
+    }
+
+    #[test]
     fn acp_approvals_are_limited_to_the_modes_the_harness_maps() {
         let code = |result: anyhow::Result<()>| {
             result.err().and_then(|error| crate::error::code_of(&error))

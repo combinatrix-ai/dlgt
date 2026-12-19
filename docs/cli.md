@@ -1214,7 +1214,28 @@ built in:
 
 `agy` is Google's Antigravity CLI. It is also built in with an approvals
 mapping (`auto = "auto"`, `ask = "default"`) and the resume command
-`agy --conversation {id}`.
+`agy --conversation {id}` for the default home.
+
+```toml
+[profiles.agy-work]
+harness = "agy"
+home = "~/.gemini-work"
+```
+
+For a directory home, built-in `agy acp` receives `--gemini-dir <dir>`,
+`GEMINI_HOME=<dir>` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`. This requests
+file-based tokens instead of a shared OS keychain entry. Keep the directory
+private and outside synced folders. Sign in once using the same settings:
+
+```sh
+GEMINI_HOME="$HOME/.gemini-work" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy acp --gemini-dir "$HOME/.gemini-work" --login
+dlgt models --profile agy-work
+```
+
+Use `dlgt send <SESSION_ID> --resume --profile agy-work` with a request ID
+and prompt to resume. The standalone CLI lacks `--gemini-dir`, so
+`resume_command` is null for this home. A replacement ACP command must
+handle its own `home_env`. Selecting `default` adds no flags or token overrides.
 
 `opencode` requires OpenCode 2. When `initialize` reports `agentInfo.version`
 with a major version below 2, launch fails with `LAUNCH_FAILED` and a hint to
@@ -1629,7 +1650,7 @@ harnesses.
 
 - `home` / `--home <DIR|default>` selects the provider's account home directory
   without changing `HOME`: `CODEX_HOME` for Codex, `CLAUDE_CONFIG_DIR` for
-  Claude, or `home_env` for an ACP Harness that defines one. A leading `~` or
+  Claude, `GEMINI_HOME` and `--gemini-dir` for built-in agy, or `home_env` for an ACP Harness that defines one. A leading `~` or
   `~/` expands against the invoking client's `HOME` (even with `clean_env`),
   and relative paths resolve against the client's working directory without
   resolving symlinks. `home = "default"` explicitly removes that variable so

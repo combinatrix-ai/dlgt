@@ -229,6 +229,7 @@ fn builtin_harness(name: &str) -> Option<HarnessSpec> {
         ..HarnessSpec::default()
     };
     if name == "agy" {
+        spec.home_env = Some("GEMINI_HOME".to_owned());
         spec.approvals = BTreeMap::from([
             (ApprovalsMode::Auto, "auto".to_owned()),
             (ApprovalsMode::Ask, "default".to_owned()),
@@ -1299,6 +1300,7 @@ command = ["/opt/agy", "acp"]
             serde_json::json!({
                 "command": ["agy", "acp"],
                 "login": "agy acp --login",
+                "home_env": "GEMINI_HOME",
                 "approvals": {"auto": "auto", "ask": "default"},
                 "resume": ["agy", "--conversation", "{id}"],
             })
@@ -1581,6 +1583,31 @@ unset_env = ["FROM_DEFAULTS"]
             &client,
         )?;
         assert!(!launch.environment.contains_key("ANTHROPIC_API_KEY"));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_profile_expands_home_and_default_clears_it() -> anyhow::Result<()> {
+        let config = super::parse(
+            r#"
+[profiles.work]
+harness = "agy"
+home = "~/.gemini work"
+"#,
+        )?;
+        let client = client_environment(&[("HOME", "/Users/tester"), ("GEMINI_HOME", "/other")]);
+        let profile = Some(config.profile("work")?);
+        let launch = config.resolve("agy", profile, &PartialLaunch::default(), &client)?;
+        assert_eq!(
+            launch.environment["GEMINI_HOME"],
+            "/Users/tester/.gemini work"
+        );
+        let reset = PartialLaunch {
+            home: Some(super::HomeSetting::Default),
+            ..Default::default()
+        };
+        let launch = config.resolve("agy", profile, &reset, &client)?;
+        assert!(!launch.environment.contains_key("GEMINI_HOME"));
         Ok(())
     }
 
