@@ -205,6 +205,11 @@ binary's build target, atomically replaces the current executable, and
 refreshes the embedded Codex and Claude Skills. Existing older-version daemons
 and their live Sessions continue on their versioned sockets.
 
+For promoted releases, the archive attestation identifies the candidate tag
+(`refs/tags/rc.vX.Y.Z`). The checksum manifest is signed on the final tag
+(`refs/tags/vX.Y.Z`) at the same commit. Use the corresponding ref when
+verifying either file with `--source-ref`.
+
 ## Approvals
 
 One option decides who approves what a worker does. It is set at `new`, stored
