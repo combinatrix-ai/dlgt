@@ -163,8 +163,8 @@ for target in \
   }
 done
 
-grep -F 'dlgt-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz' "$workflow" >/dev/null
-grep -F 'dlgt-${tag}-checksums.txt' "$workflow" >/dev/null
+grep -F 'dlgt-${RELEASE_TAG}-${{ matrix.target }}.tar.gz' "$workflow" >/dev/null
+grep -F 'subject-path: dist-release/dlgt-${{ github.ref_name }}-checksums.txt' "$workflow" >/dev/null
 grep -F "sed -E 's/.*#([^@]+@)?//'" "$workflow" >/dev/null
 grep -F 'cargo build --release --locked --target "${{ matrix.target }}" --bin dlgt' "$workflow" >/dev/null
 
