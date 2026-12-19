@@ -237,7 +237,7 @@ A public Session contains:
   "approvals": {"requested": "auto", "effective": "auto"},
   "auth": "subscription",
   "auth_env": [],
-  "marker": "dlgt:8bc7859c4c82",
+  "claude_desktop_search_marker": "dlgt:8bc7859c4c82",
   "created_at_ms": 1784024104395,
   "updated_at_ms": 1784024252019,
   "busy_for_ms": 183000,
@@ -263,9 +263,8 @@ execution row IDs are excluded.
 - `auth` is `subscription` or `api_key`, present only for Claude and only after
   the first turn of a process. See
   [CLI](cli.md#profiles-and-launch-environment).
-- `marker` is present only for Claude. It is part of the name dlgt gives the
-  provider conversation, so the conversation can be found in Claude's own
-  session list.
+- `claude_desktop_search_marker` is present only for Claude. Search for this
+  part of the conversation title in Claude Desktop to find the Session.
 - `busy_for_ms` and `quiet_for_ms` are present only when `state` is exactly
   `busy`. `busy_for_ms` is elapsed time since the current execution was
   reserved. `quiet_for_ms` is elapsed time since the provider last emitted any
@@ -610,8 +609,11 @@ and `server.stop` are unavailable even if a caller names them directly.
 
 Provider turn IDs, provider request IDs, internal Session UIDs, and internal
 execution row IDs never appear in public responses or normalized events; a
-cursor is a bare position number and carries no identity data. Launch
-environment values travel in RPC memory but are not serialized into Session
+cursor is a bare position number and carries no identity data.
+
+The daemon sets `DLGT=1` after applying the supplied environment on every
+Session process launch. Launch environment values travel in RPC memory
+but are not serialized into Session
 metadata, errors, Profiles, or events. Results, messages, and Request inputs
 remain untrusted and potentially sensitive because a provider can echo its
 environment.

@@ -1144,8 +1144,9 @@ dlgt restart <SESSION_ID> [environment options]
   the same `code`, `message`, `hint`, and `action` that the launch error
   returned. `show` also carries `resume_command`, the provider's own command
   for opening the conversation in its interactive UI.
-- A Claude Session also has a stable `marker` such as `dlgt:8bc7859c4c82` in
-  its snapshot and provider conversation name. Codex Sessions have no marker.
+- A Claude Session also has a `claude_desktop_search_marker` in its snapshot.
+  Search for its value (for example, `dlgt:8bc7859c4c82`) in Claude Desktop
+  to find the conversation by title.
 - `stop` requests graceful Session termination.
 - `stop --force` terminates the provider process group.
 
@@ -1652,6 +1653,8 @@ scalar Profile and default values.
 - `--pass-env KEY` copies one client value with `--clean-env`.
 - `--env KEY=VALUE` sets or overrides a value.
 - `--unset-env KEY` removes a value.
+- dlgt sets `DLGT=1` for every Session process after all environment options,
+  including on restart and resume. Descendants may inherit this flag.
 - `pass_env` has the same effect as repeated `--pass-env` and only applies
   with `clean_env`.
 - Environment options apply when creating or restarting a Session. Values are

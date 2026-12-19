@@ -254,6 +254,7 @@ while IFS= read -r line; do
           finish flooded
           ;;
         long*) finish "$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "x" }')" ;;
+        report-dlgt) finish "DLGT=${DLGT:-missing}" ;;
         *) finish "fake:$content" ;;
       esac
       ;;

@@ -20,7 +20,7 @@ static CLAUDE_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 const CODEX_UPDATE_SUPPRESSION: &str = "check_for_update_on_startup=false";
 const CLAUDE_AUTOUPDATER_ENV: &str = "DISABLE_AUTOUPDATER";
-const CLAUDE_SESSION_MARKER_HEX_LEN: usize = 12;
+const CLAUDE_DESKTOP_SEARCH_MARKER_HEX_LEN: usize = 12;
 
 /// Host-session variables exported by a parent Claude Code process (or Electron
 /// desktop wrapper). Inheriting them causes a spawned `claude -p` child to bind
@@ -52,12 +52,12 @@ fn hex_provider_id(provider_id: &str) -> String {
 }
 
 /// Return the short, stable marker shown in a Claude provider title.
-pub fn claude_session_marker(provider_id: &str) -> String {
+pub fn claude_desktop_search_marker(provider_id: &str) -> String {
     let mut suffix = Uuid::parse_str(provider_id).map_or_else(
         |_| hex_provider_id(provider_id),
         |id| id.simple().to_string(),
     );
-    suffix.truncate(CLAUDE_SESSION_MARKER_HEX_LEN);
+    suffix.truncate(CLAUDE_DESKTOP_SEARCH_MARKER_HEX_LEN);
     format!("dlgt:{suffix}")
 }
 
@@ -158,7 +158,7 @@ fn claude_provider_display_name(options: &LaunchOptions<'_>) -> String {
     format!(
         "{} [{}]",
         provider_display_name(options.title),
-        claude_session_marker(provider_id)
+        claude_desktop_search_marker(provider_id)
     )
 }
 
@@ -784,7 +784,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Agent, LaunchOptions, claude_command, claude_harness_args, claude_session_marker,
+        Agent, LaunchOptions, claude_command, claude_desktop_search_marker, claude_harness_args,
         codex_harness_args, codex_session_args, codex_thread_params, trust_claude_workspace,
         trust_codex_workspace,
     };
@@ -825,9 +825,12 @@ mod tests {
 
     #[test]
     fn claude_marker_is_stable_and_short() {
-        let marker = claude_session_marker("9b634cb7-2e3e-437b-96cb-8199ce17afa6");
+        let marker = claude_desktop_search_marker("9b634cb7-2e3e-437b-96cb-8199ce17afa6");
         assert_eq!(marker, "dlgt:9b634cb72e3e");
-        assert_eq!(claude_session_marker("thread-1"), "dlgt:746872656164");
+        assert_eq!(
+            claude_desktop_search_marker("thread-1"),
+            "dlgt:746872656164"
+        );
     }
 
     #[test]

@@ -159,6 +159,19 @@ esac
 refute "$config_stdout$config_stderr" 'DUMMY_SECRET_CONFIG_VALUE'
 rm -f "$DLGT_CONFIG"
 
+worker_json=$("$binary" new --harness claude --title worker --cwd "$repo_root" \
+  --clean-env --pass-env HOME --request-id worker-1 -- report-dlgt)
+worker_id=$(printf '%s\n' "$worker_json" | field id)
+expect "$("$binary" fetch "$worker_id" --wait 5s)" '"final_text":"DLGT=1"'
+"$binary" stop "$worker_id" >/dev/null
+"$binary" restart "$worker_id" --unset-env DLGT >/dev/null
+"$binary" send "$worker_id" --request-id worker-restart -- report-dlgt >/dev/null
+expect "$("$binary" fetch "$worker_id" --wait 5s)" '"final_text":"DLGT=1"'
+"$binary" stop "$worker_id" >/dev/null
+"$binary" send "$worker_id" --resume --env DLGT=0 --request-id worker-2 -- report-dlgt >/dev/null
+expect "$("$binary" fetch "$worker_id" --wait 5s)" '"final_text":"DLGT=1"'
+"$binary" stop "$worker_id" >/dev/null
+
 # dlgt never refuses a Claude launch over an inherited API key. It names the
 # credential variable on the receipt and in a notice, never its value, and
 # `auth` still reports what Claude itself said.
@@ -314,7 +327,7 @@ expect "$initial_json" '"reason":"result"'
 expect "$initial_json" '"final_text":"fake:smoke-initial"'
 expect "$initial_json" '"denied_requests":0'
 show_json=$("$binary" show "$session_id")
-expect "$show_json" '"marker":"dlgt:[0-9a-f]\{12\}"'
+expect "$show_json" '"claude_desktop_search_marker":"dlgt:[0-9a-f]\{12\}"'
 expect "$show_json" "\"resume_command\":\"claude --resume ${session_id#claude:}\""
 expect "$show_json" '"auth":"subscription"'
 expect "$show_json" '"resolved_model":"fake-model"'
