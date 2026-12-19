@@ -80,10 +80,18 @@ impl Daemon {
             .get("cwd")
             .and_then(Value::as_str)
             .map_or_else(std::env::current_dir, |value| Ok(PathBuf::from(value)))?;
-        let environment = launch_environment(params)?;
+        let mut environment = launch_environment(params)?;
+        let setting = home_param(params, &Agent::parse(harness)?, Some(spec))?;
+        let home = apply_home_to_environment(
+            setting.as_ref(),
+            spec.home_env.as_deref(),
+            &mut environment,
+            &cwd,
+        )?;
+        let launch = super::acp_launch_spec(harness, spec, home.as_deref(), &mut environment);
         let timeout = Duration::from_mins(1);
         let (control, initialized) = AcpConnection::connect(
-            &spec.command,
+            &launch.command,
             &cwd,
             &environment,
             timeout,
@@ -116,7 +124,7 @@ impl Daemon {
                         .map(|auth| auth.auth_methods.clone())
                         .unwrap_or_default(),
                 });
-                if let Some(login) = &spec.login {
+                if let Some(login) = super::login_hint(harness, spec, home.as_deref()) {
                     failure["action"] = json!(login);
                 }
                 return Ok(json!({

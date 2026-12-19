@@ -126,6 +126,9 @@ impl Daemon {
         let new_provider_id = (agent == Agent::Claude && resume_provider_id.is_none())
             .then(|| Uuid::new_v4().to_string());
 
+        let launch_spec = harness_spec.as_ref().map(|spec| {
+            super::acp_launch_spec(agent.as_str(), spec, home.as_deref(), &mut environment)
+        });
         let options = LaunchOptions {
             agent: agent.clone(),
             title,
@@ -137,7 +140,7 @@ impl Daemon {
             resume_provider_id,
             environment: &environment,
             approvals,
-            harness_spec: harness_spec.as_ref(),
+            harness_spec: launch_spec.as_ref(),
         };
 
         prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
@@ -414,7 +417,9 @@ impl Daemon {
         let command = spec
             .map(|spec| spec.command.join(" "))
             .or_else(|| agent.as_ref().map(|agent| agent.as_str().to_owned()));
-        let login = spec.and_then(|spec| spec.login.clone());
+        let login = session
+            .as_ref()
+            .and_then(|s| super::login_hint(&s.agent, s.harness_spec.as_ref()?, s.home.as_deref()));
         let failure =
             SessionLaunchFailure::new(session_id, published, agent, command, login, error, detail);
         let diagnostics = failure.to_json();
@@ -602,6 +607,9 @@ impl Daemon {
         )?;
         environment.insert("DLGT".to_owned(), "1".to_owned());
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
+        let launch_spec = session.harness_spec.as_ref().map(|spec| {
+            super::acp_launch_spec(agent.as_str(), spec, next_home.as_deref(), &mut environment)
+        });
         let options = LaunchOptions {
             agent: agent.clone(),
             title: &session.title,
@@ -613,7 +621,7 @@ impl Daemon {
             resume_provider_id: Some(&provider_id),
             environment: &environment,
             approvals: session.approvals.requested,
-            harness_spec: session.harness_spec.as_ref(),
+            harness_spec: launch_spec.as_ref(),
         };
         prepare_workspace(&agent, &cwd, &environment).code(Code::LaunchFailed)?;
         // Read from this request's launch environment, not the daemon's, so a

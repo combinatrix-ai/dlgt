@@ -235,6 +235,15 @@ fn harness_spec_param(agent: &Agent, params: &Value) -> Result<Option<HarnessSpe
 pub(crate) fn resume_command(session: &SessionRecord) -> Option<String> {
     let provider_id = provider_id_from_session(session)?;
     let agent = Agent::parse(&session.agent).ok()?;
+    // The standalone agy CLI does not accept ACP's --gemini-dir.
+    if session.home.is_some()
+        && session
+            .harness_spec
+            .as_ref()
+            .is_some_and(|spec| is_builtin_agy(&session.agent, spec))
+    {
+        return None;
+    }
     let command = agent
         .resume_command(provider_id)
         .or_else(|| session.harness_spec.as_ref()?.resume_command(provider_id))?;
@@ -248,6 +257,45 @@ pub(crate) fn resume_command(session: &SessionRecord) -> Option<String> {
         ));
     }
     Some(command)
+}
+
+// Keep the stored command unchanged so restart can replace or reset the home.
+pub(crate) fn acp_launch_spec(
+    harness: &str,
+    spec: &HarnessSpec,
+    home: Option<&str>,
+    environment: &mut HashMap<String, String>,
+) -> HarnessSpec {
+    let mut launch = spec.clone();
+    if let Some(path) = home.filter(|_| is_builtin_agy(harness, spec)) {
+        launch
+            .command
+            .extend(["--gemini-dir".to_owned(), path.to_owned()]);
+        // agy's OS keychain entry is shared across Gemini directories.
+        environment.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(),
+            "1".to_owned(),
+        );
+    }
+    launch
+}
+
+fn is_builtin_agy(harness: &str, spec: &HarnessSpec) -> bool {
+    harness == "agy"
+        && spec.command == ["agy", "acp"]
+        && spec.home_env.as_deref() == Some("GEMINI_HOME")
+}
+
+pub(crate) fn login_hint(harness: &str, spec: &HarnessSpec, home: Option<&str>) -> Option<String> {
+    let login = spec.login.as_deref()?;
+    if let Some(path) = home.filter(|_| is_builtin_agy(harness, spec) && login == "agy acp --login")
+    {
+        let path = crate::provider::shell_quote(path);
+        return Some(format!(
+            "GEMINI_HOME={path} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy acp --gemini-dir {path} --login"
+        ));
+    }
+    Some(login.to_owned())
 }
 
 fn home_env_for_session<'a>(
