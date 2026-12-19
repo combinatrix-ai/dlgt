@@ -16,9 +16,9 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "attestation-verify"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8db93a8d06e5f9225d8bb935bccdc3c045ff019436e77bf08afe5566f7cf0598"
+checksum = "2003203e0e2eea5730e631c27d81cae82034607b3ef99c87307358b2696e3b2f"
 dependencies = [
  "base64 0.23.0",
  "der",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "dlgt"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "attestation-verify",
