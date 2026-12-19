@@ -119,6 +119,7 @@ impl Daemon {
             &mut environment,
             &cwd,
         )?;
+        environment.insert("DLGT".to_owned(), "1".to_owned());
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let startup_deadline = Instant::now() + startup_timeout(params);
         let mut id = generate_internal_id();
@@ -604,6 +605,7 @@ impl Daemon {
             &mut environment,
             &cwd,
         )?;
+        environment.insert("DLGT".to_owned(), "1".to_owned());
         let auth_env = config::auth_env_names(agent.as_str(), environment.iter());
         let launch_spec = session.harness_spec.as_ref().map(|spec| {
             super::acp_launch_spec(agent.as_str(), spec, next_home.as_deref(), &mut environment)

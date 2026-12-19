@@ -487,6 +487,7 @@ Choose `--cwd` deliberately and constrain the worker in the prompt. A
 was done: read the `approval` messages (`fetch --messages=N`, no cursor) to
 see what was denied. The Session
 snapshot's `approvals.effective` says which mode the provider really runs.
+dlgt sets `DLGT=1` in each Session process. Its children may inherit the flag.
 dlgt never refuses a launch because of how a Harness authenticates. The
 receipt and the Session snapshot list in `auth_env` the credential-related
 environment variables the Harness received, by name only. To run on the
@@ -630,10 +631,10 @@ user action — never archive automatically when ordinary work finishes. For a
 Codex Session: `codex archive <thread-id>` (the `session.id` without its
 `codex:` prefix). For a Claude Session there is no public archive command.
 
-The exact `dlgt:<12-hex-id>` title marker also appears as `marker` in the dlgt
-Session JSON. In Claude Desktop search, use `dlgt` to find dlgt conversations
-or the exact marker to identify one Session unambiguously. The title marker is
-stable across restart and resume; dlgt does not add marker text to prompts.
+The Claude Session JSON field `claude_desktop_search_marker` contains the
+exact `dlgt:<12-hex-id>` title marker. Search Claude Desktop for `dlgt` to find
+dlgt conversations or for the exact marker to locate one Session. Use the latest
+Session snapshot after resume. dlgt does not add marker text to prompts.
 Archiving means operating Claude Desktop's own UI — if the conversation cannot
 be identified, or UI control is unavailable, report that instead of guessing,
 and never edit provider storage or transcript files directly.
